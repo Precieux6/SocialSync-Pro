@@ -1,7 +1,7 @@
 // socialsync-pro-frontend/src/components/calendar/PostEditor.jsx
 import React, { useState } from 'react';
 import { api, uploadFile } from '../../services/api';
-import { addDays, startOfWeek } from '../../utils/calendarGrid';
+import { addDays } from '../../utils/calendarGrid';
 
 const PLATFORMS = [
   { id: 'instagram', label: 'Instagram' },
@@ -16,7 +16,8 @@ const MAX_TAGS = 30;
 const VIDEO_FORMAT_LIST = ['Vidéo courte', 'Vidéo long format', 'Séance YouTube', 'Live'];
 // Instagram n'accepte que le JPEG pour les images publiées via l'API
 const ACCEPTED_IMAGE_TYPES = 'image/jpeg, image/jpg';
-const MAX_REGEN_STEPS = 6;
+// Une semaine peut compter plusieurs étapes avant d'atteindre la publication modifiée
+const MAX_REGEN_STEPS = 12;
 
 const toForm = (post) => ({
   brief: post.brief || '',
@@ -150,18 +151,20 @@ export default function PostEditor({
     notify('Script téléchargé (.txt)');
   };
 
-  // Régénère le contenu de la semaine (en pratique, une seule publication vide)
+  // Relit la publication depuis le calendrier (la semaine ouverte par weekStart)
+  const refreshPost = async (weekStart) => {
+    const r = await api.calendar.posts(weekStart, addDays(weekStart, 6));
+    return (r.posts || []).find((p) => p.id === post.id) || null;
+  };
+
+  // Rédige la semaine étape par étape, jusqu'à ce que la publication modifiée ait un contenu
   const regenerate = async (weekStart) => {
     for (let step = 0; step < MAX_REGEN_STEPS; step++) {
       const r = await api.ai.generateWeek(weekStart);
       if (r.done || !r.generated) return;
+      const fresh = await refreshPost(weekStart).catch(() => null);
+      if (fresh?.caption?.trim()) return;
     }
-  };
-
-  // Publication après régénération, relue depuis le calendrier
-  const refreshPost = async (weekStart) => {
-    const r = await api.calendar.posts(weekStart, addDays(weekStart, 6));
-    return (r.posts || []).find((p) => p.id === post.id) || null;
   };
 
   // Enregistre les champs. Un brief modifié sur un contenu validé demande une confirmation.
