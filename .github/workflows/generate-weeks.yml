@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: generate-weeks
+  cancel-in-progress: false
+
 jobs:
   generate:
     name: Rédiger les semaines en file
