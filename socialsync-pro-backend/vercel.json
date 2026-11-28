@@ -11,8 +11,6 @@
     { "src": "/(.*)", "dest": "src/server.js" }
   ],
   "crons": [
-    { "path": "/api/internal/content-job", "schedule": "0 5 * * *" },
-    { "path": "/api/internal/scripts-job", "schedule": "30 5 * * *" },
     { "path": "/api/internal/reminders", "schedule": "0 16 * * *" }
   ]
 }
