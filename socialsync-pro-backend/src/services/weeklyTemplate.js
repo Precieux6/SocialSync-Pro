@@ -132,11 +132,12 @@ export function referencesFor(template, dayIndex, format, occurrence = 0) {
   return referencesOf(matches[occurrence] || matches[0] || null);
 }
 
-// Une publication est modifiable par le modèle tant qu'aucun contenu n'a été rédigé ni validé
+// Une publication est modifiable par le modèle tant qu'aucun contenu n'a été rédigé, validé ou saisi à la main
 const isRewritable = (r) =>
   r.status === 'brouillon'
   && !r.ai_generated_at
   && !r.reviewed_at
+  && !r.manual_edited_at
   && !String(r.caption || '').trim();
 
 // Compare les publications d'une date au modèle du jour et renvoie les changements
@@ -184,7 +185,7 @@ function planDay(ownerId, list, wanted, date, day) {
 }
 
 // Applique le modèle courant aux publications futures non rédigées des jours modifiés.
-// Les publications rédigées, validées ou modifiées ne sont jamais touchées.
+// Les publications rédigées, validées ou modifiées à la main ne sont jamais touchées.
 export async function syncFutureFromTemplate(db, ownerId, days, todayIso) {
   const template = await loadTemplate(db, ownerId);
   const report = { added: 0, removed: 0, updated: 0 };
@@ -192,7 +193,7 @@ export async function syncFutureFromTemplate(db, ownerId, days, todayIso) {
   for (const day of days) {
     const { data: rows, error } = await db
       .from('editorial_posts')
-      .select('id, post_date, format, week_num, publish_time, status, caption, ai_generated_at, reviewed_at')
+      .select('id, post_date, format, week_num, publish_time, status, caption, ai_generated_at, reviewed_at, manual_edited_at')
       .eq('owner_id', ownerId)
       .eq('day_index', day)
       .eq('is_adhoc', false)
