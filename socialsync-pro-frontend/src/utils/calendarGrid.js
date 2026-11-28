@@ -1,95 +1,96 @@
 // socialsync-pro-frontend/src/utils/calendarGrid.js
-// Semaines du lundi au dimanche. Dates au format AAAA-MM-JJ, calculées en UTC.
-// Tous les jours d'une semaine sont affichés normalement, même s'ils appartiennent au mois suivant.
+// Dates et grilles du calendrier. Format AAAA-MM-JJ, lundi = jour 0.
 
 export const MONTH_NAMES = [
   'Janvier', 'Février', 'Mars', 'Avril', 'Mai', 'Juin',
   'Juillet', 'Août', 'Septembre', 'Octobre', 'Novembre', 'Décembre',
 ];
 
-const MONTH_SHORT = [
-  'janv.', 'févr.', 'mars', 'avr.', 'mai', 'juin',
-  'juil.', 'août', 'sept.', 'oct.', 'nov.', 'déc.',
-];
-
 export const DAY_LABELS = ['Lun', 'Mar', 'Mer', 'Jeu', 'Ven', 'Sam', 'Dim'];
 
-const DAY_MS = 864e5;
+const toIso = (ms) => new Date(ms).toISOString().slice(0, 10);
 
-const utc = (s) => new Date(`${s}T00:00:00Z`);
-const iso = (d) => d.toISOString().slice(0, 10);
-
-export function addDays(s, n) {
-  const d = utc(s);
+export function addDays(iso, n) {
+  const d = new Date(`${iso}T00:00:00Z`);
   d.setUTCDate(d.getUTCDate() + n);
-  return iso(d);
+  return toIso(d.getTime());
 }
 
-// Index du jour : 0 = lundi ... 6 = dimanche
-export function dayIndexOf(s) {
-  return (utc(s).getUTCDay() + 6) % 7;
+export function dayIndexOf(iso) {
+  return (new Date(`${iso}T00:00:00Z`).getUTCDay() + 6) % 7;
 }
 
-// Lundi de la semaine qui contient la date donnée
-export function startOfWeek(s) {
-  return addDays(s, -dayIndexOf(s));
+export function startOfWeek(iso) {
+  return addDays(iso, -dayIndexOf(iso));
 }
 
-// Aujourd'hui à Paris, au format AAAA-MM-JJ
+// Numéro de semaine ISO (1 à 53)
+export function isoWeekNumber(iso) {
+  const d = new Date(`${iso}T00:00:00Z`);
+  const dayNum = d.getUTCDay() || 7;
+  d.setUTCDate(d.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  return Math.ceil(((d - yearStart) / 864e5 + 1) / 7);
+}
+
+// Date du jour à Paris
 export function todayIso() {
   return new Intl.DateTimeFormat('en-CA', {
     timeZone: 'Europe/Paris', year: 'numeric', month: '2-digit', day: '2-digit',
   }).format(new Date());
 }
 
-// « 26 oct. »
-export function dayMonth(s) {
-  const d = utc(s);
-  return `${d.getUTCDate()} ${MONTH_SHORT[d.getUTCMonth()]}`;
-}
-
-// « dim. 1 nov. »
-export function shortDate(s) {
-  return utc(s).toLocaleDateString('fr-FR', {
-    weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC',
+export function shortDate(iso) {
+  return new Date(`${iso}T00:00:00Z`).toLocaleDateString('fr-FR', {
+    weekday: 'short',
+    day: 'numeric',
+    month: 'short',
+    timeZone: 'UTC',
   });
 }
 
-// Numéro de semaine ISO (1 à 53), calculé sur le jeudi de la semaine
-export function isoWeekNumber(s) {
-  const thursday = utc(addDays(s, 3 - dayIndexOf(s)));
-  const jan4 = utc(startOfWeek(iso(new Date(Date.UTC(thursday.getUTCFullYear(), 0, 4)))));
-  return Math.floor((thursday - jan4) / (7 * DAY_MS)) + 1;
-}
-
-// Une ligne de grille : 7 jours à partir du lundi donné. Tous les jours sont affichés normalement.
-function buildRow(monday) {
-  const days = DAY_LABELS.map((label, i) => {
-    const date = addDays(monday, i);
-    return { date, label, day: utc(date).getUTCDate(), inMonth: true };
+export function dayMonth(iso) {
+  return new Date(`${iso}T00:00:00Z`).toLocaleDateString('fr-FR', {
+    day: 'numeric',
+    month: 'short',
+    timeZone: 'UTC',
   });
-  return { weekStart: monday, weekNum: isoWeekNumber(monday), days };
 }
 
-// Vue mois : toutes les semaines lundi–dimanche qui recouvrent le mois.
+function makeWeek(weekStart, monthIndex) {
+  const days = Array.from({ length: 7 }, (_, i) => {
+    const date = addDays(weekStart, i);
+    const dt = new Date(`${date}T00:00:00Z`);
+    return {
+      date,
+      label: DAY_LABELS[i],
+      day: dt.getUTCDate(),
+      inMonth: monthIndex === null || dt.getUTCMonth() === monthIndex,
+    };
+  });
+  return { weekStart, weekNum: isoWeekNumber(weekStart), days };
+}
+
+// Une seule semaine (vue semaine)
+export function buildWeek(anchor) {
+  const weekStart = startOfWeek(anchor);
+  return {
+    from: weekStart,
+    to: addDays(weekStart, 6),
+    weeks: [makeWeek(weekStart, null)],
+  };
+}
+
+// Toutes les semaines couvrant le mois (vue mois)
 export function buildMonthWeeks(year, monthIndex) {
-  const first = iso(new Date(Date.UTC(year, monthIndex, 1)));
-  const last = iso(new Date(Date.UTC(year, monthIndex + 1, 0)));
-
+  const first = toIso(Date.UTC(year, monthIndex, 1));
+  const last = toIso(Date.UTC(year, monthIndex + 1, 0));
   const from = startOfWeek(first);
-  const lastMonday = startOfWeek(last);
-  const to = addDays(lastMonday, 6);
+  const lastWeekStart = startOfWeek(last);
 
   const weeks = [];
-  for (let monday = from; monday <= lastMonday; monday = addDays(monday, 7)) {
-    weeks.push(buildRow(monday));
+  for (let ws = from; ws <= lastWeekStart; ws = addDays(ws, 7)) {
+    weeks.push(makeWeek(ws, monthIndex));
   }
-  return { from, to, weeks };
-}
-
-// Vue semaine : la semaine lundi–dimanche qui contient la date donnée
-export function buildWeek(anchor) {
-  const from = startOfWeek(anchor);
-  const to = addDays(from, 6);
-  return { from, to, weeks: [buildRow(from)] };
+  return { from, to: addDays(lastWeekStart, 6), weeks };
 }
