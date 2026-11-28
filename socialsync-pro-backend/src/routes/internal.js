@@ -18,8 +18,11 @@ const BATCH_SIZE = 5;
 const MAX_ATTEMPTS = 3;
 const CONTENT_BUDGET_MS = 50_000;
 const SCRIPTS_BUDGET_MS = 50_000;
-const WEEK_BUDGET_MS = 45_000;                       // sous la limite de 60 s du plan Hobby
-const WEEK_MIN_STEP_MS = MIN_STEP_START_MS + 5_000;  // temps restant minimum pour lancer une étape
+// Plan Hobby : 60 s maximum par fonction. Le budget laisse une marge pour la préparation et la réponse.
+const WEEK_BUDGET_MS = 50_000;
+// Une étape ne démarre que si elle dispose d'au moins ce temps, et jamais avec moins de 40 s pour Claude
+const WEEK_MIN_STEP_MS = Math.max(MIN_STEP_START_MS, 40_000);
+const WEEK_SAFETY_MARGIN_MS = 5_000;
 const STUCK_AFTER_MS = 15 * 60_000;
 const MAX_DETAILS = 5;
 
@@ -308,14 +311,14 @@ async function scriptsJob(req, res) {
 }
 
 // GET|POST /api/internal/week-jobs : poursuit la rédaction des semaines mises en file (gen_requested_at).
-// Appelée par GitHub Actions. Chaque exécution reste sous 45 s. Une erreur renvoie errors > 0 (job en échec).
+// Appelée par GitHub Actions. Chaque exécution reste sous WEEK_BUDGET_MS. Une erreur renvoie errors > 0.
 async function weekJobs(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
 
   try {
     const admin = getSupabaseAdmin();
     const t0 = Date.now();
-    const left = () => WEEK_BUDGET_MS - (Date.now() - t0);
+    const remaining = () => WEEK_BUDGET_MS - (Date.now() - t0);
 
     const { data: rows, error } = await admin
       .from('weeks_themes')
@@ -332,7 +335,8 @@ async function weekJobs(req, res) {
     const configs = new Map();
 
     for (const job of pending) {
-      if (left() < WEEK_MIN_STEP_MS) break;
+      // Pas assez de temps pour une étape complète : on reprend à la prochaine exécution
+      if (remaining() < WEEK_MIN_STEP_MS) break;
 
       try {
         if (!configs.has(job.owner_id)) {
@@ -354,14 +358,14 @@ async function weekJobs(req, res) {
         if (!cfg.reference) throw new Error('calendrier de référence absent');
 
         let done = false;
-        while (!done && left() >= WEEK_MIN_STEP_MS) {
+        while (!done && remaining() >= WEEK_MIN_STEP_MS) {
           const r = await runWeekStep({
             db: admin,
             ownerId: job.owner_id,
             apiKey: cfg.apiKey,
             reference: cfg.reference,
             weekStart: job.week_start,
-            budgetMs: left() - 5_000,
+            budgetMs: remaining() - WEEK_SAFETY_MARGIN_MS,
           });
           summary.steps += 1;
           if (r.done) done = true;
