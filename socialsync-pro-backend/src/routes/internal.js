@@ -4,9 +4,9 @@ import crypto from 'crypto';
 import { getSupabaseAdmin } from '../utils/supabaseAdmin.js';
 import { decryptSecret } from '../utils/crypto.js';
 import { publishInstagram } from '../services/publishers/instagram.js';
+import { parisToday } from '../services/calendarBlocks.js';
 import {
   MIN_STEP_START_MS,
-  parisToday,
   runContentAutomation,
   runWeekStep,
 } from '../services/contentPlanner.js';
