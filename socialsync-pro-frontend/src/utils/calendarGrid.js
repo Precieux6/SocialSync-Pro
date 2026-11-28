@@ -1,5 +1,6 @@
 // socialsync-pro-frontend/src/utils/calendarGrid.js
 // Semaines du lundi au dimanche. Dates au format AAAA-MM-JJ, calculées en UTC.
+// Tous les jours d'une semaine sont affichés normalement, même s'ils appartiennent au mois suivant.
 
 export const MONTH_NAMES = [
   'Janvier', 'Février', 'Mars', 'Avril', 'Mai', 'Juin',
@@ -61,21 +62,16 @@ export function isoWeekNumber(s) {
   return Math.floor((thursday - jan4) / (7 * DAY_MS)) + 1;
 }
 
-// Une ligne de grille : 7 jours à partir du lundi donné.
-// monthIndex null = pas de notion de mois (vue semaine), tous les jours sont affichés normalement.
-function buildRow(monday, year, monthIndex) {
+// Une ligne de grille : 7 jours à partir du lundi donné. Tous les jours sont affichés normalement.
+function buildRow(monday) {
   const days = DAY_LABELS.map((label, i) => {
     const date = addDays(monday, i);
-    const d = utc(date);
-    const inMonth = monthIndex === null
-      || (d.getUTCFullYear() === year && d.getUTCMonth() === monthIndex);
-    return { date, label, day: d.getUTCDate(), inMonth };
+    return { date, label, day: utc(date).getUTCDate(), inMonth: true };
   });
   return { weekStart: monday, weekNum: isoWeekNumber(monday), days };
 }
 
 // Vue mois : toutes les semaines lundi–dimanche qui recouvrent le mois.
-// Le 30 novembre 2026 (lundi) ouvre la semaine qui va jusqu'au 6 décembre.
 export function buildMonthWeeks(year, monthIndex) {
   const first = iso(new Date(Date.UTC(year, monthIndex, 1)));
   const last = iso(new Date(Date.UTC(year, monthIndex + 1, 0)));
@@ -86,7 +82,7 @@ export function buildMonthWeeks(year, monthIndex) {
 
   const weeks = [];
   for (let monday = from; monday <= lastMonday; monday = addDays(monday, 7)) {
-    weeks.push(buildRow(monday, year, monthIndex));
+    weeks.push(buildRow(monday));
   }
   return { from, to, weeks };
 }
@@ -95,5 +91,5 @@ export function buildMonthWeeks(year, monthIndex) {
 export function buildWeek(anchor) {
   const from = startOfWeek(anchor);
   const to = addDays(from, 6);
-  return { from, to, weeks: [buildRow(from, null, null)] };
+  return { from, to, weeks: [buildRow(from)] };
 }
