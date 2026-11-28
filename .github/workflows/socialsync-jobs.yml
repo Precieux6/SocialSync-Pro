@@ -1,0 +1,40 @@
+name: SocialSync jobs
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'   # week-jobs + publish-due
+    - cron: '17 * * * *'    # content-job (chaque heure)
+    - cron: '37 * * * *'    # scripts-job (chaque heure)
+  workflow_dispatch:
+
+concurrency:
+  group: socialsync-jobs
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Appeler les jobs SocialSync
+        env:
+          BASE_URL: ${{ secrets.APP_BASE_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          case "$SCHEDULE" in
+            "17 * * * *") JOBS="content-job" ;;
+            "37 * * * *") JOBS="scripts-job" ;;
+            *)            JOBS="week-jobs publish-due" ;;
+          esac
+
+          for job in $JOBS; do
+            echo "→ $job"
+            if ! curl -sS --fail-with-body --max-time 90 \
+                 -X POST \
+                 -H "X-Cron-Secret: $CRON_SECRET" \
+                 "$BASE_URL/api/internal/$job"; then
+              echo "::warning::$job en échec"
+            fi
+            echo
+          done
