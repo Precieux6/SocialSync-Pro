@@ -1,6 +1,7 @@
 // socialsync-pro-frontend/src/components/calendar/PostEditor.jsx
 import React, { useState } from 'react';
 import { api, uploadFile } from '../../services/api';
+import { addDays, startOfWeek } from '../../utils/calendarGrid';
 
 const PLATFORMS = [
   { id: 'instagram', label: 'Instagram' },
@@ -15,6 +16,7 @@ const MAX_TAGS = 30;
 const VIDEO_FORMAT_LIST = ['Vidéo courte', 'Vidéo long format', 'Séance YouTube', 'Live'];
 // Instagram n'accepte que le JPEG pour les images publiées via l'API
 const ACCEPTED_IMAGE_TYPES = 'image/jpeg, image/jpg';
+const MAX_REGEN_STEPS = 6;
 
 const toForm = (post) => ({
   brief: post.brief || '',
@@ -67,6 +69,7 @@ export default function PostEditor({
   const isCarrousel = post.format === 'Carrousel';
   // Contenu généré par l'IA et pas encore relu : bloque programmation et publication
   const needsReview = Boolean(post.ai_generated_at && !post.reviewed_at);
+  const briefChanged = form.brief.trim() !== (post.brief || '').trim();
 
   const set = (key, value) => setForm((f) => ({ ...f, [key]: value }));
 
@@ -134,7 +137,7 @@ export default function PostEditor({
     }
   };
 
-  // Téléchargement du script en texte brut (fichier lisible partout)
+  // Téléchargement du script en texte brut
   const downloadScript = () => {
     const content = `TITRE DU POST : ${post.format} (${post.post_date})\nTHÈME : ${themeTitle}\n\nSCRIPT :\n${form.script || 'Aucun script rédigé.'}`;
     const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
@@ -147,10 +150,52 @@ export default function PostEditor({
     notify('Script téléchargé (.txt)');
   };
 
-  const save = async () => {
-    const r = await api.calendar.updatePost(post.id, { ...form, platform });
+  // Régénère le contenu de la semaine (en pratique, une seule publication vide)
+  const regenerate = async (weekStart) => {
+    for (let step = 0; step < MAX_REGEN_STEPS; step++) {
+      const r = await api.ai.generateWeek(weekStart);
+      if (r.done || !r.generated) return;
+    }
+  };
+
+  // Publication après régénération, relue depuis le calendrier
+  const refreshPost = async (weekStart) => {
+    const r = await api.calendar.posts(weekStart, addDays(weekStart, 6));
+    return (r.posts || []).find((p) => p.id === post.id) || null;
+  };
+
+  // Enregistre les champs. Un brief modifié sur un contenu validé demande une confirmation.
+  const persist = async () => {
+    if (briefChanged && post.reviewed_at && post.status !== 'programme') {
+      const ok = window.confirm(
+        'Ce contenu est validé. Modifier le brief le remplacera par une nouvelle rédaction. Continuer ?'
+      );
+      if (!ok) return null;
+    }
+    return api.calendar.updatePost(post.id, { ...form, platform });
+  };
+
+  // Suite logique après enregistrement : régénération si le backend l'a demandée
+  const afterSave = async (r) => {
+    const gen = r.generation;
+
+    if (gen?.reset) {
+      notify('Brief enregistré. Rédaction du contenu en cours…');
+      let fresh = null;
+      try {
+        await regenerate(gen.weekStart);
+      } finally {
+        fresh = await refreshPost(gen.weekStart).catch(() => null);
+        onUpdated(fresh || r.post);
+      }
+      notify('Contenu régénéré. Relisez-le avant de valider.');
+      onClose();
+      return;
+    }
+
+    if (gen?.skipped) notify(gen.skipped);
+    else notify('Publication enregistrée.');
     onUpdated(r.post);
-    return r.post;
   };
 
   const withBusy = async (fn) => {
@@ -166,14 +211,19 @@ export default function PostEditor({
 
   const onSave = () =>
     withBusy(async () => {
-      await save();
-      notify('Publication enregistrée.');
+      const r = await persist();
+      if (!r) return;
+      await afterSave(r);
     });
 
   const onValidate = () =>
     withBusy(async () => {
-      // On enregistre d'abord les modifications, puis on valide la version affichée
-      await save();
+      if (briefChanged) {
+        notify("Enregistrez d'abord votre modification de brief.");
+        return;
+      }
+      const saved = await api.calendar.updatePost(post.id, { ...form, platform });
+      onUpdated(saved.post);
       const r = await api.calendar.validate(post.id);
       onUpdated(r.post);
       notify('Contenu validé.');
@@ -205,18 +255,29 @@ export default function PostEditor({
       }
     });
 
-  const onSchedule = () =>
+  const onSchedule = () => {
+    if (briefChanged) {
+      notify("Enregistrez d'abord votre modification de brief, puis programmez.");
+      return;
+    }
     withBusy(async () => {
-      await save();
+      const saved = await api.calendar.updatePost(post.id, { ...form, platform });
+      onUpdated(saved.post);
       const r = await api.calendar.schedule(post.id, scheduleAt);
       onUpdated(r.post);
       notify('Publication programmée.');
     });
+  };
 
   const onPublishNow = () => {
+    if (briefChanged) {
+      notify("Enregistrez d'abord votre modification de brief, puis publiez.");
+      return;
+    }
     if (!window.confirm('Publier maintenant ?')) return;
     withBusy(async () => {
-      await save();
+      const saved = await api.calendar.updatePost(post.id, { ...form, platform });
+      onUpdated(saved.post);
       const r = await api.calendar.publishNow(post.id);
       onUpdated(r.post);
       notify(r.message || 'Publication enregistrée.');
@@ -313,6 +374,11 @@ export default function PostEditor({
           placeholder="Intention du post, angle, points clés à aborder."
           className={inputClass}
         />
+        {briefChanged && !readOnly && (
+          <p className="text-[11px] font-bold text-gold-700">
+            Enregistrer ce brief réécrira le contenu de cette publication.
+          </p>
+        )}
       </section>
 
       {/* Médias / vidéo */}
@@ -570,7 +636,7 @@ export default function PostEditor({
               </button>
             )}
             <button onClick={onSave} disabled={busy} type="button" className="px-4 py-2.5 rounded-xl bg-[#F4EFE6] border border-[#E2D5C3] text-stone-800 text-xs font-bold hover:bg-[#E8DFC9] whitespace-nowrap">
-              Enregistrer
+              {briefChanged ? 'Enregistrer et régénérer' : 'Enregistrer'}
             </button>
             {post.status === 'programme' ? (
               <button onClick={onCancelSchedule} disabled={busy} type="button" className="px-4 py-2.5 rounded-xl bg-red-100 text-red-700 text-xs font-bold whitespace-nowrap">
