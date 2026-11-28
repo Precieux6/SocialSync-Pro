@@ -11,6 +11,7 @@ import {
   isWeekStart,
   isoWeekNumber,
   parisToday,
+  startOfWeek,
 } from '../services/calendarBlocks.js';
 import { FORMATS } from '../config/formats.js';
 
@@ -26,11 +27,10 @@ const MAX_RANGE_DAYS = 42;
 
 const THEME_EDITORS = requireRole('Propriétaire', 'Éditeur', 'Community Manager');
 
-// Un changement de l'un de ces champs par un humain marque le post comme « modifié à la main »
-const CONTENT_KEYS = [
-  'brief', 'caption', 'image_prompt', 'thumbnail_prompt', 'first_comment',
-  'tags', 'script', 'slides', 'media_urls', 'video_url',
-];
+// Champs rédigés par l'IA : effacés lors d'une régénération
+const AI_KEYS = ['caption', 'image_prompt', 'thumbnail_prompt', 'first_comment', 'tags', 'script', 'slides'];
+// Modifier l'un de ces champs à la main protège le post de la réécriture automatique
+const HUMAN_KEYS = [...AI_KEYS, 'media_urls', 'video_url'];
 
 // Plage du lundi au dimanche (grille mois ou semaine)
 function parseRange(req) {
@@ -124,11 +124,11 @@ async function loadPost(req, id) {
   return data;
 }
 
-// Une semaine est commencée dès que son lundi est passé ou est aujourd'hui : plus aucun contenu n'est réécrit
+// Une semaine est commencée dès que son lundi est passé ou est aujourd'hui : ses contenus ne sont plus réécrits
 const weekStarted = (weekStart) => weekStart <= parisToday();
 
-// Efface le contenu IA d'une semaine non commencée, pour le réécrire avec le nouveau thème.
-// Protégés : publications modifiées à la main, validées, programmées, publiées, hors plan.
+// Efface le contenu IA d'une semaine non commencée, pour la réécrire avec le nouveau thème.
+// Protégés : saisies humaines, validées, programmées, publiées, hors plan.
 async function resetAiContentOfWeek(req, weekStart) {
   const { error } = await req.db
     .from('editorial_posts')
@@ -155,6 +155,30 @@ async function resetAiContentOfWeek(req, weekStart) {
   if (error) throw new Error(error.message);
 }
 
+// Efface le contenu IA d'une seule publication (son brief est conservé)
+async function resetAiContentOfPost(req, postId) {
+  const { error } = await req.db
+    .from('editorial_posts')
+    .update({
+      caption: '',
+      first_comment: '',
+      tags: [],
+      image_prompt: '',
+      thumbnail_prompt: '',
+      slides: [],
+      script: '',
+      script_parts: [],
+      ai_generated_at: null,
+      reviewed_at: null,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', postId)
+    .eq('owner_id', req.ownerId)
+    .eq('status', 'brouillon')
+    .is('manual_edited_at', null);
+  if (error) throw new Error(error.message);
+}
+
 // Une valeur vide et une valeur absente sont équivalentes
 const emptyish = (v) => v === null || v === undefined || v === '' || (Array.isArray(v) && v.length === 0);
 const sameContent = (a, b) =>
@@ -175,9 +199,9 @@ router.get('/themes', async (req, res) => {
   }
 });
 
-// Saisie du thème d'une semaine (lundi au format AAAA-MM-JJ).
-// Si le titre change et que la semaine n'est pas commencée : contenus IA non modifiés et non validés réécrits.
-// La rédaction est mise en file (gen_requested_at) et poursuivie par week-jobs.
+// Thème d'une semaine (lundi au format AAAA-MM-JJ).
+// Titre modifié et semaine non commencée : contenus IA non modifiés et non validés réécrits.
+// Dans tous les cas, la semaine est mise en file (gen_requested_at) et poursuivie par week-jobs.
 router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
   const weekStart = String(req.params.weekStart || '');
   const title = String(req.body?.title || '').trim().slice(0, 200);
@@ -261,7 +285,7 @@ router.get('/posts', async (req, res) => {
   }
 });
 
-// Publication hors plan
+// Publication hors plan (rédigée à la main)
 router.post('/posts', async (req, res) => {
   const postDate = String(req.body?.post_date || '');
   const format = String(req.body?.format || '');
@@ -291,13 +315,17 @@ router.post('/posts', async (req, res) => {
   }
 });
 
+// Modification d'une publication.
+// - Brief modifié (publication non programmée, non hors plan, sans saisie humaine) :
+//   le contenu IA de cette publication est effacé puis réécrit avec le nouveau brief.
+// - Contenu modifié à la main : marqué comme saisie humaine, jamais réécrit.
 router.put('/posts/:id', async (req, res) => {
   if (!UUID_RE.test(req.params.id)) return res.status(400).json({ success: false, error: 'Identifiant invalide.' });
 
   const b = req.body || {};
   const patch = {};
 
-  if (b.brief !== undefined) patch.brief = String(b.brief).slice(0, 5000);
+  if (b.brief !== undefined) patch.brief = String(b.brief).trim().slice(0, 5000);
   if (b.caption !== undefined) patch.caption = String(b.caption).slice(0, 2200);
   if (b.image_prompt !== undefined) patch.image_prompt = String(b.image_prompt).slice(0, 2000);
   if (b.thumbnail_prompt !== undefined) patch.thumbnail_prompt = String(b.thumbnail_prompt).slice(0, 2000);
@@ -348,13 +376,31 @@ router.put('/posts/:id', async (req, res) => {
       return res.status(404).json({ success: false, error: 'Publication introuvable ou déjà publiée.' });
     }
 
-    // Toute modification humaine d'un champ de contenu protège le post de la réécriture automatique
-    const humanChange = CONTENT_KEYS.some((k) => k in patch && !sameContent(patch[k], current[k]));
-    if (humanChange) {
-      patch.manual_edited_at = new Date().toISOString();
+    const now = new Date().toISOString();
+    const briefChanged = 'brief' in patch && patch.brief !== String(current.brief || '').trim();
+    const contentChanged = HUMAN_KEYS.some((k) => k in patch && !sameContent(patch[k], current[k]));
+
+    let generation = null;
+    if (briefChanged) {
+      if (current.status === 'programme') {
+        generation = { skipped: 'Brief enregistré. Publication programmée : annulez la programmation pour régénérer le contenu.' };
+      } else if (current.is_adhoc) {
+        generation = { skipped: 'Brief enregistré. Publication hors plan : rédigée à la main.' };
+      } else if (current.manual_edited_at || contentChanged) {
+        generation = { skipped: 'Brief enregistré. Contenu modifié à la main : il n\'a pas été régénéré.' };
+      } else {
+        generation = { reset: true, weekStart: startOfWeek(current.post_date) };
+      }
+    }
+
+    // Régénération : les champs IA envoyés par l'éditeur (anciens) ne doivent pas être réécrits
+    if (generation?.reset) {
+      for (const k of AI_KEYS) delete patch[k];
+    } else if (contentChanged) {
+      patch.manual_edited_at = now;
       if (current.ai_generated_at) patch.reviewed_at = null;
     }
-    patch.updated_at = new Date().toISOString();
+    patch.updated_at = now;
 
     const { data, error } = await req.db
       .from('editorial_posts')
@@ -366,13 +412,20 @@ router.put('/posts/:id', async (req, res) => {
       .maybeSingle();
     if (error) return res.status(500).json({ success: false, error: error.message });
     if (!data) return res.status(404).json({ success: false, error: 'Publication introuvable ou déjà publiée.' });
-    res.json({ success: true, post: data });
+
+    let post = data;
+    if (generation?.reset) {
+      await resetAiContentOfPost(req, req.params.id);
+      post = (await loadPost(req, req.params.id)) || data;
+    }
+
+    res.json({ success: true, post, generation });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// Validation humaine : débloque programmation et publication, et protège le contenu
+// Validation humaine : débloque programmation et publication
 router.post('/posts/:id/validate', async (req, res) => {
   if (!UUID_RE.test(req.params.id)) return res.status(400).json({ success: false, error: 'Identifiant invalide.' });
 
