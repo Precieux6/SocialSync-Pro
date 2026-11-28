@@ -2,9 +2,7 @@
 import express from 'express';
 import { requireRole } from '../middleware/auth.js';
 import {
-  addDays,
   dayIndexOf,
-  endOfWeek,
   ensureRange,
   isValidIsoDate,
   isWeekEnd,
@@ -13,6 +11,7 @@ import {
   parisToday,
   startOfWeek,
 } from '../services/calendarBlocks.js';
+import { resetGeneratedPost, resetGeneratedWeek } from '../services/regeneration.js';
 import { FORMATS } from '../config/formats.js';
 
 const router = express.Router();
@@ -27,9 +26,9 @@ const MAX_RANGE_DAYS = 42;
 
 const THEME_EDITORS = requireRole('Propriétaire', 'Éditeur', 'Community Manager');
 
-// Champs rédigés par l'IA : effacés lors d'une régénération
+// Champs rédigés par l'IA
 const AI_KEYS = ['caption', 'image_prompt', 'thumbnail_prompt', 'first_comment', 'tags', 'script', 'slides'];
-// Modifier l'un de ces champs à la main protège le post de la réécriture automatique
+// Modifier l'un de ces champs (ou un média) à la main protège le post de la réécriture automatique
 const HUMAN_KEYS = [...AI_KEYS, 'media_urls', 'video_url'];
 
 // Plage du lundi au dimanche (grille mois ou semaine)
@@ -127,58 +126,6 @@ async function loadPost(req, id) {
 // Une semaine est commencée dès que son lundi est passé ou est aujourd'hui : ses contenus ne sont plus réécrits
 const weekStarted = (weekStart) => weekStart <= parisToday();
 
-// Efface le contenu IA d'une semaine non commencée, pour la réécrire avec le nouveau thème.
-// Protégés : saisies humaines, validées, programmées, publiées, hors plan.
-async function resetAiContentOfWeek(req, weekStart) {
-  const { error } = await req.db
-    .from('editorial_posts')
-    .update({
-      caption: '',
-      first_comment: '',
-      tags: [],
-      image_prompt: '',
-      thumbnail_prompt: '',
-      slides: [],
-      script: '',
-      script_parts: [],
-      ai_generated_at: null,
-      reviewed_at: null,
-      updated_at: new Date().toISOString(),
-    })
-    .eq('owner_id', req.ownerId)
-    .eq('is_adhoc', false)
-    .eq('status', 'brouillon')
-    .is('manual_edited_at', null)
-    .is('reviewed_at', null)
-    .gte('post_date', weekStart)
-    .lte('post_date', endOfWeek(weekStart));
-  if (error) throw new Error(error.message);
-}
-
-// Efface le contenu IA d'une seule publication (son brief est conservé)
-async function resetAiContentOfPost(req, postId) {
-  const { error } = await req.db
-    .from('editorial_posts')
-    .update({
-      caption: '',
-      first_comment: '',
-      tags: [],
-      image_prompt: '',
-      thumbnail_prompt: '',
-      slides: [],
-      script: '',
-      script_parts: [],
-      ai_generated_at: null,
-      reviewed_at: null,
-      updated_at: new Date().toISOString(),
-    })
-    .eq('id', postId)
-    .eq('owner_id', req.ownerId)
-    .eq('status', 'brouillon')
-    .is('manual_edited_at', null);
-  if (error) throw new Error(error.message);
-}
-
 // Une valeur vide et une valeur absente sont équivalentes
 const emptyish = (v) => v === null || v === undefined || v === '' || (Array.isArray(v) && v.length === 0);
 const sameContent = (a, b) =>
@@ -200,7 +147,7 @@ router.get('/themes', async (req, res) => {
 });
 
 // Thème d'une semaine (lundi au format AAAA-MM-JJ).
-// Titre modifié et semaine non commencée : contenus IA non modifiés et non validés réécrits.
+// Titre modifié et semaine non commencée : contenus IA non modifiés et non validés remis à zéro.
 // Dans tous les cas, la semaine est mise en file (gen_requested_at) et poursuivie par week-jobs.
 router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
   const weekStart = String(req.params.weekStart || '');
@@ -228,7 +175,7 @@ router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
     }
 
     const reset = titleChanged && !started;
-    if (reset) await resetAiContentOfWeek(req, weekStart);
+    if (reset) await resetGeneratedWeek(req.db, req.ownerId, weekStart);
 
     const now = new Date().toISOString();
     const { data, error } = await req.db
@@ -317,7 +264,7 @@ router.post('/posts', async (req, res) => {
 
 // Modification d'une publication.
 // - Brief modifié (publication non programmée, non hors plan, sans saisie humaine) :
-//   le contenu IA de cette publication est effacé puis réécrit avec le nouveau brief.
+//   le contenu IA de cette publication est remis à zéro puis réécrit avec le nouveau brief.
 // - Contenu modifié à la main : marqué comme saisie humaine, jamais réécrit.
 router.put('/posts/:id', async (req, res) => {
   if (!UUID_RE.test(req.params.id)) return res.status(400).json({ success: false, error: 'Identifiant invalide.' });
@@ -387,7 +334,7 @@ router.put('/posts/:id', async (req, res) => {
       } else if (current.is_adhoc) {
         generation = { skipped: 'Brief enregistré. Publication hors plan : rédigée à la main.' };
       } else if (current.manual_edited_at || contentChanged) {
-        generation = { skipped: 'Brief enregistré. Contenu modifié à la main : il n\'a pas été régénéré.' };
+        generation = { skipped: "Brief enregistré. Contenu modifié à la main : il n'a pas été régénéré." };
       } else {
         generation = { reset: true, weekStart: startOfWeek(current.post_date) };
       }
@@ -415,7 +362,7 @@ router.put('/posts/:id', async (req, res) => {
 
     let post = data;
     if (generation?.reset) {
-      await resetAiContentOfPost(req, req.params.id);
+      await resetGeneratedPost(req.db, req.ownerId, req.params.id);
       post = (await loadPost(req, req.params.id)) || data;
     }
 
