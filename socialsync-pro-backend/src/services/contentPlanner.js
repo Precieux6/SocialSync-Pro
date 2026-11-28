@@ -1,6 +1,14 @@
 // socialsync-pro-backend/src/services/contentPlanner.js
 import Anthropic from '@anthropic-ai/sdk';
-import { addDays, dayIndexOf, ensureRange, monthRange, startOfWeek, weekNumOf } from './calendarBlocks.js';
+import {
+  addDays,
+  dayIndexOf,
+  ensureRange,
+  monthRange,
+  parisToday,
+  startOfWeek,
+  weekNumOf,
+} from './calendarBlocks.js';
 import { loadTemplate, referencesFor } from './weeklyTemplate.js';
 import { HEAVY_FORMATS, LIGHT_FORMATS, LONG_SCRIPT_PARTS, PART_WORDS } from '../config/formats.js';
 
@@ -25,7 +33,6 @@ const TAG_RE = /^[@#]?[\p{L}\p{N}_.\-]{1,50}$/u;
 // Échéances relatives au lundi d'ouverture de la semaine
 const LIGHT_LEAD_DAYS = 1;   // dimanche précédent
 const HEAVY_LEAD_DAYS = 6;   // mardi précédent
-const PARIS_TZ = 'Europe/Paris';
 
 const EXAMPLE_LIMITS = {
   legende: 2,
@@ -123,12 +130,6 @@ Règles :
 `;
 
 // ---------- Utilitaires ----------
-
-// Date du jour à Paris, au format AAAA-MM-JJ
-export const parisToday = () =>
-  new Intl.DateTimeFormat('en-CA', {
-    timeZone: PARIS_TZ, year: 'numeric', month: '2-digit', day: '2-digit',
-  }).format(new Date());
 
 // Texte nettoyé, découpé par caractères (évite de couper un emoji en deux)
 const clean = (v, max) => Array.from(typeof v === 'string' ? v.trim() : '').slice(0, max).join('');
