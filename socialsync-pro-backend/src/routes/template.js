@@ -10,7 +10,8 @@ import {
   saveTemplateDays,
   syncFutureFromTemplate,
 } from '../services/weeklyTemplate.js';
-import { parisToday, runContentAutomation } from '../services/contentPlanner.js';
+import { parisToday } from '../services/calendarBlocks.js';
+import { runContentAutomation } from '../services/contentPlanner.js';
 
 const router = express.Router();
 const WRITE = requireRole('Propriétaire', 'Éditeur', 'Community Manager');
