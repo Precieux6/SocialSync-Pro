@@ -7,7 +7,7 @@ import { HEAVY_FORMATS, LIGHT_FORMATS, LONG_SCRIPT_PARTS, PART_WORDS } from '../
 const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
 const MAX_ATTEMPTS = 2;
 // Plan Vercel Hobby : 60 s maximum par fonction. Budgets réduits en conséquence.
-const MAX_LIGHT_PER_CALL = 4;
+const MAX_LIGHT_PER_CALL = 1;
 const TIME_BUDGET_MS = 50_000;           // cycle automatique
 const STEP_BUDGET_MS = 45_000;           // une étape à la demande
 export const MIN_STEP_START_MS = 40_000; // ne pas lancer un appel Claude sans marge suffisante
