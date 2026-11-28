@@ -1,15 +1,12 @@
 // socialsync-pro-backend/src/services/calendarBlocks.js
-// Semaines du lundi au dimanche. Dates au format AAAA-MM-JJ.
+// Dates et plages du calendrier. Format AAAA-MM-JJ, lundi = jour 0.
 import { loadTemplate } from './weeklyTemplate.js';
 
-const ISO_RE = /^\d{4}-\d{2}-\d{2}$/;
-const DAY_MS = 864e5;
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const PARIS_TZ = 'Europe/Paris';
 
-export const isValidIsoDate = (s) => {
-  if (typeof s !== 'string' || !ISO_RE.test(s)) return false;
-  const d = new Date(`${s}T00:00:00Z`);
-  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === s;
-};
+export const isValidIsoDate = (s) =>
+  DATE_RE.test(String(s || '')) && !Number.isNaN(Date.parse(`${s}T00:00:00Z`));
 
 export const addDays = (iso, n) => {
   const d = new Date(`${iso}T00:00:00Z`);
@@ -17,45 +14,36 @@ export const addDays = (iso, n) => {
   return d.toISOString().slice(0, 10);
 };
 
-// 0 = lundi ... 6 = dimanche
 export const dayIndexOf = (iso) => (new Date(`${iso}T00:00:00Z`).getUTCDay() + 6) % 7;
-
 export const startOfWeek = (iso) => addDays(iso, -dayIndexOf(iso));
-export const endOfWeek = (iso) => addDays(startOfWeek(iso), 6);
-export const mondayOf = startOfWeek;
-
+export const endOfWeek = (weekStart) => addDays(weekStart, 6);
 export const isWeekStart = (iso) => isValidIsoDate(iso) && dayIndexOf(iso) === 0;
 export const isWeekEnd = (iso) => isValidIsoDate(iso) && dayIndexOf(iso) === 6;
-
-// Date du jour à Paris
-export const parisToday = () =>
-  new Intl.DateTimeFormat('en-CA', {
-    timeZone: 'Europe/Paris', year: 'numeric', month: '2-digit', day: '2-digit',
-  }).format(new Date());
 
 // Numéro de semaine ISO (1 à 53)
 export function isoWeekNumber(iso) {
   const d = new Date(`${iso}T00:00:00Z`);
-  const dayNum = (d.getUTCDay() + 6) % 7;
-  d.setUTCDate(d.getUTCDate() - dayNum + 3); // jeudi de la semaine
-  const thursday = d.getTime();
-  const firstThu = new Date(Date.UTC(d.getUTCFullYear(), 0, 4));
-  firstThu.setUTCDate(firstThu.getUTCDate() - ((firstThu.getUTCDay() + 6) % 7) + 3);
-  return 1 + Math.round((thursday - firstThu.getTime()) / (7 * DAY_MS));
+  const dayNum = d.getUTCDay() || 7;
+  d.setUTCDate(d.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  return Math.ceil(((d - yearStart) / 864e5 + 1) / 7);
 }
-
-// Alias conservé pour contentPlanner
 export const weekNumOf = isoWeekNumber;
 
-// Premier et dernier jour d'un mois (monthIndex : 0 = janvier)
+export const parisToday = () =>
+  new Intl.DateTimeFormat('en-CA', {
+    timeZone: PARIS_TZ, year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(new Date());
+
+// Premier et dernier jour d'un mois (monthIndex indexé à partir de 0)
 export function monthRange(year, monthIndex) {
-  const from = `${year}-${String(monthIndex + 1).padStart(2, '0')}-01`;
-  const last = new Date(Date.UTC(year, monthIndex + 1, 0));
-  return { from, to: last.toISOString().slice(0, 10) };
+  const from = new Date(Date.UTC(year, monthIndex, 1)).toISOString().slice(0, 10);
+  const to = new Date(Date.UTC(year, monthIndex + 1, 0)).toISOString().slice(0, 10);
+  return { from, to };
 }
 
-// Crée les publications manquantes sur la plage [from, to] (bornes incluses), d'après le modèle.
-// Ne crée jamais de doublon : comparaison format par format et jour par jour.
+// Crée les publications manquantes d'une plage de dates, d'après le modèle de l'espace.
+// Ne crée jamais de doublon : comparaison format par format, jour par jour.
 export async function ensureRange(db, ownerId, from, to) {
   const { data: existing, error: eErr } = await db
     .from('editorial_posts')
@@ -78,6 +66,7 @@ export async function ensureRange(db, ownerId, from, to) {
   for (let date = from; date <= to; date = addDays(date, 1)) {
     const d = dayIndexOf(date);
     const seen = new Map();
+
     for (const slot of template.days[d]) {
       const key = `${date}|${slot.format}`;
       const occurrence = (seen.get(key) || 0) + 1;
@@ -99,9 +88,8 @@ export async function ensureRange(db, ownerId, from, to) {
     }
   }
 
-  for (let i = 0; i < rows.length; i += 500) {
-    const { error } = await db.from('editorial_posts').insert(rows.slice(i, i + 500));
-    if (error) throw new Error(error.message);
-  }
+  if (rows.length === 0) return 0;
+  const { error } = await db.from('editorial_posts').insert(rows);
+  if (error) throw new Error(error.message);
   return rows.length;
 }
