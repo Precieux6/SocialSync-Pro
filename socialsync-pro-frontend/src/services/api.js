@@ -102,6 +102,7 @@ export const api = {
   profile: {
     get: () => request('/profile'),
     update: (data) => request('/profile', { method: 'PUT', body: data }),
+    acceptTerms: () => request('/profile/terms', { method: 'POST', body: { accepted: true } }),
     changePassword: (currentPassword, newPassword) =>
       request('/profile/password', { method: 'PUT', body: { currentPassword, newPassword } }),
     saveClaudeKey: (apiKey) => request('/profile/claude-key', { method: 'PUT', body: { apiKey } }),
