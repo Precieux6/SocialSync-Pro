@@ -7,6 +7,7 @@ import ResetPassword from './components/ResetPassword';
 import Sidebar from './components/Sidebar';
 import Onboarding from './components/setup/Onboarding';
 import IncidentReportButton from './components/IncidentReportButton';
+import TermsGate from './components/TermsGate';
 import CalendarPage from './pages/CalendarPage';
 import ProfilePage from './pages/ProfilePage';
 import { ToFilmPage, MediaPage, CommentsPage, AnalyticsPage } from './pages/WorkspacePages';
@@ -42,6 +43,7 @@ export default function App() {
   const [menuOpen, setMenuOpen] = useState(false);
   const [toast, setToast] = useState(null);
   const [setup, setSetup] = useState({ loading: true, complete: false, error: null });
+  const [terms, setTerms] = useState({ loading: true, accepted: true });
   // Réinitialisation du mot de passe : lien reçu par e-mail
   const [recovery, setRecovery] = useState(() => window.location.hash.includes('type=recovery'));
 
@@ -64,6 +66,15 @@ export default function App() {
     });
     return () => subscription.unsubscribe();
   }, []);
+
+  // Vérifie l'acceptation des CGU à chaque connexion
+  useEffect(() => {
+    if (!session) return;
+    setTerms({ loading: true, accepted: true });
+    api.profile.get()
+      .then((r) => setTerms({ loading: false, accepted: Boolean(r.terms?.accepted) }))
+      .catch(() => setTerms({ loading: false, accepted: true }));
+  }, [session?.user?.id]);
 
   // Espace propre du propriétaire connecté
   const ownSpace = Boolean(session && isOwner && isOwnSpace && activeSpace?.ownerId === session.user.id);
@@ -134,6 +145,17 @@ export default function App() {
   // L'onboarding ne concerne que le propriétaire sur son propre espace, tant que sa configuration est incomplète
   if (ownSpace && !setup.complete) {
     return <Onboarding onComplete={refreshSetup} onLogout={handleLogout} notify={notify} />;
+  }
+
+  if (terms.loading) return <Loader text="Vérification de votre compte..." />;
+  if (!terms.accepted) {
+    return (
+      <TermsGate
+        notify={notify}
+        onLogout={handleLogout}
+        onAccepted={() => setTerms({ loading: false, accepted: true })}
+      />
+    );
   }
 
   const currentTab = !isOwner && OWNER_TABS.includes(tab) ? 'calendar' : tab;
