@@ -7,10 +7,14 @@ dotenv.config();
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-// Routes accessibles même si le compte est désactivé ou si les CGU ne sont pas acceptées :
-// réactivation, suppression, export, acceptation des CGU et lecture du profil
+// Routes accessibles même si le compte est désactivé : réactivation, suppression, export
 const DEACTIVATION_EXEMPT_PREFIXES = ['/api/account'];
+// Routes accessibles sans acceptation des CGU : compte, acceptation, et acceptation des CGU elle-même
 const TERMS_EXEMPT_PREFIXES = ['/api/account', '/api/profile/terms'];
+
+// GET /api/profile doit rester lisible sans acceptation : il indique au front d'afficher l'écran CGU.
+// Seule la lecture (GET) est exemptée, pas les autres méthodes sur ce chemin.
+const isProfileRead = (method, path) => method === 'GET' && path === '/api/profile';
 
 export const requireAuth = async (req, res, next) => {
   try {
@@ -33,10 +37,13 @@ export const requireAuth = async (req, res, next) => {
       return res.status(401).json({ success: false, error: 'Token invalide ou expiré.' });
     }
 
-    const exempt = DEACTIVATION_EXEMPT_PREFIXES.some((p) => req.originalUrl.startsWith(p));
-    const termsExempt = TERMS_EXEMPT_PREFIXES.some((p) => req.originalUrl.startsWith(p));
+    // Chemin sans query string, pour les comparaisons exactes
+    const path = req.originalUrl.split('?')[0];
+    const deactivationExempt = DEACTIVATION_EXEMPT_PREFIXES.some((p) => path.startsWith(p));
+    const termsExempt = TERMS_EXEMPT_PREFIXES.some((p) => path.startsWith(p))
+      || isProfileRead(req.method, path);
 
-    if (!exempt || !termsExempt) {
+    if (!deactivationExempt || !termsExempt) {
       const { data: profile, error: pErr } = await db
         .from('team_member')
         .select('deactivated_at, terms_version')
@@ -47,7 +54,7 @@ export const requireAuth = async (req, res, next) => {
         return res.status(500).json({ success: false, error: 'Vérification du compte impossible.' });
       }
 
-      if (!exempt && profile?.deactivated_at) {
+      if (!deactivationExempt && profile?.deactivated_at) {
         return res.status(403).json({
           success: false,
           error: 'Compte désactivé. Réactivez-le depuis « Mon profil » pour continuer.',
