@@ -179,7 +179,7 @@ router.get('/', async (req, res) => {
     if (req.userRole === 'Propriétaire') {
       const { data, error: sErr } = await req.db
         .from('owner_settings')
-        .select('claude_key_encrypted, reference_calendar, updated_at')
+        .select('claude_key_encrypted, reference_calendar, auto_generate, updated_at')
         .eq('owner_id', req.user.id)
         .maybeSingle();
       if (sErr) return serverError(res, 'profile/settings', sErr);
@@ -188,6 +188,7 @@ router.get('/', async (req, res) => {
         has_reference_calendar: Boolean(data?.reference_calendar?.content),
         reference_calendar_name: data?.reference_calendar?.source_name ?? null,
         reference_calendar_updated_at: data?.reference_calendar?.updated_at ?? null,
+        auto_generate: Boolean(data?.auto_generate),
         updated_at: data?.updated_at ?? null,
       };
     }
@@ -332,6 +333,19 @@ router.delete('/claude-key', requireOwner, async (req, res) => {
     .eq('owner_id', req.user.id);
   if (error) return serverError(res, 'profile/claude-key delete', error);
   res.json({ success: true });
+});
+
+// Rédaction automatique quotidienne : activée ou désactivée par le propriétaire
+router.put('/auto-generate', requireOwner, async (req, res) => {
+  const enabled = req.body?.enabled === true;
+  const { error } = await req.db
+    .from('owner_settings')
+    .upsert(
+      { owner_id: req.user.id, auto_generate: enabled, updated_at: new Date().toISOString() },
+      { onConflict: 'owner_id' }
+    );
+  if (error) return serverError(res, 'profile/auto-generate', error);
+  res.json({ success: true, autoGenerate: enabled });
 });
 
 // ---------- Calendrier de référence ----------
