@@ -14,6 +14,7 @@ import {
   runWeekStep,
 } from '../services/contentPlanner.js';
 import { runStrategyStep } from '../services/strategyAgent.js';
+import { syncInstagramStats } from '../services/instagramInsights.js';
 import { sendVideoReminders } from '../services/reminders.js';
 
 const router = express.Router();
@@ -28,6 +29,7 @@ const WEEK_BUDGET_MS = 50_000;
 const WEEK_MIN_STEP_MS = Math.max(MIN_STEP_START_MS, 40_000);
 const WEEK_SAFETY_MARGIN_MS = 5_000;
 const STRATEGY_BUDGET_MS = 45_000;
+const STATS_BUDGET_MS = 45_000;
 const STUCK_AFTER_MS = 15 * 60_000;
 const MAX_DETAILS = 5;
 
@@ -470,6 +472,65 @@ async function strategyJob(req, res) {
   }
 }
 
+// GET|POST /api/internal/stats-job : statistiques Instagram des 30 derniers jours, par espace.
+// Appelée chaque jour par GitHub Actions. Un espace sans identifiants Instagram est ignoré.
+async function statsJob(req, res) {
+  if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
+
+  try {
+    const admin = getSupabaseAdmin();
+    const t0 = Date.now();
+
+    const { data: spaces, error } = await admin
+      .from('owner_settings')
+      .select('owner_id, social_accounts_encrypted')
+      .not('social_accounts_encrypted', 'is', null)
+      .range(0, 4999);
+    if (error) throw new Error(error.message);
+
+    const summary = { spaces: 0, synced: 0, skipped: 0, errors: 0, details: [] };
+
+    for (const s of spaces || []) {
+      if (Date.now() - t0 > STATS_BUDGET_MS) {
+        summary.budgetReached = true;
+        break;
+      }
+      summary.spaces += 1;
+
+      try {
+        const raw = decryptSecret(s.social_accounts_encrypted);
+        const creds = raw ? JSON.parse(raw).instagram : null;
+        if (!creds?.accountId || !creds?.accessToken) {
+          summary.skipped += 1;
+          continue;
+        }
+
+        const r = await syncInstagramStats({
+          admin,
+          ownerId: s.owner_id,
+          accountId: creds.accountId,
+          token: creds.accessToken,
+        });
+        summary.synced += 1;
+        if (summary.details.length < MAX_DETAILS) {
+          summary.details.push(`${s.owner_id.slice(0, 8)} : ${r.media} publication(s), ${r.days} jour(s)`);
+        }
+      } catch (err) {
+        console.error('stats-job : espace', s.owner_id, ':', describeError(err));
+        summary.errors += 1;
+        if (summary.details.length < MAX_DETAILS) {
+          summary.details.push(`espace ${s.owner_id.slice(0, 8)} : ${describeError(err)}`);
+        }
+      }
+    }
+
+    res.json({ success: true, ...summary });
+  } catch (err) {
+    console.error('stats-job :', describeError(err));
+    res.status(500).json({ success: false, error: 'Erreur interne du job.', detail: describeError(err) });
+  }
+}
+
 // GET|POST /api/internal/reminders : rappels de tournage, un espace à la fois
 async function remindersJob(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
@@ -514,6 +575,8 @@ router.get('/week-jobs', weekJobs);
 router.post('/week-jobs', weekJobs);
 router.get('/strategy-job', strategyJob);
 router.post('/strategy-job', strategyJob);
+router.get('/stats-job', statsJob);
+router.post('/stats-job', statsJob);
 router.get('/reminders', remindersJob);
 router.post('/reminders', remindersJob);
 
