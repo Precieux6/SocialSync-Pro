@@ -2,39 +2,60 @@ name: SocialSync jobs
 
 on:
   schedule:
-    - cron: '*/5 * * * *'   # week-jobs + publish-due
-    - cron: '17 * * * *'    # content-job (chaque heure)
-    - cron: '37 * * * *'    # scripts-job (chaque heure)
+    - cron: '*/10 * * * *'
+    - cron: '5 * * * *'
+    - cron: '0 4 * * *'
+    - cron: '30 5 * * *'
   workflow_dispatch:
-
-concurrency:
-  group: socialsync-jobs
-  cancel-in-progress: false
+    inputs:
+      job:
+        description: 'Tâche à lancer (vide = selon le déclencheur)'
+        required: false
+        default: ''
 
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 10
     steps:
-      - name: Appeler les jobs SocialSync
+      - name: Choisir les tâches
+        id: pick
         env:
-          BASE_URL: ${{ secrets.APP_BASE_URL }}
-          CRON_SECRET: ${{ secrets.CRON_SECRET }}
-          SCHEDULE: ${{ github.event.schedule }}
+          EVENT_CRON: ${{ github.event.schedule }}
+          MANUAL_JOB: ${{ github.event.inputs.job }}
         run: |
-          case "$SCHEDULE" in
-            "17 * * * *") JOBS="content-job" ;;
-            "37 * * * *") JOBS="scripts-job" ;;
-            *)            JOBS="week-jobs publish-due" ;;
-          esac
+          if [ -n "$MANUAL_JOB" ]; then
+            echo "paths=$MANUAL_JOB" >> "$GITHUB_OUTPUT"
+          else
+            case "$EVENT_CRON" in
+              "*/10 * * * *") echo "paths=publish-due week-jobs" >> "$GITHUB_OUTPUT" ;;
+              "5 * * * *")    echo "paths=reminders" >> "$GITHUB_OUTPUT" ;;
+              "0 4 * * *")    echo "paths=strategy-job" >> "$GITHUB_OUTPUT" ;;
+              "30 5 * * *")   echo "paths=content-job scripts-job" >> "$GITHUB_OUTPUT" ;;
+              *)              echo "paths=publish-due week-jobs reminders" >> "$GITHUB_OUTPUT" ;;
+            esac
+          fi
 
-          for job in $JOBS; do
+      - name: Appeler les routes internes
+        env:
+          API_BASE_URL: ${{ secrets.API_BASE_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          PATHS: ${{ steps.pick.outputs.paths }}
+        run: |
+          set -u
+          if [ -z "$API_BASE_URL" ] || [ -z "$CRON_SECRET" ]; then
+            echo "Secret manquant : API_BASE_URL ou CRON_SECRET absent."
+            exit 1
+          fi
+          failed=0
+          for job in $PATHS; do
             echo "→ $job"
-            if ! curl -sS --fail-with-body --max-time 90 \
-                 -X POST \
+            if ! curl -sS --max-time 90 -X POST \
                  -H "X-Cron-Secret: $CRON_SECRET" \
-                 "$BASE_URL/api/internal/$job"; then
-              echo "::warning::$job en échec"
+                 "$API_BASE_URL/api/internal/$job"; then
+              echo "Échec de $job"
+              failed=1
             fi
             echo
           done
+          exit $failed
