@@ -3,8 +3,9 @@ import express from 'express';
 import multer from 'multer';
 import * as XLSX from 'xlsx';
 import dotenv from 'dotenv';
-import { requireOwner } from '../middleware/auth.js';
+import { requireOwner, requireRole } from '../middleware/auth.js';
 import { encryptSecret } from '../utils/crypto.js';
+import { getSupabaseAdmin } from '../utils/supabaseAdmin.js';
 import { TERMS_VERSION } from '../config/legal.js';
 
 dotenv.config();
@@ -18,6 +19,8 @@ const SHEET_EXT = ['.xlsx', '.xls'];
 const PROFILE_COLUMNS = 'id, name, email, bio, avatar, timezone, terms_version';
 const AVATAR_PATH = '/storage/v1/object/public/avatars/';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+// Rôles autorisés à activer ou désactiver la rédaction automatique de l'espace
+const AUTOMATION_ROLES = ['Propriétaire', 'Éditeur', 'Community Manager'];
 
 const upload = multer({
   storage: multer.memoryStorage(),
@@ -176,6 +179,7 @@ router.get('/', async (req, res) => {
       profile = created;
     }
 
+    // Réglages de l'espace, réservés au propriétaire
     let settings = null;
     if (req.userRole === 'Propriétaire') {
       const { data, error: sErr } = await req.db
@@ -194,6 +198,22 @@ router.get('/', async (req, res) => {
       };
     }
 
+    // État de la rédaction automatique de l'espace, lisible par tous sauf le relecteur.
+    // Lu avec le client administrateur : la RLS de owner_settings ne laisse pas lire un membre.
+    let automation = null;
+    if (req.userRole !== 'Relecteur / Client') {
+      const { data: os, error: aErr } = await getSupabaseAdmin()
+        .from('owner_settings')
+        .select('auto_generate')
+        .eq('owner_id', req.ownerId)
+        .maybeSingle();
+      if (aErr) return serverError(res, 'profile/automation', aErr);
+      automation = {
+        autoGenerate: Boolean(os?.auto_generate),
+        canToggle: AUTOMATION_ROLES.includes(req.userRole),
+      };
+    }
+
     res.json({
       success: true,
       profile: profile ?? {
@@ -207,6 +227,7 @@ router.get('/', async (req, res) => {
       },
       space: { ownerId: req.ownerId, role: req.userRole },
       settings,
+      automation,
       terms: {
         currentVersion: TERMS_VERSION,
         accepted: (profile?.terms_version ?? null) === TERMS_VERSION,
@@ -364,13 +385,14 @@ router.delete('/claude-key', requireOwner, async (req, res) => {
   res.json({ success: true });
 });
 
-// Rédaction automatique quotidienne : activée ou désactivée par le propriétaire
-router.put('/auto-generate', requireOwner, async (req, res) => {
+// Rédaction automatique de l'espace : activable par le propriétaire, l'éditeur et le community manager.
+// Écriture avec le client administrateur, sur l'espace actif (req.ownerId), et non sur l'identifiant de l'utilisateur.
+router.put('/auto-generate', requireRole(...AUTOMATION_ROLES), async (req, res) => {
   const enabled = req.body?.enabled === true;
-  const { error } = await req.db
+  const { error } = await getSupabaseAdmin()
     .from('owner_settings')
     .upsert(
-      { owner_id: req.user.id, auto_generate: enabled, updated_at: new Date().toISOString() },
+      { owner_id: req.ownerId, auto_generate: enabled, updated_at: new Date().toISOString() },
       { onConflict: 'owner_id' }
     );
   if (error) return serverError(res, 'profile/auto-generate', error);
