@@ -150,6 +150,15 @@ export const api = {
     themes: () => request('/calendar/themes'),
     updateTheme: (weekStart, title) =>
       request(`/calendar/themes/${weekStart}`, { method: 'PUT', body: { title } }),
+    // Thématique d'un jour (AAAA-MM-JJ) : lecture avec repli sur le thème de la semaine
+    dailyTheme: (date) => request(`/calendar/daily-themes/${date}`),
+    // Enregistre la thématique et remet à zéro le contenu IA du jour.
+    // includeValidated = true réécrit aussi les contenus déjà validés.
+    saveDailyTheme: (date, title, includeValidated = false) =>
+      request(`/calendar/daily-themes/${date}`, {
+        method: 'PUT',
+        body: { title, includeValidated },
+      }),
     // Plage du lundi au dimanche (YYYY-MM-DD)
     posts: (from, to) => request(`/calendar/posts?from=${from}&to=${to}`),
     createPost: (data) => request('/calendar/posts', { method: 'POST', body: data }),
