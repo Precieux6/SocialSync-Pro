@@ -10,6 +10,7 @@ import {
   runContentAutomation,
   runWeekStep,
 } from '../services/contentPlanner.js';
+import { runStrategyStep } from '../services/strategyAgent.js';
 import { sendVideoReminders } from '../services/reminders.js';
 
 const router = express.Router();
@@ -23,6 +24,7 @@ const WEEK_BUDGET_MS = 50_000;
 // Une étape ne démarre que si elle dispose d'au moins ce temps, et jamais avec moins de 40 s pour Claude
 const WEEK_MIN_STEP_MS = Math.max(MIN_STEP_START_MS, 40_000);
 const WEEK_SAFETY_MARGIN_MS = 5_000;
+const STRATEGY_BUDGET_MS = 45_000;
 const STUCK_AFTER_MS = 15 * 60_000;
 const MAX_DETAILS = 5;
 
@@ -396,6 +398,72 @@ async function weekJobs(req, res) {
   }
 }
 
+// GET|POST /api/internal/strategy-job : propose le thème et les thématiques de la prochaine semaine sans thème.
+// Un passage par espace, une semaine au plus. Appelée chaque jour par GitHub Actions.
+async function strategyJob(req, res) {
+  if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
+
+  try {
+    const admin = getSupabaseAdmin();
+    const t0 = Date.now();
+    const today = parisToday();
+
+    const { data: spaces, error } = await admin
+      .from('owner_settings')
+      .select('owner_id, claude_key_encrypted, reference_calendar')
+      .not('claude_key_encrypted', 'is', null)
+      .eq('auto_generate', true)
+      .range(0, 4999);
+    if (error) throw new Error(error.message);
+
+    const summary = { spaces: 0, proposed: 0, skipped: 0, errors: 0, details: [] };
+
+    for (const s of spaces || []) {
+      const remaining = STRATEGY_BUDGET_MS - (Date.now() - t0);
+      if (remaining <= 0) break;
+      summary.spaces += 1;
+
+      const reference = s.reference_calendar?.content
+        ? String(s.reference_calendar.content).slice(0, 100000)
+        : null;
+
+      try {
+        const apiKey = decryptSecret(s.claude_key_encrypted);
+        if (!apiKey) throw new Error('clé illisible');
+
+        const r = await runStrategyStep({
+          db: admin,
+          ownerId: s.owner_id,
+          apiKey,
+          reference,
+          today,
+          budgetMs: remaining,
+        });
+
+        if (r.proposed) {
+          summary.proposed += 1;
+          if (summary.details.length < MAX_DETAILS) {
+            summary.details.push(`${r.weekStart} : « ${r.theme} »`);
+          }
+        } else {
+          summary.skipped += 1;
+        }
+      } catch (err) {
+        console.error('strategy-job : espace', s.owner_id, ':', describeError(err));
+        summary.errors += 1;
+        if (summary.details.length < MAX_DETAILS) {
+          summary.details.push(`espace ${s.owner_id.slice(0, 8)} : ${describeError(err)}`);
+        }
+      }
+    }
+
+    res.json({ success: true, today, ...summary });
+  } catch (err) {
+    console.error('strategy-job :', describeError(err));
+    res.status(500).json({ success: false, error: 'Erreur interne du job.', detail: describeError(err) });
+  }
+}
+
 // GET|POST /api/internal/reminders : rappels de tournage, un espace à la fois
 async function remindersJob(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
@@ -438,6 +506,8 @@ router.get('/scripts-job', scriptsJob);
 router.post('/scripts-job', scriptsJob);
 router.get('/week-jobs', weekJobs);
 router.post('/week-jobs', weekJobs);
+router.get('/strategy-job', strategyJob);
+router.post('/strategy-job', strategyJob);
 router.get('/reminders', remindersJob);
 router.post('/reminders', remindersJob);
 
