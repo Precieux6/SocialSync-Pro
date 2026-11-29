@@ -407,6 +407,7 @@ export default function CalendarPage({ notify }) {
               onUpdated={onPostUpdated}
               onDeleted={onPostDeleted}
               onClose={() => setSelectedId(null)}
+              onRefresh={load}
               notify={notify}
             />
           </div>
