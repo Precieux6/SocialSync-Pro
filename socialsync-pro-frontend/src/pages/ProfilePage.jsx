@@ -30,6 +30,7 @@ export default function ProfilePage({ notify }) {
   const [accountState, setAccountState] = useState(null);
   const [confirmText, setConfirmText] = useState('');
   const [dangerBusy, setDangerBusy] = useState(false);
+  const [autoBusy, setAutoBusy] = useState(false);
 
   useEffect(() => {
     if (!myProfile && !user) return;
@@ -101,6 +102,21 @@ export default function ProfilePage({ notify }) {
       if (notify) notify(e.message);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const toggleAutoGenerate = async (e) => {
+    setAutoBusy(true);
+    try {
+      await api.profile.setAutoGenerate(e.target.checked);
+      await loadSettings();
+      if (notify) {
+        notify(e.target.checked ? 'Rédaction automatique activée.' : 'Rédaction automatique désactivée.');
+      }
+    } catch (err) {
+      if (notify) notify(err.message);
+    } finally {
+      setAutoBusy(false);
     }
   };
 
@@ -259,6 +275,22 @@ export default function ProfilePage({ notify }) {
                 onSaved={loadSettings}
                 notify={notify}
               />
+            </div>
+            <div className="space-y-3">
+              <h4 className="font-serif font-bold text-sm text-stone-900">Rédaction automatique</h4>
+              <label className="flex items-center justify-between gap-4 bg-[#F4EFE6] border border-[#E2D5C3] rounded-2xl p-4 cursor-pointer">
+                <span className="text-xs text-stone-700">
+                  Rédiger chaque jour les publications des semaines à venir, dès qu'elles sont dues.
+                  Nécessite la clé Claude et le calendrier de référence.
+                </span>
+                <input
+                  type="checkbox"
+                  checked={Boolean(settings?.auto_generate)}
+                  disabled={!settings || autoBusy}
+                  onChange={toggleAutoGenerate}
+                  className="w-5 h-5 accent-stone-900 shrink-0"
+                />
+              </label>
             </div>
           </div>
         )}
