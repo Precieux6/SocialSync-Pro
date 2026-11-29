@@ -125,6 +125,8 @@ export const api = {
       });
     },
     deleteReferenceCalendar: () => request('/profile/reference-calendar', { method: 'DELETE' }),
+    setAutoGenerate: (enabled) =>
+      request('/profile/auto-generate', { method: 'PUT', body: { enabled } }),
   },
 
   account: {
