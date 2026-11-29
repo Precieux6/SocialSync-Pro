@@ -5,6 +5,7 @@ import * as XLSX from 'xlsx';
 import dotenv from 'dotenv';
 import { requireOwner } from '../middleware/auth.js';
 import { encryptSecret } from '../utils/crypto.js';
+import { TERMS_VERSION } from '../config/legal.js';
 
 dotenv.config();
 const router = express.Router();
@@ -14,7 +15,7 @@ const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY;
 const MAX_CALENDAR_CHARS = 100000;
 const TEXT_EXT = ['.csv', '.txt', '.md'];
 const SHEET_EXT = ['.xlsx', '.xls'];
-const PROFILE_COLUMNS = 'id, name, email, bio, avatar, timezone';
+const PROFILE_COLUMNS = 'id, name, email, bio, avatar, timezone, terms_version';
 const AVATAR_PATH = '/storage/v1/object/public/avatars/';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -202,9 +203,14 @@ router.get('/', async (req, res) => {
         bio: '',
         avatar: '',
         timezone: 'Europe/Paris',
+        terms_version: null,
       },
       space: { ownerId: req.ownerId, role: req.userRole },
       settings,
+      terms: {
+        currentVersion: TERMS_VERSION,
+        accepted: (profile?.terms_version ?? null) === TERMS_VERSION,
+      },
     });
   } catch (err) {
     serverError(res, 'profile/get (global)', err);
@@ -254,6 +260,29 @@ router.put('/', async (req, res) => {
   } catch (err) {
     serverError(res, 'profile/update (global)', err);
   }
+});
+
+// POST /api/profile/terms : enregistre l'acceptation de la version courante des CGU.
+// Route exemptée du blocage CGU dans le middleware, sinon l'utilisateur ne pourrait jamais accepter.
+router.post('/terms', async (req, res) => {
+  if (req.body?.accepted !== true) {
+    return res.status(400).json({ success: false, error: 'Acceptation requise.' });
+  }
+  const now = new Date().toISOString();
+  const { error } = await req.db
+    .from('team_member')
+    .upsert(
+      {
+        id: req.user.id,
+        email: req.user.email,
+        name: defaultName(req.user),
+        terms_version: TERMS_VERSION,
+        terms_accepted_at: now,
+      },
+      { onConflict: 'id' }
+    );
+  if (error) return serverError(res, 'profile/terms', error);
+  res.json({ success: true, termsVersion: TERMS_VERSION, acceptedAt: now });
 });
 
 router.put('/password', async (req, res) => {
