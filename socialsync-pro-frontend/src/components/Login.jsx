@@ -9,6 +9,7 @@ export default function Login() {
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [fullName, setFullName] = useState('');
+  const [termsOk, setTermsOk] = useState(false);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState(null);
   const [successMsg, setSuccessMsg] = useState(null);
@@ -18,6 +19,7 @@ export default function Login() {
     setErrorMsg(null);
     setSuccessMsg(null);
     setShowPassword(false);
+    setTermsOk(false);
   };
 
   const handleSubmit = async (e) => {
@@ -31,11 +33,21 @@ export default function Login() {
         await api.auth.forgotPassword(email.trim());
         setSuccessMsg("Si un compte existe pour cette adresse, un e-mail avec un lien de réinitialisation vient d'être envoyé.");
       } else if (mode === 'signup') {
-        // Le profil est créé par le trigger SQL ; aucun rôle n'est choisi ici (rôles par invitation uniquement)
+        if (!termsOk) {
+          setErrorMsg('Acceptez les Conditions générales et la Politique de confidentialité pour créer un compte.');
+          return;
+        }
+        // Le profil est créé par le trigger SQL ; aucun rôle n'est choisi ici (rôles par invitation uniquement).
+        // L'horodatage est une indication : le serveur exige l'acceptation via POST /api/profile/terms.
         const { error } = await supabase.auth.signUp({
           email,
           password,
-          options: { data: { full_name: fullName } },
+          options: {
+            data: {
+              full_name: fullName,
+              terms_accepted_at: new Date().toISOString(),
+            },
+          },
         });
         if (error) {
           setErrorMsg(error.message);
@@ -43,6 +55,7 @@ export default function Login() {
           setSuccessMsg('Compte créé avec succès ! Vous pouvez maintenant vous connecter.');
           setMode('login');
           setPassword('');
+          setTermsOk(false);
         }
       } else {
         const { error } = await supabase.auth.signInWithPassword({ email, password });
@@ -157,9 +170,26 @@ export default function Login() {
             </div>
           )}
 
+          {mode === 'signup' && (
+            <label className="flex items-start gap-3 text-xs text-stone-800 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={termsOk}
+                onChange={(e) => setTermsOk(e.target.checked)}
+                className="mt-0.5 w-4 h-4 shrink-0"
+              />
+              <span>
+                J'ai lu et j'accepte les{' '}
+                <a href="/cgu.html" target="_blank" rel="noreferrer" className="underline">Conditions générales d'utilisation</a>{' '}
+                et la{' '}
+                <a href="/confidentialite.html" target="_blank" rel="noreferrer" className="underline">Politique de confidentialité</a>.
+              </span>
+            </label>
+          )}
+
           <button
             type="submit"
-            disabled={loading}
+            disabled={loading || (mode === 'signup' && !termsOk)}
             className="w-full py-3.5 bg-stone-900 hover:bg-stone-800 text-amber-200 font-bold text-xs rounded-2xl transition-all shadow-md uppercase tracking-wider disabled:opacity-50"
           >
             {buttonLabel}
