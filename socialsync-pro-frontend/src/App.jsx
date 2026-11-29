@@ -77,13 +77,14 @@ export default function App() {
     return () => window.removeEventListener(TERMS_REQUIRED_EVENT, onTermsRequired);
   }, []);
 
-  // Vérifie l'acceptation des CGU à chaque connexion
+  // Vérifie l'acceptation des CGU à chaque connexion.
+  // Un refus explicite du serveur (451) bloque l'accès ; une simple erreur réseau ne bloque pas.
   useEffect(() => {
     if (!session) return;
     setTerms({ loading: true, accepted: true });
     api.profile.get()
       .then((r) => setTerms({ loading: false, accepted: Boolean(r.terms?.accepted) }))
-      .catch(() => setTerms({ loading: false, accepted: true }));
+      .catch((e) => setTerms({ loading: false, accepted: !TERMS_MESSAGE.test(e.message) }));
   }, [session?.user?.id]);
 
   // Espace propre du propriétaire connecté
