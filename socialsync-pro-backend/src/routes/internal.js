@@ -4,6 +4,9 @@ import crypto from 'crypto';
 import { getSupabaseAdmin } from '../utils/supabaseAdmin.js';
 import { decryptSecret } from '../utils/crypto.js';
 import { publishInstagram } from '../services/publishers/instagram.js';
+import { publishFacebook } from '../services/publishers/facebook.js';
+import { publishYouTube } from '../services/publishers/youtube.js';
+import { publishTikTok } from '../services/publishers/tiktok.js';
 import { parisToday } from '../services/calendarBlocks.js';
 import {
   MIN_STEP_START_MS,
@@ -30,6 +33,9 @@ const MAX_DETAILS = 5;
 
 const PUBLISHERS = {
   instagram: publishInstagram,
+  facebook: publishFacebook,
+  youtube: publishYouTube,
+  tiktok: publishTikTok,
 };
 
 // Comparaison en temps constant pour éviter les attaques par timing
