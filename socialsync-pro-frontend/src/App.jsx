@@ -16,6 +16,9 @@ import { api, TERMS_REQUIRED_EVENT } from './services/api';
 
 const OWNER_TABS = ['team', 'apis'];
 
+// Message renvoyé par le serveur quand les CGU ne sont pas acceptées (code 451)
+const TERMS_MESSAGE = /Acceptez les Conditions/;
+
 const Loader = ({ text = 'Chargement de SocialSync Pro...' }) => (
   <div className="min-h-screen bg-[#FAF7F2] flex items-center justify-center text-xs font-bold uppercase tracking-widest text-stone-500">
     {text}
@@ -97,6 +100,12 @@ export default function App() {
       const r = await api.setup.status();
       setSetup({ loading: false, complete: r.complete, error: null });
     } catch (e) {
+      // CGU non acceptées : l'écran d'acceptation prend le relais, pas le message d'erreur
+      if (TERMS_MESSAGE.test(e.message)) {
+        setTerms({ loading: false, accepted: false });
+        setSetup({ loading: false, complete: false, error: null });
+        return;
+      }
       setSetup({ loading: false, complete: false, error: e.message });
     }
   }, [isOwner, activeSpace, session?.user?.id]);
@@ -136,6 +145,20 @@ export default function App() {
   if (!session) return <Login />;
   if (!activeSpace || setup.loading) return <Loader text="Préparation de votre espace..." />;
 
+  // CGU non acceptées : écran d'acceptation, avant tout autre écran
+  if (!terms.loading && !terms.accepted) {
+    return (
+      <TermsGate
+        notify={notify}
+        onLogout={handleLogout}
+        onAccepted={() => {
+          setTerms({ loading: false, accepted: true });
+          refreshSetup();
+        }}
+      />
+    );
+  }
+
   if (setup.error && ownSpace) {
     return (
       <div className="min-h-screen bg-[#FAF7F2] flex items-center justify-center p-4">
@@ -155,15 +178,6 @@ export default function App() {
   }
 
   if (terms.loading) return <Loader text="Vérification de votre compte..." />;
-  if (!terms.accepted) {
-    return (
-      <TermsGate
-        notify={notify}
-        onLogout={handleLogout}
-        onAccepted={() => setTerms({ loading: false, accepted: true })}
-      />
-    );
-  }
 
   const currentTab = !isOwner && OWNER_TABS.includes(tab) ? 'calendar' : tab;
 
