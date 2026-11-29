@@ -2,10 +2,10 @@ name: SocialSync jobs
 
 on:
   schedule:
-    - cron: '*/10 * * * *'
-    - cron: '5 * * * *'
-    - cron: '0 4 * * *'
-    - cron: '30 5 * * *'
+    - cron: '*/10 * * * *'   # publication et rédaction des semaines
+    - cron: '5 * * * *'      # rappels de tournage
+    - cron: '0 4 * * *'      # agent stratégique
+    - cron: '30 5 * * *'     # rédaction automatique quotidienne
   workflow_dispatch:
     inputs:
       job:
@@ -16,7 +16,7 @@ on:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - name: Choisir les tâches
         id: pick
@@ -47,14 +47,56 @@ jobs:
             echo "Secret manquant : API_BASE_URL ou CRON_SECRET absent."
             exit 1
           fi
+
+          # Appel HTTP d'une route interne ; affiche la réponse JSON
+          call() {
+            curl -sS --max-time 90 -X POST \
+              -H "X-Cron-Secret: $CRON_SECRET" \
+              "$API_BASE_URL/api/internal/$1"
+          }
+
+          # Vrai si la réponse JSON contient "success": true
+          is_ok() {
+            [ "$(echo "$1" | jq -r '.success // false' 2>/dev/null)" = "true" ]
+          }
+
+          # week-jobs fait une étape par appel (budget serveur d'environ 50 s).
+          # On relance jusqu'à pending = 0, avec un arrêt en cas d'erreur.
+          drain_weeks() {
+            for i in $(seq 1 30); do
+              body=$(call week-jobs) || { echo "Échec réseau de week-jobs"; return 1; }
+              echo "week-jobs #$i : $body"
+              if ! is_ok "$body"; then echo "week-jobs refusé"; return 1; fi
+
+              errors=$(echo "$body" | jq -r '.errors // 0' 2>/dev/null || echo 0)
+              if [ "$errors" != "0" ]; then
+                echo "Erreurs détectées : arrêt (voir details dans la réponse)."
+                return 1
+              fi
+
+              pending=$(echo "$body" | jq -r '.pending // 0' 2>/dev/null || echo 0)
+              if [ "$pending" = "0" ]; then
+                echo "Toutes les semaines en file sont rédigées."
+                return 0
+              fi
+              sleep 2
+            done
+            echo "Limite de passages atteinte : la suite se fera au prochain déclenchement."
+            return 0
+          }
+
           failed=0
           for job in $PATHS; do
             echo "→ $job"
-            if ! curl -sS --max-time 90 -X POST \
-                 -H "X-Cron-Secret: $CRON_SECRET" \
-                 "$API_BASE_URL/api/internal/$job"; then
-              echo "Échec de $job"
-              failed=1
+            if [ "$job" = "week-jobs" ]; then
+              drain_weeks || failed=1
+            else
+              body=$(call "$job") || { echo "Échec réseau de $job"; failed=1; body=""; }
+              [ -n "$body" ] && echo "$body"
+              if [ -n "$body" ] && ! is_ok "$body"; then
+                echo "Échec de $job"
+                failed=1
+              fi
             fi
             echo
           done
