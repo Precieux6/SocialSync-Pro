@@ -6,6 +6,7 @@ import Login from './components/Login';
 import ResetPassword from './components/ResetPassword';
 import Sidebar from './components/Sidebar';
 import Onboarding from './components/setup/Onboarding';
+import IncidentReportButton from './components/IncidentReportButton';
 import CalendarPage from './pages/CalendarPage';
 import ProfilePage from './pages/ProfilePage';
 import { ToFilmPage, MediaPage, CommentsPage, AnalyticsPage } from './pages/WorkspacePages';
@@ -201,6 +202,8 @@ export default function App() {
       <main className="flex-1 min-w-0 overflow-y-auto p-4 md:p-8 space-y-6">
         {renderPage()}
       </main>
+
+      <IncidentReportButton notify={notify} page={currentTab} />
     </div>
   );
 }
