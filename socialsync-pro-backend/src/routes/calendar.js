@@ -11,7 +11,11 @@ import {
   parisToday,
   startOfWeek,
 } from '../services/calendarBlocks.js';
-import { resetGeneratedPost, resetGeneratedWeek } from '../services/regeneration.js';
+import {
+  resetGeneratedPost,
+  resetGeneratedPosts,
+  resetGeneratedWeek,
+} from '../services/regeneration.js';
 import { FORMATS } from '../config/formats.js';
 
 const router = express.Router();
@@ -123,13 +127,28 @@ async function loadPost(req, id) {
   return data;
 }
 
-// Une semaine est commencée dès que son lundi est passé ou est aujourd'hui : ses contenus ne sont plus réécrits
-const weekStarted = (weekStart) => weekStart <= parisToday();
+// Nombre de publications d'un jour que la remise à zéro protégerait (contenu validé, non publié)
+async function countValidatedOnDay(req, date) {
+  const { data, error } = await req.db
+    .from('editorial_posts')
+    .select('id')
+    .eq('owner_id', req.ownerId)
+    .eq('post_date', date)
+    .eq('is_adhoc', false)
+    .eq('status', 'brouillon')
+    .not('reviewed_at', 'is', null)
+    .is('manual_edited_at', null);
+  if (error) throw new Error(error.message);
+  return data?.length ?? 0;
+}
 
 // Une valeur vide et une valeur absente sont équivalentes
 const emptyish = (v) => v === null || v === undefined || v === '' || (Array.isArray(v) && v.length === 0);
 const sameContent = (a, b) =>
   JSON.stringify(emptyish(a) ? null : a) === JSON.stringify(emptyish(b) ? null : b);
+
+// Vrai si la semaine a déjà commencé (information renvoyée à l'interface)
+const weekStarted = (weekStart) => weekStart <= parisToday();
 
 router.get('/themes', async (req, res) => {
   try {
@@ -146,9 +165,9 @@ router.get('/themes', async (req, res) => {
   }
 });
 
-// Thème d'une semaine (lundi au format AAAA-MM-JJ).
-// Titre modifié et semaine non commencée : contenus IA non modifiés et non validés remis à zéro.
-// Dans tous les cas, la semaine est mise en file (gen_requested_at) et poursuivie par week-jobs.
+// Thème d'une semaine (lundi au format AAAA-MM-JJ). Modifiable même si la semaine a commencé.
+// Un changement de titre remet à zéro les contenus IA non validés et non modifiés de la semaine,
+// puis met la semaine en file (gen_requested_at) pour une nouvelle rédaction.
 router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
   const weekStart = String(req.params.weekStart || '');
   const title = String(req.body?.title || '').trim().slice(0, 200);
@@ -168,14 +187,14 @@ router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
     if (pErr) return res.status(500).json({ success: false, error: pErr.message });
 
     const titleChanged = String(prev?.title ?? '').trim() !== title;
-    const started = weekStarted(weekStart);
-
     if (prev && !titleChanged) {
-      return res.json({ success: true, generation: { queued: false, reset: false, started, weekStart } });
+      return res.json({
+        success: true,
+        generation: { queued: false, reset: false, started: weekStarted(weekStart), weekStart },
+      });
     }
 
-    const reset = titleChanged && !started;
-    if (reset) await resetGeneratedWeek(req.db, req.ownerId, weekStart);
+    const resetCount = await resetGeneratedWeek(req.db, req.ownerId, weekStart);
 
     const now = new Date().toISOString();
     const { data, error } = await req.db
@@ -197,7 +216,100 @@ router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
     res.json({
       success: true,
       updatedWeek: data,
-      generation: { queued: true, reset, started, weekStart },
+      generation: {
+        queued: true,
+        reset: true,
+        resetCount,
+        started: weekStarted(weekStart),
+        weekStart,
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Thématique d'un jour : lecture, avec le thème de la semaine en repli
+router.get('/daily-themes/:date', async (req, res) => {
+  const date = String(req.params.date || '');
+  if (!isValidIsoDate(date)) return res.status(400).json({ success: false, error: 'Date invalide.' });
+
+  try {
+    const [dayRes, weekRes] = await Promise.all([
+      req.db
+        .from('daily_themes')
+        .select('title, source, updated_at')
+        .eq('owner_id', req.ownerId)
+        .eq('post_date', date)
+        .maybeSingle(),
+      req.db
+        .from('weeks_themes')
+        .select('title')
+        .eq('owner_id', req.ownerId)
+        .eq('week_start', startOfWeek(date))
+        .maybeSingle(),
+    ]);
+    if (dayRes.error) return res.status(500).json({ success: false, error: dayRes.error.message });
+    if (weekRes.error) return res.status(500).json({ success: false, error: weekRes.error.message });
+
+    res.json({
+      success: true,
+      date,
+      title: dayRes.data?.title ?? null,
+      source: dayRes.data?.source ?? null,
+      weekTheme: weekRes.data?.title ?? null,
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Thématique d'un jour. Titre vide = retour au thème de la semaine.
+// Remet à zéro les contenus IA du jour (non publiés, non modifiés à la main).
+// Les contenus validés ne sont réécrits que si includeValidated est vrai.
+router.put('/daily-themes/:date', THEME_EDITORS, async (req, res) => {
+  const date = String(req.params.date || '');
+  if (!isValidIsoDate(date)) return res.status(400).json({ success: false, error: 'Date invalide.' });
+
+  const title = String(req.body?.title || '').trim().slice(0, 200);
+  const includeValidated = req.body?.includeValidated === true;
+
+  try {
+    if (title) {
+      const { error } = await req.db
+        .from('daily_themes')
+        .upsert([{
+          owner_id: req.ownerId,
+          user_id: req.user.id,
+          post_date: date,
+          title,
+          source: 'humaine',
+          updated_at: new Date().toISOString(),
+        }], { onConflict: 'owner_id,post_date' });
+      if (error) return res.status(500).json({ success: false, error: error.message });
+    } else {
+      const { error } = await req.db
+        .from('daily_themes')
+        .delete()
+        .eq('owner_id', req.ownerId)
+        .eq('post_date', date);
+      if (error) return res.status(500).json({ success: false, error: error.message });
+    }
+
+    const skippedValidated = includeValidated ? 0 : await countValidatedOnDay(req, date);
+    const reset = await resetGeneratedPosts(req.db, req.ownerId, {
+      from: date,
+      to: date,
+      includeValidated,
+    });
+
+    res.json({
+      success: true,
+      date,
+      dailyTheme: title || null,
+      reset,
+      skippedValidated,
+      weekStart: startOfWeek(date),
     });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -340,7 +452,7 @@ router.put('/posts/:id', async (req, res) => {
       }
     }
 
-    // Régénération : les champs IA envoyés par l'éditeur (anciens) ne doivent pas être réécrits
+    // Régénération : les champs IA envoyés par l'éditeur ne doivent pas être réécrits
     if (generation?.reset) {
       for (const k of AI_KEYS) delete patch[k];
     } else if (contentChanged) {
