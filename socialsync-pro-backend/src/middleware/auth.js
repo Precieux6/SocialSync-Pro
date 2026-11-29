@@ -1,19 +1,17 @@
 // socialsync-pro-backend/src/middleware/auth.js
 import { createClient } from '@supabase/supabase-js';
 import dotenv from 'dotenv';
+import { TERMS_VERSION } from '../config/legal.js';
 
 dotenv.config();
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-// Routes accessibles même si le compte est désactivé : réactivation et suppression
+// Routes accessibles même si le compte est désactivé ou si les CGU ne sont pas acceptées :
+// réactivation, suppression, export, acceptation des CGU et lecture du profil
 const DEACTIVATION_EXEMPT_PREFIXES = ['/api/account'];
+const TERMS_EXEMPT_PREFIXES = ['/api/account', '/api/profile/terms'];
 
-// 1. Vérifie le token de l'utilisateur.
-// 2. Bloque les comptes désactivés (sauf routes exemptées).
-// 3. Détermine l'espace actif (en-tête X-Owner-Id, sinon son propre espace).
-// 4. Récupère son rôle dans cet espace via my_role_in (RLS s'applique).
-// Toutes les routes utilisent ensuite req.db, client lié au JWT de l'utilisateur.
 export const requireAuth = async (req, res, next) => {
   try {
     const header = req.headers.authorization || '';
@@ -25,7 +23,6 @@ export const requireAuth = async (req, res, next) => {
       return res.status(401).json({ success: false, error: 'Token manquant.' });
     }
 
-    // Client lié au JWT : auth.uid() et RLS fonctionnent dans toutes les requêtes
     const db = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_ANON_KEY, {
       global: { headers: { Authorization: `Bearer ${token}` } },
       auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
@@ -36,22 +33,34 @@ export const requireAuth = async (req, res, next) => {
       return res.status(401).json({ success: false, error: 'Token invalide ou expiré.' });
     }
 
-    // Compte désactivé : accès bloqué hors routes de réactivation / suppression
     const exempt = DEACTIVATION_EXEMPT_PREFIXES.some((p) => req.originalUrl.startsWith(p));
-    if (!exempt) {
+    const termsExempt = TERMS_EXEMPT_PREFIXES.some((p) => req.originalUrl.startsWith(p));
+
+    if (!exempt || !termsExempt) {
       const { data: profile, error: pErr } = await db
         .from('team_member')
-        .select('deactivated_at')
+        .select('deactivated_at, terms_version')
         .eq('id', user.id)
         .maybeSingle();
       if (pErr) {
-        console.error('requireAuth/deactivation :', pErr);
+        console.error('requireAuth/profil :', pErr);
         return res.status(500).json({ success: false, error: 'Vérification du compte impossible.' });
       }
-      if (profile?.deactivated_at) {
+
+      if (!exempt && profile?.deactivated_at) {
         return res.status(403).json({
           success: false,
           error: 'Compte désactivé. Réactivez-le depuis « Mon profil » pour continuer.',
+        });
+      }
+
+      // Le profil n'existe pas encore (première connexion) : il est créé par GET /api/profile
+      const accepted = profile?.terms_version === TERMS_VERSION;
+      if (!termsExempt && profile && !accepted) {
+        return res.status(451).json({
+          success: false,
+          code: 'TERMS_REQUIRED',
+          error: 'Acceptez les Conditions générales et la Politique de confidentialité pour continuer.',
         });
       }
     }
@@ -84,7 +93,6 @@ export const requireAuth = async (req, res, next) => {
   }
 };
 
-// Usage : router.post('/x', requireRole('Propriétaire'), handler)
 export const requireRole = (...allowed) => (req, res, next) => {
   if (!allowed.includes(req.userRole)) {
     return res.status(403).json({ success: false, error: 'Permissions insuffisantes.' });
