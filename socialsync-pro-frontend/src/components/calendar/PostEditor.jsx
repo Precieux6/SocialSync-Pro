@@ -1,7 +1,7 @@
 // socialsync-pro-frontend/src/components/calendar/PostEditor.jsx
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { api, uploadFile } from '../../services/api';
-import { addDays } from '../../utils/calendarGrid';
+import { useAuth } from '../../context/AuthContext';
 
 const PLATFORMS = [
   { id: 'instagram', label: 'Instagram' },
@@ -12,12 +12,18 @@ const PLATFORMS = [
 
 const SUGGESTED_TAGS = ['@followers', '@everyone'];
 const MAX_TAGS = 30;
-// Formats filmés : médias vidéo, script et miniature
-const VIDEO_FORMAT_LIST = ['Vidéo courte', 'Vidéo long format', 'Séance YouTube', 'Live'];
+const READ_ONLY_ROLE = 'Relecteur / Client';
 // Instagram n'accepte que le JPEG pour les images publiées via l'API
 const ACCEPTED_IMAGE_TYPES = 'image/jpeg, image/jpg';
-// Une semaine peut compter plusieurs étapes avant d'atteindre la publication modifiée
-const MAX_REGEN_STEPS = 12;
+
+const addDays = (iso, n) => {
+  const d = new Date(`${iso}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+};
+
+// Lundi de la semaine qui contient la date donnée
+const mondayOf = (iso) => addDays(iso, -((new Date(`${iso}T00:00:00Z`).getUTCDay() + 6) % 7));
 
 const toForm = (post) => ({
   brief: post.brief || '',
@@ -53,8 +59,10 @@ export default function PostEditor({
   onUpdated,
   onDeleted,
   onClose,
+  onRefresh,
   notify,
 }) {
+  const { userRole } = useAuth();
   const [form, setForm] = useState(toForm(post));
   const [platform, setPlatform] = useState(post.platform || 'instagram');
   const [tagInput, setTagInput] = useState('');
@@ -64,13 +72,27 @@ export default function PostEditor({
   const [busy, setBusy] = useState(false);
   const [uploadingMedia, setUploadingMedia] = useState(false);
 
+  // Thématique du jour
+  const [dayInfo, setDayInfo] = useState({ title: null, source: null, weekTheme: null });
+  const [dayDraft, setDayDraft] = useState('');
+
   const readOnly = post.status === 'publie';
+  const canEditDay = Boolean(userRole) && userRole !== READ_ONLY_ROLE;
+  const dayLocked = post.status === 'programme';
   const canDelete = post.is_adhoc && !readOnly;
-  const isVideo = VIDEO_FORMAT_LIST.includes(post.format);
+  const isVideo = ['Vidéo courte', 'Séance YouTube', 'Live'].includes(post.format);
   const isCarrousel = post.format === 'Carrousel';
   // Contenu généré par l'IA et pas encore relu : bloque programmation et publication
   const needsReview = Boolean(post.ai_generated_at && !post.reviewed_at);
-  const briefChanged = form.brief.trim() !== (post.brief || '').trim();
+
+  useEffect(() => {
+    api.calendar.dailyTheme(post.post_date)
+      .then((r) => {
+        setDayInfo({ title: r.title, source: r.source, weekTheme: r.weekTheme });
+        setDayDraft(r.title || '');
+      })
+      .catch(() => {});
+  }, [post.post_date]);
 
   const set = (key, value) => setForm((f) => ({ ...f, [key]: value }));
 
@@ -138,67 +160,22 @@ export default function PostEditor({
     }
   };
 
-  // Téléchargement du script en texte brut
-  const downloadScript = () => {
+  const downloadScript = (format) => {
     const content = `TITRE DU POST : ${post.format} (${post.post_date})\nTHÈME : ${themeTitle}\n\nSCRIPT :\n${form.script || 'Aucun script rédigé.'}`;
-    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const blob = new Blob([content], { type: format === 'pdf' ? 'application/pdf' : 'application/msword' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `script-post-${post.id}.txt`;
+    a.download = `script-post-${post.id}.${format}`;
     a.click();
     URL.revokeObjectURL(url);
-    notify('Script téléchargé (.txt)');
+    notify(`Script téléchargé au format ${format.toUpperCase()}`);
   };
 
-  // Relit la publication depuis le calendrier (la semaine ouverte par weekStart)
-  const refreshPost = async (weekStart) => {
-    const r = await api.calendar.posts(weekStart, addDays(weekStart, 6));
-    return (r.posts || []).find((p) => p.id === post.id) || null;
-  };
-
-  // Rédige la semaine étape par étape, jusqu'à ce que la publication modifiée ait un contenu
-  const regenerate = async (weekStart) => {
-    for (let step = 0; step < MAX_REGEN_STEPS; step++) {
-      const r = await api.ai.generateWeek(weekStart);
-      if (r.done || !r.generated) return;
-      const fresh = await refreshPost(weekStart).catch(() => null);
-      if (fresh?.caption?.trim()) return;
-    }
-  };
-
-  // Enregistre les champs. Un brief modifié sur un contenu validé demande une confirmation.
-  const persist = async () => {
-    if (briefChanged && post.reviewed_at && post.status !== 'programme') {
-      const ok = window.confirm(
-        'Ce contenu est validé. Modifier le brief le remplacera par une nouvelle rédaction. Continuer ?'
-      );
-      if (!ok) return null;
-    }
-    return api.calendar.updatePost(post.id, { ...form, platform });
-  };
-
-  // Suite logique après enregistrement : régénération si le backend l'a demandée
-  const afterSave = async (r) => {
-    const gen = r.generation;
-
-    if (gen?.reset) {
-      notify('Brief enregistré. Rédaction du contenu en cours…');
-      let fresh = null;
-      try {
-        await regenerate(gen.weekStart);
-      } finally {
-        fresh = await refreshPost(gen.weekStart).catch(() => null);
-        onUpdated(fresh || r.post);
-      }
-      notify('Contenu régénéré. Relisez-le avant de valider.');
-      onClose();
-      return;
-    }
-
-    if (gen?.skipped) notify(gen.skipped);
-    else notify('Publication enregistrée.');
+  const save = async () => {
+    const r = await api.calendar.updatePost(post.id, { ...form, platform });
     onUpdated(r.post);
+    return r.post;
   };
 
   const withBusy = async (fn) => {
@@ -212,21 +189,61 @@ export default function PostEditor({
     }
   };
 
+  // Relit la semaine et met à jour cette publication dans l'affichage et le formulaire
+  const reloadPost = async () => {
+    const weekStart = mondayOf(post.post_date);
+    const r = await api.calendar.posts(weekStart, addDays(weekStart, 6));
+    const fresh = (r.posts || []).find((p) => p.id === post.id);
+    if (fresh) {
+      onUpdated(fresh);
+      setForm(toForm(fresh));
+    }
+  };
+
+  // Enregistre la thématique du jour, remet à zéro le contenu IA du jour, puis rédige à nouveau.
+  // Si des contenus validés existent ce jour-là, l'utilisateur confirme avant de les réécrire.
+  const regenerateDay = () =>
+    withBusy(async () => {
+      const title = dayDraft.trim();
+      let r = await api.calendar.saveDailyTheme(post.post_date, title, false);
+
+      if (r.skippedValidated > 0) {
+        const ok = window.confirm(
+          `${r.skippedValidated} publication(s) validée(s) ce jour-là seront aussi réécrites. Continuer ?`
+        );
+        if (ok) r = await api.calendar.saveDailyTheme(post.post_date, title, true);
+      }
+
+      const weekStart = mondayOf(post.post_date);
+      let produced = 0;
+      for (let step = 0; step < 40; step++) {
+        const g = await api.ai.generateWeek(weekStart);
+        if (g.done) break;
+        if (!g.generated && !g.skipped) {
+          throw new Error("Rédaction interrompue : une publication n'a pas pu être rédigée.");
+        }
+        produced += g.generated || 0;
+      }
+
+      setDayInfo((d) => ({ ...d, title: title || null, source: title ? 'humaine' : null }));
+      await reloadPost();
+      if (onRefresh) await onRefresh();
+
+      notify(produced
+        ? `Thématique enregistrée. ${produced} élément(s) rédigé(s).`
+        : 'Thématique enregistrée. Aucun contenu à réécrire (publications modifiées à la main ou déjà programmées).');
+    });
+
   const onSave = () =>
     withBusy(async () => {
-      const r = await persist();
-      if (!r) return;
-      await afterSave(r);
+      await save();
+      notify('Publication enregistrée.');
     });
 
   const onValidate = () =>
     withBusy(async () => {
-      if (briefChanged) {
-        notify("Enregistrez d'abord votre modification de brief.");
-        return;
-      }
-      const saved = await api.calendar.updatePost(post.id, { ...form, platform });
-      onUpdated(saved.post);
+      // On enregistre d'abord les modifications, puis on valide la version affichée
+      await save();
       const r = await api.calendar.validate(post.id);
       onUpdated(r.post);
       notify('Contenu validé.');
@@ -258,29 +275,18 @@ export default function PostEditor({
       }
     });
 
-  const onSchedule = () => {
-    if (briefChanged) {
-      notify("Enregistrez d'abord votre modification de brief, puis programmez.");
-      return;
-    }
+  const onSchedule = () =>
     withBusy(async () => {
-      const saved = await api.calendar.updatePost(post.id, { ...form, platform });
-      onUpdated(saved.post);
+      await save();
       const r = await api.calendar.schedule(post.id, scheduleAt);
       onUpdated(r.post);
       notify('Publication programmée.');
     });
-  };
 
   const onPublishNow = () => {
-    if (briefChanged) {
-      notify("Enregistrez d'abord votre modification de brief, puis publiez.");
-      return;
-    }
     if (!window.confirm('Publier maintenant ?')) return;
     withBusy(async () => {
-      const saved = await api.calendar.updatePost(post.id, { ...form, platform });
-      onUpdated(saved.post);
+      await save();
       const r = await api.calendar.publishNow(post.id);
       onUpdated(r.post);
       notify(r.message || 'Publication enregistrée.');
@@ -317,7 +323,7 @@ export default function PostEditor({
           <h3 className="font-serif font-bold text-xl text-stone-900 mt-1">
             {post.format} · {post.post_date}
           </h3>
-          <p className="text-xs text-stone-500">Thème : {themeTitle}</p>
+          <p className="text-xs text-stone-500">Thème de la semaine : {themeTitle}</p>
         </div>
         <button onClick={onClose} type="button" className="text-xs font-bold text-stone-600 hover:text-stone-900 px-4 py-2 bg-[#F4EFE6] border border-[#E2D5C3] rounded-xl">
           Fermer ✕
@@ -343,6 +349,42 @@ export default function PostEditor({
           </button>
         </div>
       )}
+
+      {/* Thématique du jour */}
+      <section className="space-y-2 p-4 bg-[#F4EFE6]/70 rounded-2xl border border-[#E2D5C3]">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+          <label className="text-xs font-bold uppercase tracking-wider text-stone-800">Thématique du jour</label>
+          <span className="text-[10px] text-stone-500">
+            {dayInfo.source === 'agent' ? 'Proposée par l’agent' : 'Saisie par vous'}
+            {dayInfo.title ? '' : ' · aucune thématique propre : thème de la semaine'}
+          </span>
+        </div>
+        <input
+          type="text"
+          value={dayDraft}
+          maxLength={200}
+          disabled={!canEditDay || busy}
+          onChange={(e) => setDayDraft(e.target.value)}
+          placeholder={dayInfo.weekTheme ? `Repli : ${dayInfo.weekTheme}` : 'Ex. : Protection énergétique du foyer'}
+          className={inputClass}
+        />
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <p className="text-[10px] text-stone-500">
+            Laissez vide pour reprendre le thème de la semaine. Les contenus modifiés à la main ne sont pas réécrits.
+          </p>
+          {canEditDay && (
+            <button
+              type="button"
+              onClick={regenerateDay}
+              disabled={busy || dayLocked || readOnly}
+              title={dayLocked ? 'Annulez la programmation pour modifier la thématique' : undefined}
+              className="px-4 py-2 rounded-xl bg-stone-900 text-amber-200 text-xs font-bold shadow hover:bg-stone-800 whitespace-nowrap disabled:opacity-50"
+            >
+              {busy ? 'Rédaction en cours...' : 'Modifier et générer 🤖'}
+            </button>
+          )}
+        </div>
+      </section>
 
       {/* Onglets horizontaux des réseaux sociaux */}
       <div className="space-y-2">
@@ -377,11 +419,6 @@ export default function PostEditor({
           placeholder="Intention du post, angle, points clés à aborder."
           className={inputClass}
         />
-        {briefChanged && !readOnly && (
-          <p className="text-[11px] font-bold text-gold-700">
-            Enregistrer ce brief réécrira le contenu de cette publication.
-          </p>
-        )}
       </section>
 
       {/* Médias / vidéo */}
@@ -484,13 +521,14 @@ export default function PostEditor({
         <section className="space-y-3 p-4 bg-[#F4EFE6]/70 rounded-2xl border border-[#E2D5C3]">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <label className="text-xs font-bold uppercase tracking-wider text-stone-800">Script de la vidéo (À lire)</label>
-            <button
-              type="button"
-              onClick={downloadScript}
-              className="px-3 py-1.5 bg-stone-900 text-amber-200 text-xs font-bold rounded-xl shadow hover:bg-stone-800"
-            >
-              📥 Télécharger (.txt)
-            </button>
+            <div className="flex gap-2">
+              <button type="button" onClick={() => downloadScript('pdf')} className="px-3 py-1.5 bg-red-700 text-white text-xs font-bold rounded-xl shadow hover:bg-red-800">
+                📥 PDF
+              </button>
+              <button type="button" onClick={() => downloadScript('docx')} className="px-3 py-1.5 bg-blue-700 text-white text-xs font-bold rounded-xl shadow hover:bg-blue-800">
+                📥 Word
+              </button>
+            </div>
           </div>
           <textarea
             rows={4}
@@ -639,7 +677,7 @@ export default function PostEditor({
               </button>
             )}
             <button onClick={onSave} disabled={busy} type="button" className="px-4 py-2.5 rounded-xl bg-[#F4EFE6] border border-[#E2D5C3] text-stone-800 text-xs font-bold hover:bg-[#E8DFC9] whitespace-nowrap">
-              {briefChanged ? 'Enregistrer et régénérer' : 'Enregistrer'}
+              Enregistrer
             </button>
             {post.status === 'programme' ? (
               <button onClick={onCancelSchedule} disabled={busy} type="button" className="px-4 py-2.5 rounded-xl bg-red-100 text-red-700 text-xs font-bold whitespace-nowrap">
