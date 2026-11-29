@@ -17,6 +17,9 @@ const UPLOAD_RULES = {
   },
 };
 
+// Événement émis quand le serveur refuse l'accès tant que les CGU ne sont pas acceptées
+export const TERMS_REQUIRED_EVENT = 'socialsync:terms-required';
+
 let activeSpaceId = localStorage.getItem(STORAGE_KEY);
 
 export const getActiveSpaceId = () => activeSpaceId;
@@ -51,6 +54,13 @@ async function fetchWithTimeout(url, options, timeoutMs = DEFAULT_TIMEOUT_MS) {
   }
 }
 
+// Signale à l'application que les CGU doivent être acceptées avant de continuer
+function notifyIfTermsRequired(res, json) {
+  if (res.status === 451 && json?.code === 'TERMS_REQUIRED') {
+    window.dispatchEvent(new CustomEvent(TERMS_REQUIRED_EVENT));
+  }
+}
+
 async function request(path, { method = 'GET', body, space = true, timeoutMs } = {}) {
   const { headers } = await authHeaders({ space });
   if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -66,6 +76,8 @@ async function request(path, { method = 'GET', body, space = true, timeoutMs } =
   );
 
   const json = await res.json().catch(() => ({ success: false, error: 'Réponse invalide du serveur.' }));
+  notifyIfTermsRequired(res, json);
+
   if (!res.ok || json.success === false) {
     throw new Error(json.error || json.message || `Erreur ${res.status}`);
   }
@@ -121,6 +133,7 @@ export const api = {
           body: form,
         });
         const json = await res.json().catch(() => ({ success: false, error: 'Réponse invalide du serveur.' }));
+        notifyIfTermsRequired(res, json);
         if (!res.ok || json.success === false) throw new Error(json.error || `Erreur ${res.status}`);
         return json;
       });
