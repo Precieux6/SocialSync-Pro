@@ -24,6 +24,7 @@ export default function ProfilePage({ notify }) {
   const [saving, setSaving] = useState(false);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [settings, setSettings] = useState(null);
+  const [automation, setAutomation] = useState(null);
   const [form, setForm] = useState({ name: '', bio: '', avatar: '', timezone: 'Europe/Paris' });
   const [pw, setPw] = useState({ current: '', next: '', confirm: '' });
 
@@ -42,11 +43,12 @@ export default function ProfilePage({ notify }) {
     });
   }, [myProfile, user]);
 
+  // Charge les réglages : « settings » pour le propriétaire, « automation » pour tous sauf le relecteur
   const loadSettings = async () => {
-    if (!isOwner) return;
     try {
       const r = await api.profile.get();
       setSettings(r.settings);
+      setAutomation(r.automation);
     } catch (e) {
       if (notify) notify(e.message);
     }
@@ -65,7 +67,7 @@ export default function ProfilePage({ notify }) {
     loadSettings();
     loadAccountState();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOwner]);
+  }, [userRole]);
 
   const onAvatar = async (e) => {
     const file = e.target.files?.[0];
@@ -105,13 +107,15 @@ export default function ProfilePage({ notify }) {
     }
   };
 
+  // Active ou désactive la rédaction automatique de l'espace de travail sélectionné
   const toggleAutoGenerate = async (e) => {
+    const enabled = e.target.checked;
     setAutoBusy(true);
     try {
-      await api.profile.setAutoGenerate(e.target.checked);
-      await loadSettings();
+      await api.profile.setAutoGenerate(enabled);
+      setAutomation((a) => ({ ...(a || {}), autoGenerate: enabled }));
       if (notify) {
-        notify(e.target.checked ? 'Rédaction automatique activée.' : 'Rédaction automatique désactivée.');
+        notify(enabled ? 'Rédaction automatique activée pour cet espace.' : 'Rédaction automatique désactivée.');
       }
     } catch (err) {
       if (notify) notify(err.message);
@@ -217,7 +221,7 @@ export default function ProfilePage({ notify }) {
           <div>
             <h3 className="font-serif font-bold text-lg text-stone-900">{displayName}</h3>
             <span className="text-xs text-stone-500">{profileData.email || user?.email}</span>
-            <span className="ml-2 text-[10px] font-bold text-gold-800">{isOwner ? 'Propriétaire' : 'Membre'}</span>
+            <span className="ml-2 text-[10px] font-bold text-gold-800">{isOwner ? 'Propriétaire' : userRole || 'Membre'}</span>
           </div>
         </div>
 
@@ -261,6 +265,27 @@ export default function ProfilePage({ notify }) {
           </div>
         </div>
 
+        {/* Rédaction automatique : visible pour tous les membres, modifiable par propriétaire, éditeur et community manager */}
+        {automation && (
+          <div className="pt-6 border-t border-[#E2D5C3] space-y-3">
+            <h4 className="font-serif font-bold text-sm text-stone-900">Rédaction automatique de l'espace</h4>
+            <label className="flex items-center justify-between gap-4 bg-[#F4EFE6] border border-[#E2D5C3] rounded-2xl p-4 cursor-pointer">
+              <span className="text-xs text-stone-700">
+                Rédige chaque jour les publications des semaines à venir et propose les thèmes manquants.
+                Utilise la clé Claude et le calendrier de référence de l'espace, configurés par son propriétaire.
+                {!automation.canToggle && <em className="block mt-1 text-stone-500">Seuls l'éditeur, le community manager et le propriétaire peuvent la modifier.</em>}
+              </span>
+              <input
+                type="checkbox"
+                checked={automation.autoGenerate}
+                disabled={!automation.canToggle || autoBusy}
+                onChange={toggleAutoGenerate}
+                className="w-5 h-5 accent-stone-900 shrink-0"
+              />
+            </label>
+          </div>
+        )}
+
         {isOwner && (
           <div className="pt-6 border-t border-[#E2D5C3] space-y-6">
             <div className="space-y-3">
@@ -275,22 +300,6 @@ export default function ProfilePage({ notify }) {
                 onSaved={loadSettings}
                 notify={notify}
               />
-            </div>
-            <div className="space-y-3">
-              <h4 className="font-serif font-bold text-sm text-stone-900">Rédaction automatique</h4>
-              <label className="flex items-center justify-between gap-4 bg-[#F4EFE6] border border-[#E2D5C3] rounded-2xl p-4 cursor-pointer">
-                <span className="text-xs text-stone-700">
-                  Rédiger chaque jour les publications des semaines à venir, dès qu'elles sont dues.
-                  Nécessite la clé Claude et le calendrier de référence.
-                </span>
-                <input
-                  type="checkbox"
-                  checked={Boolean(settings?.auto_generate)}
-                  disabled={!settings || autoBusy}
-                  onChange={toggleAutoGenerate}
-                  className="w-5 h-5 accent-stone-900 shrink-0"
-                />
-              </label>
             </div>
           </div>
         )}
