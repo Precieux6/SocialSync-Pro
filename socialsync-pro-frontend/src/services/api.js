@@ -212,6 +212,12 @@ export const api = {
     remove: (id) => request(`/examples/${id}`, { method: 'DELETE' }),
   },
 
+  incidents: {
+    create: (data) => request('/incidents', { method: 'POST', body: data }),
+    list: () => request('/incidents'),
+    resolve: (id) => request(`/incidents/${id}/resolve`, { method: 'PUT' }),
+  },
+
   auth: {
     forgotPassword: (email) =>
       request('/auth/forgot-password', { method: 'POST', body: { email }, space: false }),
