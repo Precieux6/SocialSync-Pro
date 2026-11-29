@@ -12,7 +12,7 @@ import CalendarPage from './pages/CalendarPage';
 import ProfilePage from './pages/ProfilePage';
 import { ToFilmPage, MediaPage, CommentsPage, AnalyticsPage } from './pages/WorkspacePages';
 import { TeamPage, ApisPage } from './pages/AdminPages';
-import { api } from './services/api';
+import { api, TERMS_REQUIRED_EVENT } from './services/api';
 
 const OWNER_TABS = ['team', 'apis'];
 
@@ -65,6 +65,13 @@ export default function App() {
       if (event === 'PASSWORD_RECOVERY') setRecovery(true);
     });
     return () => subscription.unsubscribe();
+  }, []);
+
+  // Une route renvoie 451 (CGU non acceptées) : on affiche l'écran d'acceptation
+  useEffect(() => {
+    const onTermsRequired = () => setTerms({ loading: false, accepted: false });
+    window.addEventListener(TERMS_REQUIRED_EVENT, onTermsRequired);
+    return () => window.removeEventListener(TERMS_REQUIRED_EVENT, onTermsRequired);
   }, []);
 
   // Vérifie l'acceptation des CGU à chaque connexion
