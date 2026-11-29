@@ -9,8 +9,5 @@
   ],
   "routes": [
     { "src": "/(.*)", "dest": "src/server.js" }
-  ],
-  "crons": [
-    { "path": "/api/internal/reminders", "schedule": "0 16 * * *" }
   ]
 }
