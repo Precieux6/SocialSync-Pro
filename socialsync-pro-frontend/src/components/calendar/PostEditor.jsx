@@ -1,5 +1,15 @@
 // socialsync-pro-frontend/src/components/calendar/PostEditor.jsx
 import React, { useEffect, useState } from 'react';
+import {
+  Document,
+  Packer,
+  Paragraph,
+  TextRun,
+  Footer,
+  AlignmentType,
+  BorderStyle,
+} from 'docx';
+import { jsPDF } from 'jspdf';
 import { api, uploadFile } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 
@@ -15,6 +25,18 @@ const MAX_TAGS = 30;
 const READ_ONLY_ROLE = 'Relecteur / Client';
 // Instagram n'accepte que le JPEG pour les images publiées via l'API
 const ACCEPTED_IMAGE_TYPES = 'image/jpeg, image/jpg';
+
+// Charte graphique de l'application, reprise dans les exports
+const BRAND = {
+  appName: 'SocialSync Pro',
+  tagline: 'STUDIO ÉDITORIAL MULTI-PLATEFORMES',
+  burgundy: [126, 48, 59],   // #7E303B
+  gold: [214, 172, 102],     // #D6AC66
+  goldDark: [158, 118, 49],  // #9E7631
+  ink: [28, 25, 23],         // #1C1917
+  muted: [120, 113, 108],    // stone-500
+  paper: [244, 239, 230],    // #F4EFE6
+};
 
 const addDays = (iso, n) => {
   const d = new Date(`${iso}T00:00:00Z`);
@@ -50,6 +72,201 @@ const toLocalInputValue = (date, tz) => {
   }).formatToParts(date);
   const v = (type) => parts.find((p) => p.type === type).value;
   return `${v('year')}-${v('month')}-${v('day')}T${v('hour')}:${v('minute')}`;
+};
+
+// ---------- Exports : PDF et Word aux couleurs de SocialSync Pro ----------
+
+// Un paragraphe entre crochets est une indication de mise en scène : affiché en italique
+const isStageDirection = (text) => text.trim().startsWith('[');
+
+// Construit un vrai PDF avec en-tête, bloc d'informations, script et pied de page
+const buildPdf = ({ title, theme, date, format, script }) => {
+  const pdf = new jsPDF({ unit: 'pt', format: 'a4' });
+  const W = pdf.internal.pageSize.getWidth();
+  const H = pdf.internal.pageSize.getHeight();
+  const M = 56;
+  const contentW = W - M * 2;
+  const BODY_TOP = 112;
+  const BODY_BOTTOM = H - 70;
+  let y = BODY_TOP;
+
+  const newPageIfNeeded = (needed) => {
+    if (y + needed > BODY_BOTTOM) {
+      pdf.addPage();
+      y = BODY_TOP;
+    }
+  };
+
+  // Titre
+  pdf.setFont('times', 'bold');
+  pdf.setFontSize(20);
+  pdf.setTextColor(...BRAND.ink);
+  for (const line of pdf.splitTextToSize(title, contentW)) {
+    pdf.text(line, M, y);
+    y += 26;
+  }
+  y += 6;
+
+  // Bloc d'informations sur fond crème avec une barre dorée à gauche
+  const infoLines = [
+    ['Format', format],
+    ['Thème de la semaine', theme],
+    ['Date de publication', date],
+  ];
+  const boxH = infoLines.length * 18 + 16;
+  pdf.setFillColor(...BRAND.paper);
+  pdf.rect(M, y, contentW, boxH, 'F');
+  pdf.setFillColor(...BRAND.gold);
+  pdf.rect(M, y, 3, boxH, 'F');
+
+  let iy = y + 22;
+  infoLines.forEach(([label, value]) => {
+    pdf.setFont('helvetica', 'bold');
+    pdf.setFontSize(9);
+    pdf.setTextColor(...BRAND.goldDark);
+    pdf.text(label.toUpperCase(), M + 16, iy);
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(10);
+    pdf.setTextColor(...BRAND.ink);
+    pdf.text(String(value || '-'), M + 170, iy);
+    iy += 18;
+  });
+  y += boxH + 26;
+
+  // Titre de section
+  newPageIfNeeded(40);
+  pdf.setFont('helvetica', 'bold');
+  pdf.setFontSize(10);
+  pdf.setTextColor(...BRAND.burgundy);
+  pdf.text('SCRIPT À LIRE', M, y);
+  y += 8;
+  pdf.setDrawColor(...BRAND.gold);
+  pdf.setLineWidth(0.8);
+  pdf.line(M, y, M + contentW, y);
+  y += 20;
+
+  // Corps du script
+  const paragraphs = (script || 'Aucun script rédigé.')
+    .split(/\n+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  for (const paragraph of paragraphs) {
+    const stage = isStageDirection(paragraph);
+    pdf.setFont('helvetica', stage ? 'italic' : 'normal');
+    pdf.setFontSize(11);
+    pdf.setTextColor(...(stage ? BRAND.muted : BRAND.ink));
+    for (const line of pdf.splitTextToSize(paragraph, contentW)) {
+      newPageIfNeeded(17);
+      pdf.text(line, M, y);
+      y += 17;
+    }
+    y += 9;
+  }
+
+  // En-tête et pied de page sur chaque page, numérotation finale
+  const total = pdf.internal.getNumberOfPages();
+  for (let i = 1; i <= total; i++) {
+    pdf.setPage(i);
+
+    pdf.setFillColor(...BRAND.burgundy);
+    pdf.rect(0, 0, W, 72, 'F');
+    pdf.setFillColor(...BRAND.gold);
+    pdf.rect(0, 72, W, 3, 'F');
+
+    pdf.setFont('times', 'bold');
+    pdf.setFontSize(18);
+    pdf.setTextColor(255, 255, 255);
+    pdf.text(BRAND.appName, M, 38);
+
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(7.5);
+    pdf.setTextColor(...BRAND.gold);
+    pdf.text(BRAND.tagline, M, 54);
+
+    pdf.setDrawColor(...BRAND.gold);
+    pdf.setLineWidth(0.5);
+    pdf.line(M, H - 48, W - M, H - 48);
+
+    pdf.setFont('helvetica', 'normal');
+    pdf.setFontSize(8);
+    pdf.setTextColor(...BRAND.muted);
+    pdf.text(`Document généré depuis ${BRAND.appName}`, M, H - 34);
+    pdf.text(`Page ${i} / ${total}`, W - M, H - 34, { align: 'right' });
+  }
+
+  return pdf.output('blob');
+};
+
+// Construit un vrai fichier .docx avec titre coloré, bloc d'informations et pied de page
+const buildDocx = async ({ title, theme, date, format, script }) => {
+  const info = [
+    ['Format', format],
+    ['Thème de la semaine', theme],
+    ['Date de publication', date],
+  ];
+
+  const children = [
+    new Paragraph({
+      spacing: { after: 120 },
+      border: { bottom: { color: 'D6AC66', space: 6, style: BorderStyle.SINGLE, size: 12 } },
+      children: [new TextRun({ text: BRAND.appName.toUpperCase(), bold: true, color: '7E303B', size: 20, characterSpacing: 40 })],
+    }),
+    new Paragraph({
+      spacing: { before: 240, after: 240 },
+      children: [new TextRun({ text: title, bold: true, size: 36, color: '1C1917', font: 'Georgia' })],
+    }),
+    ...info.map(([label, value]) => new Paragraph({
+      spacing: { after: 60 },
+      children: [
+        new TextRun({ text: `${label} : `, bold: true, color: '9E7631', size: 20 }),
+        new TextRun({ text: String(value || '-'), size: 20, color: '1C1917' }),
+      ],
+    })),
+    new Paragraph({
+      spacing: { before: 360, after: 200 },
+      border: { bottom: { color: 'D6AC66', space: 4, style: BorderStyle.SINGLE, size: 8 } },
+      children: [new TextRun({ text: 'SCRIPT À LIRE', bold: true, color: '7E303B', size: 20, characterSpacing: 20 })],
+    }),
+  ];
+
+  const paragraphs = (script || 'Aucun script rédigé.')
+    .split(/\n+/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  for (const paragraph of paragraphs) {
+    const stage = isStageDirection(paragraph);
+    children.push(new Paragraph({
+      spacing: { after: 180, line: 320 },
+      children: [new TextRun({ text: paragraph, italics: stage, color: stage ? '78716C' : '1C1917', size: 22 })],
+    }));
+  }
+
+  const doc = new Document({
+    sections: [{
+      properties: {},
+      footers: {
+        default: new Footer({
+          children: [new Paragraph({
+            alignment: AlignmentType.RIGHT,
+            children: [new TextRun({ text: `Document généré depuis ${BRAND.appName}`, color: '78716C', size: 16 })],
+          })],
+        }),
+      },
+      children,
+    }],
+  });
+  return Packer.toBlob(doc);
+};
+
+const saveBlob = (blob, filename) => {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
 };
 
 export default function PostEditor({
@@ -160,16 +377,24 @@ export default function PostEditor({
     }
   };
 
-  const downloadScript = (format) => {
-    const content = `TITRE DU POST : ${post.format} (${post.post_date})\nTHÈME : ${themeTitle}\n\nSCRIPT :\n${form.script || 'Aucun script rédigé.'}`;
-    const blob = new Blob([content], { type: format === 'pdf' ? 'application/pdf' : 'application/msword' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `script-post-${post.id}.${format}`;
-    a.click();
-    URL.revokeObjectURL(url);
-    notify(`Script téléchargé au format ${format.toUpperCase()}`);
+  // Export du script en vrai PDF ou vrai Word, avec la charte de l'application
+  const downloadScript = async (format) => {
+    const data = {
+      title: `Script : ${post.format}`,
+      theme: themeTitle,
+      date: post.post_date,
+      format: post.format,
+      script: form.script,
+    };
+    try {
+      const blob = format === 'pdf'
+        ? buildPdf(data)
+        : await buildDocx(data);
+      saveBlob(blob, `script-post-${post.id}.${format}`);
+      notify(`Script téléchargé au format ${format.toUpperCase()}`);
+    } catch (err) {
+      notify(`Export ${format.toUpperCase()} impossible : ${err.message}`);
+    }
   };
 
   const save = async () => {
