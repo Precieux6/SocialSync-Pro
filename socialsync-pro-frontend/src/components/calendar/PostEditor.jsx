@@ -10,7 +10,7 @@ import {
   BorderStyle,
 } from 'docx';
 import { jsPDF } from 'jspdf';
-import { api, uploadFile } from '../../services/api';
+import { api, uploadFile, uploadFileWithProgress } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 
 const PLATFORMS = [
@@ -280,7 +280,7 @@ const saveBlob = (blob, filename) => {
 
 const getVideoFilename = (url, postId) => {
   try {
-    const clean = decodeURIComponent(url.split('?')[0]);
+    const clean = decodeURIComponent(String(url || '').split('?')[0]);
     const last = clean.split('/').pop();
     return last || `video-post-${postId}.mp4`;
   } catch {
@@ -307,6 +307,7 @@ export default function PostEditor({
   );
   const [busy, setBusy] = useState(false);
   const [uploadingMedia, setUploadingMedia] = useState(false);
+  const [uploadBanner, setUploadBanner] = useState(null);
   const [downloadingVideo, setDownloadingVideo] = useState(false);
   const [quota, setQuota] = useState({
     usedBytes: 0,
@@ -402,13 +403,21 @@ export default function PostEditor({
     set('media_urls', form.media_urls.filter((_, i) => i !== index));
   };
 
-  // Liaison vidéo avec contrôle du quota 3 Go / 7 jours et indexation médiathèque
+  // Liaison vidéo avec progression en pourcentage, contrôle du quota 3 Go / 7 jours et gestion d'erreur dédiée
   const handleVideoUpload = async (e) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
 
     setUploadingMedia(true);
+    setUploadBanner({
+      fileName: file.name,
+      sizeLabel: formatBytes(file.size),
+      percent: 1,
+      stage: 'Vérification du quota 3 Go / 7 jours...',
+      error: null,
+    });
+
     try {
       const qCheck = await api.media.quota(file.size);
       if (qCheck?.quota) setQuota(qCheck.quota);
@@ -418,8 +427,24 @@ export default function PostEditor({
         );
       }
 
-      const storagePath = `posts/${post.id}/video_${Date.now()}_${file.name}`;
-      const url = await uploadFile('videos', storagePath, file);
+      const safe = file.name.replace(/[^\w.\-]+/g, '_');
+      const storagePath = `posts/${post.id}/video_${Date.now()}_${safe}`;
+      const url = await uploadFileWithProgress('videos', storagePath, file, ({ percent, stage }) => {
+        setUploadBanner((prev) => ({
+          ...(prev || { fileName: file.name, sizeLabel: formatBytes(file.size) }),
+          percent,
+          stage,
+          error: null,
+        }));
+      });
+
+      setUploadBanner((prev) => ({
+        ...(prev || { fileName: file.name, sizeLabel: formatBytes(file.size) }),
+        percent: 100,
+        stage: 'Enregistrement dans la médiathèque et liaison à la publication...',
+        error: null,
+      }));
+
       const mediaKind = post.format === 'Vidéo courte' ? 'short' : 'long';
 
       const reg = await api.media.register({
@@ -439,21 +464,35 @@ export default function PostEditor({
       const updated = await api.calendar.updatePost(post.id, { ...form, platform, video_url: url });
       onUpdated(updated.post);
       set('video_url', url);
+      setUploadBanner(null);
       notify('Vidéo synchronisée (conservation max 7 jours).');
     } catch (err) {
-      notify(err.message || 'Erreur lors du téléversement de la vidéo.');
+      const message = err?.message || 'Erreur lors du téléversement de la vidéo.';
+      setUploadBanner({
+        fileName: file.name,
+        sizeLabel: formatBytes(file.size),
+        percent: 0,
+        stage: 'Téléversement interrompu',
+        error: message,
+      });
+      notify(message);
     } finally {
       setUploadingMedia(false);
     }
   };
 
   const resolveDownloadUrl = async (rawUrl) => {
-    if (!api.media?.signedUrl) return rawUrl;
+    const clean = String(rawUrl || '').trim();
+    if (!clean) return '';
+    if (/^https?:\/\//i.test(clean) && !clean.includes('/storage/v1/object/')) {
+      return clean;
+    }
+    if (!api.media?.signedUrl) return clean;
     try {
-      const r = await api.media.signedUrl({ url: rawUrl, type: 'video', expiresIn: 600 });
-      return r?.signedUrl || rawUrl;
+      const r = await api.media.signedUrl({ url: clean, type: 'video', expiresIn: 600 });
+      return r?.signedUrl || clean;
     } catch {
-      return rawUrl;
+      return clean;
     }
   };
 
@@ -464,20 +503,25 @@ export default function PostEditor({
     setDownloadingVideo(true);
     try {
       const targetUrl = await resolveDownloadUrl(form.video_url);
+      if (!targetUrl) throw new Error('Lien vidéo indisponible.');
       const response = await fetch(targetUrl);
-      if (!response.ok) throw new Error('Téléchargement direct indisponible.');
+      if (!response.ok) throw new Error(`Téléchargement direct indisponible (HTTP ${response.status}).`);
       const blob = await response.blob();
       saveBlob(blob, filename);
       notify('Vidéo téléchargée.');
-    } catch {
+    } catch (err) {
       const fallbackUrl = await resolveDownloadUrl(form.video_url);
-      const a = document.createElement('a');
-      a.href = fallbackUrl;
-      a.download = filename;
-      a.target = '_blank';
-      a.rel = 'noreferrer';
-      a.click();
-      notify('Ouverture du lien de téléchargement de la vidéo.');
+      if (/^https?:\/\//i.test(fallbackUrl)) {
+        const a = document.createElement('a');
+        a.href = fallbackUrl;
+        a.download = filename;
+        a.target = '_blank';
+        a.rel = 'noreferrer';
+        a.click();
+        notify('Ouverture du lien de téléchargement de la vidéo.');
+      } else {
+        notify(err?.message || 'Impossible de télécharger la vidéo.');
+      }
     } finally {
       setDownloadingVideo(false);
     }
@@ -811,11 +855,55 @@ export default function PostEditor({
                   uploadingMedia ? 'opacity-50 pointer-events-none' : ''
                 }`}
               >
-                🎬 {uploadingMedia ? 'Envoi...' : 'Sélectionner / Upload'}
+                🎬 {uploadingMedia && uploadBanner ? `Envoi (${uploadBanner.percent ?? 0} %)...` : 'Sélectionner / Upload'}
                 <input type="file" accept="video/*" className="hidden" onChange={handleVideoUpload} />
               </label>
             )}
           </div>
+
+          {uploadBanner && (
+            <div
+              className={`rounded-2xl border p-3.5 text-xs space-y-2 ${
+                uploadBanner.error
+                  ? 'bg-red-50 border-red-200 text-red-800'
+                  : 'bg-white border-[#D6AC66] text-stone-800'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2 font-bold">
+                <span className="truncate">
+                  {uploadBanner.fileName}
+                  {uploadBanner.sizeLabel ? ` (${uploadBanner.sizeLabel})` : ''}
+                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <span>{uploadBanner.error ? 'Erreur' : `${uploadBanner.percent ?? 0} %`}</span>
+                  {uploadBanner.error && (
+                    <button
+                      type="button"
+                      onClick={() => setUploadBanner(null)}
+                      className="text-red-700 hover:text-red-950 font-bold px-1"
+                    >
+                      ✕
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {!uploadBanner.error ? (
+                <>
+                  <div className="w-full h-2.5 bg-[#E8DFC9] rounded-full overflow-hidden">
+                    <div
+                      className="h-full bg-stone-900 transition-all duration-200"
+                      style={{ width: `${Math.min(100, Math.max(0, uploadBanner.percent ?? 0))}%` }}
+                    />
+                  </div>
+                  <p className="text-[11px] text-stone-600">{uploadBanner.stage || 'Envoi en cours...'}</p>
+                </>
+              ) : (
+                <p className="text-[11px] font-medium text-red-700">{uploadBanner.error}</p>
+              )}
+            </div>
+          )}
+
           {form.video_url ? (
             <div className="p-3 bg-white rounded-xl border border-[#E2D5C3] space-y-2">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
