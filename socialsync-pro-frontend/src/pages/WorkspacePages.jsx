@@ -1,6 +1,6 @@
 // socialsync-pro-frontend/src/pages/WorkspacePages.jsx
 import React, { useCallback, useEffect, useState } from 'react';
-import { api, uploadFile } from '../services/api';
+import { api, uploadFileWithProgress } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import CommentsManager from '../components/Comments/CommentsManager';
 
@@ -19,6 +19,52 @@ const Empty = ({ children }) => (
     {children}
   </div>
 );
+
+const UploadBanner = ({ banner, onDismiss }) => {
+  if (!banner) return null;
+  return (
+    <div
+      className={`rounded-2xl border p-4 text-xs space-y-2 ${
+        banner.error
+          ? 'bg-red-50 border-red-200 text-red-800'
+          : 'bg-[#F4EFE6] border-[#D6AC66] text-stone-800'
+      }`}
+    >
+      <div className="flex items-center justify-between gap-2 font-bold">
+        <span className="truncate">
+          {banner.fileName}
+          {banner.sizeLabel ? ` (${banner.sizeLabel})` : ''}
+        </span>
+        <div className="flex items-center gap-2 shrink-0">
+          <span>{banner.error ? 'Erreur' : `${banner.percent ?? 0} %`}</span>
+          {banner.error && onDismiss && (
+            <button
+              type="button"
+              onClick={onDismiss}
+              className="text-red-700 hover:text-red-950 font-bold px-1"
+            >
+              ✕
+            </button>
+          )}
+        </div>
+      </div>
+
+      {!banner.error ? (
+        <>
+          <div className="w-full h-2.5 bg-[#E2D5C3] rounded-full overflow-hidden">
+            <div
+              className="h-full bg-stone-900 transition-all duration-200"
+              style={{ width: `${Math.min(100, Math.max(0, banner.percent ?? 0))}%` }}
+            />
+          </div>
+          <p className="text-[11px] text-stone-600">{banner.stage || 'Envoi en cours...'}</p>
+        </>
+      ) : (
+        <p className="text-[11px] font-medium text-red-700">{banner.error}</p>
+      )}
+    </div>
+  );
+};
 
 const STATE_STYLE = {
   attente: { label: 'Rédaction en attente', cls: 'bg-stone-100 text-stone-600 border-stone-200' },
@@ -40,6 +86,7 @@ export function ToFilmPage({ notify }) {
   const [videos, setVideos] = useState(null);
   const [active, setActive] = useState(null);
   const [busyId, setBusyId] = useState(null);
+  const [uploadBanner, setUploadBanner] = useState(null);
 
   useEffect(() => {
     api.videos.toFilm()
@@ -50,6 +97,14 @@ export function ToFilmPage({ notify }) {
   const deposer = async (v, file) => {
     if (!file) return;
     setBusyId(v.id);
+    setUploadBanner({
+      fileName: file.name,
+      sizeLabel: formatBytes(file.size),
+      percent: 1,
+      stage: 'Vérification du quota 3 Go / 7 jours...',
+      error: null,
+    });
+
     try {
       const qCheck = await api.media.quota(file.size);
       if (qCheck && qCheck.allowed === false) {
@@ -60,7 +115,15 @@ export function ToFilmPage({ notify }) {
 
       const safe = file.name.replace(/[^\w.\-]+/g, '_');
       const storagePath = `posts/${v.id}/video_${Date.now()}_${safe}`;
-      const url = await uploadFile('videos', storagePath, file);
+      const url = await uploadFileWithProgress('videos', storagePath, file, ({ percent, stage }) => {
+        setUploadBanner((prev) => ({
+          ...(prev || { fileName: file.name, sizeLabel: formatBytes(file.size) }),
+          percent,
+          stage,
+          error: null,
+        }));
+      });
+
       const mediaKind = v.format === 'Vidéo courte' ? 'short' : 'long';
 
       await api.media.register({
@@ -76,9 +139,18 @@ export function ToFilmPage({ notify }) {
 
       await api.calendar.updatePost(v.id, { video_url: url });
       setVideos((list) => list.map((x) => (x.id === v.id ? { ...x, video_url: url } : x)));
+      setUploadBanner(null);
       notify('Vidéo déposée (conservation max 7 jours). Les rappels de tournage sont arrêtés.');
     } catch (e) {
-      notify(e.message);
+      const msg = e?.message || 'Erreur lors du dépôt de la vidéo.';
+      setUploadBanner({
+        fileName: file.name,
+        sizeLabel: formatBytes(file.size),
+        percent: 0,
+        stage: 'Dépôt interrompu',
+        error: msg,
+      });
+      notify(msg);
     } finally {
       setBusyId(null);
     }
@@ -88,7 +160,7 @@ export function ToFilmPage({ notify }) {
 
   return (
     <div className="space-y-8">
-      <div className="bg-[#FAF7F2] border-2 border-[#E2D5C3] rounded-3xl p-6 shadow-sm space-y-2">
+      <div className="bg-[#FAF7F2] border-2 border-[#E2D5C3] rounded-3xl p-6 shadow-sm space-y-3">
         <h2 className="text-2xl md:text-3xl font-serif font-bold text-stone-900 flex items-center gap-3">
           <i className="fa-solid fa-clapperboard text-gold-600"></i>
           <span>Vidéos à tourner ({videos.length})</span>
@@ -96,6 +168,7 @@ export function ToFilmPage({ notify }) {
         <p className="text-xs text-stone-500">
           Triées par date de publication. Les vidéos sont conservées 7 jours maximum (quota 3 Go / semaine par équipe).
         </p>
+        <UploadBanner banner={uploadBanner} onDismiss={() => setUploadBanner(null)} />
       </div>
 
       {videos.length === 0 ? (
@@ -177,6 +250,7 @@ export function MediaPage({ notify }) {
     remainingBytes: WEEKLY_QUOTA_BYTES,
   });
   const [uploading, setUploading] = useState(false);
+  const [uploadBanner, setUploadBanner] = useState(null);
 
   const load = useCallback(async () => {
     const r = await api.media.list();
@@ -199,6 +273,14 @@ export function MediaPage({ notify }) {
       return;
     }
     setUploading(true);
+    setUploadBanner({
+      fileName: file.name,
+      sizeLabel: formatBytes(file.size),
+      percent: 1,
+      stage: type === 'video' ? 'Vérification du quota 3 Go / 7 jours...' : 'Préparation du fichier...',
+      error: null,
+    });
+
     try {
       if (type === 'video') {
         const qCheck = await api.media.quota(file.size);
@@ -213,7 +295,14 @@ export function MediaPage({ notify }) {
       const safe = file.name.replace(/[^\w.\-]+/g, '_');
       const bucket = type === 'video' ? 'videos' : 'media';
       const storagePath = `${activeSpace.ownerId}/${Date.now()}-${safe}`;
-      const url = await uploadFile(bucket, storagePath, file);
+      const url = await uploadFileWithProgress(bucket, storagePath, file, ({ percent, stage }) => {
+        setUploadBanner((prev) => ({
+          ...(prev || { fileName: file.name, sizeLabel: formatBytes(file.size) }),
+          percent,
+          stage,
+          error: null,
+        }));
+      });
 
       await api.media.register({
         name: file.name,
@@ -224,10 +313,19 @@ export function MediaPage({ notify }) {
         mimeType: file.type || null,
         mediaKind: type === 'video' ? 'video' : 'image',
       });
+      setUploadBanner(null);
       notify('Média ajouté à la médiathèque.');
       await load();
     } catch (err) {
-      notify(err.message);
+      const msg = err?.message || 'Erreur lors du téléversement.';
+      setUploadBanner({
+        fileName: file.name,
+        sizeLabel: formatBytes(file.size),
+        percent: 0,
+        stage: 'Téléversement interrompu',
+        error: msg,
+      });
+      notify(msg);
     } finally {
       setUploading(false);
     }
@@ -268,10 +366,12 @@ export function MediaPage({ notify }) {
         </div>
         <label className={`bg-stone-900 hover:bg-stone-800 text-amber-200 text-xs font-bold px-5 py-3 rounded-2xl cursor-pointer shadow flex items-center gap-2 ${uploading ? 'opacity-50 pointer-events-none' : ''}`}>
           <i className="fa-solid fa-cloud-arrow-up text-gold-400"></i>
-          <span>{uploading ? 'Envoi...' : 'Téléverser un fichier'}</span>
+          <span>{uploading && uploadBanner ? `Envoi (${uploadBanner.percent ?? 0} %)...` : 'Téléverser un fichier'}</span>
           <input type="file" accept="image/*,video/*" onChange={onUpload} className="hidden" />
         </label>
       </div>
+
+      <UploadBanner banner={uploadBanner} onDismiss={() => setUploadBanner(null)} />
 
       {cacheItems.length > 0 && (
         <div className="bg-[#FAF7F2] p-5 rounded-3xl border border-[#E2D5C3] space-y-3">
