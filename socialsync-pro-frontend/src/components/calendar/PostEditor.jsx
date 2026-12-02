@@ -297,6 +297,8 @@ export default function PostEditor({
   const [uploadBanner, setUploadBanner] = useState(null);
   const [downloadingVideo, setDownloadingVideo] = useState(false);
   const [deletingVideo, setDeletingVideo] = useState(false);
+  const [previewUrl, setPreviewUrl] = useState('');
+  const [loadingPreview, setLoadingPreview] = useState(false);
   const [quota, setQuota] = useState({
     usedBytes: 0,
     limitBytes: WEEKLY_QUOTA_BYTES,
@@ -312,6 +314,7 @@ export default function PostEditor({
   const dayLocked = post.status === 'programme';
   const canDelete = post.is_adhoc && !readOnly;
   const isVideo = ['Vidéo courte', 'Séance YouTube', 'Live'].includes(post.format);
+  const isVerticalVideo = post.format === 'Vidéo courte';
   const isCarrousel = post.format === 'Carrousel';
   const needsReview = Boolean(post.ai_generated_at && !post.reviewed_at);
 
@@ -338,6 +341,50 @@ export default function PostEditor({
       })
       .catch(() => {});
   }, [isVideo, post.id, form.video_url]);
+
+  const resolvePlayableVideoUrl = async (rawUrl) => {
+    const clean = String(rawUrl || '').trim();
+    if (!clean) return '';
+    if (clean.startsWith('blob:')) return clean;
+    if (/^https?:\/\//i.test(clean) && !clean.includes('/storage/v1/object/')) {
+      return clean;
+    }
+    if (!api.media?.signedUrl) return clean;
+    try {
+      const r = await api.media.signedUrl({ url: clean, type: 'video', expiresIn: 900 });
+      return r?.signedUrl || clean;
+    } catch {
+      return clean;
+    }
+  };
+
+  useEffect(() => {
+    let active = true;
+    if (!isVideo || !form.video_url) {
+      setPreviewUrl('');
+      setLoadingPreview(false);
+      return;
+    }
+
+    if (String(form.video_url).startsWith('blob:')) {
+      setPreviewUrl(form.video_url);
+      setLoadingPreview(false);
+      return;
+    }
+
+    setLoadingPreview(true);
+    resolvePlayableVideoUrl(form.video_url)
+      .then((url) => {
+        if (active) setPreviewUrl(url);
+      })
+      .finally(() => {
+        if (active) setLoadingPreview(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [isVideo, form.video_url]);
 
   const set = (key, value) => setForm((f) => ({ ...f, [key]: value }));
 
@@ -392,6 +439,7 @@ export default function PostEditor({
     e.target.value = '';
     if (!file) return;
 
+    const localBlobUrl = URL.createObjectURL(file);
     setUploadingMedia(true);
     setUploadBanner({
       fileName: file.name,
@@ -447,9 +495,11 @@ export default function PostEditor({
       const updated = await api.calendar.updatePost(post.id, { ...form, platform, video_url: url });
       onUpdated(updated.post);
       set('video_url', url);
+      setPreviewUrl(localBlobUrl);
       setUploadBanner(null);
-      notify('Vidéo synchronisée (conservation max 7 jours).');
+      notify('Vidéo synchronisée — vous pouvez la prévisualiser ci-dessous.');
     } catch (err) {
+      URL.revokeObjectURL(localBlobUrl);
       const message = err?.message || 'Erreur lors du téléversement de la vidéo.';
       setUploadBanner({
         fileName: file.name,
@@ -472,12 +522,16 @@ export default function PostEditor({
 
     setDeletingVideo(true);
     try {
+      if (String(previewUrl).startsWith('blob:')) {
+        URL.revokeObjectURL(previewUrl);
+      }
       const res = await api.media.deleteVideo({
         postId: post.id,
         url: form.video_url,
       });
 
       set('video_url', '');
+      setPreviewUrl('');
       setVideoCacheMeta(null);
       setUploadBanner(null);
       if (res?.quota) setQuota(res.quota);
@@ -502,27 +556,12 @@ export default function PostEditor({
     }
   };
 
-  const resolveDownloadUrl = async (rawUrl) => {
-    const clean = String(rawUrl || '').trim();
-    if (!clean) return '';
-    if (/^https?:\/\//i.test(clean) && !clean.includes('/storage/v1/object/')) {
-      return clean;
-    }
-    if (!api.media?.signedUrl) return clean;
-    try {
-      const r = await api.media.signedUrl({ url: clean, type: 'video', expiresIn: 600 });
-      return r?.signedUrl || clean;
-    } catch {
-      return clean;
-    }
-  };
-
   const handleDownloadVideo = async () => {
     if (!form.video_url) return;
     const filename = getVideoFilename(form.video_url, post.id);
     setDownloadingVideo(true);
     try {
-      const targetUrl = await resolveDownloadUrl(form.video_url);
+      const targetUrl = previewUrl || (await resolvePlayableVideoUrl(form.video_url));
       if (!targetUrl) throw new Error('Lien vidéo indisponible.');
       const response = await fetch(targetUrl);
       if (!response.ok) throw new Error(`Téléchargement direct indisponible (HTTP ${response.status}).`);
@@ -530,7 +569,7 @@ export default function PostEditor({
       saveBlob(blob, filename);
       notify('Vidéo téléchargée.');
     } catch (err) {
-      const fallbackUrl = await resolveDownloadUrl(form.video_url);
+      const fallbackUrl = previewUrl || (await resolvePlayableVideoUrl(form.video_url));
       if (/^https?:\/\//i.test(fallbackUrl)) {
         const a = document.createElement('a');
         a.href = fallbackUrl;
@@ -855,12 +894,12 @@ export default function PostEditor({
           )}
         </section>
       ) : (
-        <section className="space-y-3 p-4 bg-[#F4EFE6]/70 rounded-2xl border border-[#E2D5C3]">
+        <section className="space-y-4 p-4 bg-[#F4EFE6]/70 rounded-2xl border border-[#E2D5C3]">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <div>
               <label className="text-xs font-bold uppercase tracking-wider text-stone-800 block">Vidéo associée</label>
               <span className="text-[10px] text-stone-500">
-                {post.format === 'Vidéo courte' ? 'Format vertical 9:16 recommandé' : 'Format horizontal 16:9 recommandé'}
+                {isVerticalVideo ? 'Aperçu vertical 9:16 (Reel / Short)' : 'Aperçu horizontal 16:9'}
                 {' · '}Quota équipe (7j) : {formatBytes(quota.usedBytes)} / {formatBytes(quota.limitBytes)}
               </span>
             </div>
@@ -920,11 +959,55 @@ export default function PostEditor({
           )}
 
           {form.video_url ? (
-            <div className="p-3 bg-white rounded-xl border border-[#E2D5C3] space-y-2.5">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-stone-800 truncate max-w-xs">
-                  📹 {getVideoFilename(form.video_url, post.id)}
+            <div className="p-4 bg-white rounded-2xl border border-[#E2D5C3] space-y-4">
+              {/* Cadre de prévisualisation façon Meta Business Suite */}
+              <div className="flex flex-col items-center justify-center bg-stone-950/95 rounded-2xl p-4 border border-stone-800">
+                <div
+                  className={`relative overflow-hidden rounded-xl bg-black shadow-xl ${
+                    isVerticalVideo
+                      ? 'w-56 sm:w-64 aspect-[9/16]'
+                      : 'w-full max-w-lg aspect-video'
+                  }`}
+                >
+                  {loadingPreview ? (
+                    <div className="w-full h-full flex items-center justify-center text-xs text-amber-200/80 px-4 text-center">
+                      Chargement de l’aperçu vidéo...
+                    </div>
+                  ) : previewUrl ? (
+                    <video
+                      key={previewUrl}
+                      src={`${previewUrl}#t=0.1`}
+                      controls
+                      preload="metadata"
+                      playsInline
+                      className="w-full h-full object-contain bg-black"
+                    />
+                  ) : (
+                    <div className="w-full h-full flex items-center justify-center text-xs text-stone-400 px-4 text-center">
+                      Aperçu indisponible pour ce fichier.
+                    </div>
+                  )}
+                </div>
+                <span className="mt-2.5 text-[11px] text-amber-200/90 font-medium">
+                  {isVerticalVideo
+                    ? 'Aperçu vertical 9:16 · Lecture et vérification du premier instant'
+                    : 'Aperçu 16:9 · Lecture et vérification du contenu'}
                 </span>
+              </div>
+
+              {/* Infos fichier + Télécharger */}
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1">
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-stone-800 truncate">
+                    📹 {getVideoFilename(form.video_url, post.id)}
+                  </p>
+                  {videoCacheMeta && (
+                    <p className="text-[10px] text-stone-500 mt-0.5">
+                      Taille : {formatBytes(videoCacheMeta.size_bytes)} · Expiration auto :{' '}
+                      {new Date(videoCacheMeta.expires_at).toLocaleDateString('fr-FR')}
+                    </p>
+                  )}
+                </div>
                 <button
                   type="button"
                   onClick={handleDownloadVideo}
@@ -935,21 +1018,18 @@ export default function PostEditor({
                 </button>
               </div>
 
-              {videoCacheMeta && (
-                <p className="text-[10px] text-stone-500">
-                  Taille : {formatBytes(videoCacheMeta.size_bytes)} · Expiration auto :{' '}
-                  {new Date(videoCacheMeta.expires_at).toLocaleDateString('fr-FR')}
-                </p>
-              )}
-
+              {/* Bouton corbeille juste sous la vidéo */}
               {!readOnly && (
-                <div className="pt-2 border-t border-[#E2D5C3] flex items-center justify-end">
+                <div className="pt-2.5 border-t border-[#E2D5C3] flex items-center justify-between gap-2">
+                  <span className="text-[11px] text-stone-500">
+                    Mauvais fichier ? Supprimez-le puis importez le bon.
+                  </span>
                   <button
                     type="button"
                     onClick={handleDeleteVideo}
                     disabled={deletingVideo || downloadingVideo || uploadingMedia}
                     title="Supprimer la vidéo de la publication et de Cloudflare R2"
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-red-50 text-red-700 border border-red-200 text-xs font-bold hover:bg-red-100 disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-red-50 text-red-700 border border-red-200 text-xs font-bold hover:bg-red-100 disabled:opacity-50 shrink-0"
                   >
                     <span aria-hidden="true">🗑️</span>
                     <span>{deletingVideo ? 'Suppression Cloudflare...' : 'Supprimer la vidéo'}</span>
@@ -958,11 +1038,20 @@ export default function PostEditor({
               )}
             </div>
           ) : (
-            <p className="text-xs text-stone-400 italic">
-              {readOnly
-                ? 'Aucune vidéo disponible (fichier archivé ou purgé après publication).'
-                : 'Aucune vidéo liée pour le moment (purge automatique après 7 jours).'}
-            </p>
+            <div className="rounded-2xl border border-dashed border-[#D6AC66] bg-white/70 p-6 flex flex-col items-center justify-center text-center space-y-2">
+              <div
+                className={`border border-[#E2D5C3] bg-[#F4EFE6] rounded-xl flex items-center justify-center text-stone-400 text-[11px] font-medium ${
+                  isVerticalVideo ? 'w-24 aspect-[9/16]' : 'w-36 aspect-video'
+                }`}
+              >
+                {isVerticalVideo ? '9:16' : '16:9'}
+              </div>
+              <p className="text-xs text-stone-500 italic">
+                {readOnly
+                  ? 'Aucune vidéo disponible (fichier archivé ou purgé après publication).'
+                  : 'Aucune vidéo liée pour le moment. Importez un fichier pour voir l’aperçu et la lire avant publication.'}
+              </p>
+            </div>
           )}
         </section>
       )}
