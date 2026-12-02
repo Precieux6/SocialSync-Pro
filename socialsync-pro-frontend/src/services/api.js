@@ -9,7 +9,7 @@ const STORAGE_KEY = 'socialsync.activeSpaceId';
 // Délai d'attente par défaut : 5 minutes
 export const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
 
-// Règles appliquées côté client avant l'envoi direct vers le stockage Supabase
+// Règles appliquées côté client avant l'envoi direct vers le stockage
 const UPLOAD_RULES = {
   avatars: {
     maxBytes: 5 * 1024 * 1024,
@@ -92,6 +92,37 @@ export async function uploadFile(bucket, path, file) {
     }
     if (rule.maxBytes && file.size > rule.maxBytes) {
       throw new Error('Fichier trop volumineux (5 Mo maximum).');
+    }
+  }
+
+  // Pour les vidéos, demande au backend si Cloudflare R2 est sélectionné (> 50 Mo)
+  if (bucket === 'videos' || file.type?.startsWith('video/')) {
+    const presign = await request('/media/presign-upload', {
+      method: 'POST',
+      body: {
+        fileName: file.name,
+        mimeType: file.type || 'video/mp4',
+        sizeBytes: file.size || 0,
+        path,
+      },
+    });
+
+    if (presign?.provider === 'r2' && presign?.uploadUrl && presign?.storedRef) {
+      const putRes = await fetchWithTimeout(
+        presign.uploadUrl,
+        {
+          method: 'PUT',
+          headers: {
+            'Content-Type': file.type || 'video/mp4',
+          },
+          body: file,
+        },
+        15 * 60 * 1000
+      );
+      if (!putRes.ok) {
+        throw new Error(`Échec de l'envoi vers Cloudflare R2 (${putRes.status}).`);
+      }
+      return presign.storedRef;
     }
   }
 
@@ -206,6 +237,8 @@ export const api = {
     list: () => request('/media'),
     quota: (sizeBytes = 0) =>
       request(`/media/quota?sizeBytes=${encodeURIComponent(sizeBytes)}`),
+    presignUpload: (payload) =>
+      request('/media/presign-upload', { method: 'POST', body: payload }),
     signedUrl: (payload) =>
       request('/media/signed-url', { method: 'POST', body: payload }),
     register: (file) => request('/media/upload', { method: 'POST', body: file }),
