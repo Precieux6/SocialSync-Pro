@@ -24,10 +24,8 @@ const SUGGESTED_TAGS = ['@followers', '@everyone'];
 const MAX_TAGS = 30;
 const READ_ONLY_ROLE = 'Relecteur / Client';
 const WEEKLY_QUOTA_BYTES = 3 * 1024 * 1024 * 1024;
-// Instagram n'accepte que le JPEG pour les images publiées via l'API
 const ACCEPTED_IMAGE_TYPES = 'image/jpeg, image/jpg';
 
-// Charte graphique de l'application, reprise dans les exports
 const BRAND = {
   appName: 'SocialSync Pro',
   tagline: 'STUDIO ÉDITORIAL MULTI-PLATEFORMES',
@@ -45,7 +43,6 @@ const addDays = (iso, n) => {
   return d.toISOString().slice(0, 10);
 };
 
-// Lundi de la semaine qui contient la date donnée
 const mondayOf = (iso) => addDays(iso, -((new Date(`${iso}T00:00:00Z`).getUTCDay() + 6) % 7));
 
 const formatBytes = (bytes) => {
@@ -83,12 +80,8 @@ const toLocalInputValue = (date, tz) => {
   return `${v('year')}-${v('month')}-${v('day')}T${v('hour')}:${v('minute')}`;
 };
 
-// ---------- Exports : PDF et Word aux couleurs de SocialSync Pro ----------
-
-// Un paragraphe entre crochets est une indication de mise en scène : affiché en italique
 const isStageDirection = (text) => text.trim().startsWith('[');
 
-// Construit un vrai PDF avec en-tête, bloc d'informations, script et pied de page
 const buildPdf = ({ title, theme, date, format, script }) => {
   const pdf = new jsPDF({ unit: 'pt', format: 'a4' });
   const W = pdf.internal.pageSize.getWidth();
@@ -106,7 +99,6 @@ const buildPdf = ({ title, theme, date, format, script }) => {
     }
   };
 
-  // Titre
   pdf.setFont('times', 'bold');
   pdf.setFontSize(20);
   pdf.setTextColor(...BRAND.ink);
@@ -116,7 +108,6 @@ const buildPdf = ({ title, theme, date, format, script }) => {
   }
   y += 6;
 
-  // Bloc d'informations sur fond crème avec une barre dorée à gauche
   const infoLines = [
     ['Format', format],
     ['Thème de la semaine', theme],
@@ -142,7 +133,6 @@ const buildPdf = ({ title, theme, date, format, script }) => {
   });
   y += boxH + 26;
 
-  // Titre de section
   newPageIfNeeded(40);
   pdf.setFont('helvetica', 'bold');
   pdf.setFontSize(10);
@@ -154,7 +144,6 @@ const buildPdf = ({ title, theme, date, format, script }) => {
   pdf.line(M, y, M + contentW, y);
   y += 20;
 
-  // Corps du script
   const paragraphs = (script || 'Aucun script rédigé.')
     .split(/\n+/)
     .map((p) => p.trim())
@@ -173,7 +162,6 @@ const buildPdf = ({ title, theme, date, format, script }) => {
     y += 9;
   }
 
-  // En-tête et pied de page sur chaque page, numérotation finale
   const total = pdf.internal.getNumberOfPages();
   for (let i = 1; i <= total; i++) {
     pdf.setPage(i);
@@ -207,7 +195,6 @@ const buildPdf = ({ title, theme, date, format, script }) => {
   return pdf.output('blob');
 };
 
-// Construit un vrai fichier .docx avec titre coloré, bloc d'informations et pied de page
 const buildDocx = async ({ title, theme, date, format, script }) => {
   const info = [
     ['Format', format],
@@ -309,6 +296,7 @@ export default function PostEditor({
   const [uploadingMedia, setUploadingMedia] = useState(false);
   const [uploadBanner, setUploadBanner] = useState(null);
   const [downloadingVideo, setDownloadingVideo] = useState(false);
+  const [deletingVideo, setDeletingVideo] = useState(false);
   const [quota, setQuota] = useState({
     usedBytes: 0,
     limitBytes: WEEKLY_QUOTA_BYTES,
@@ -316,7 +304,6 @@ export default function PostEditor({
   });
   const [videoCacheMeta, setVideoCacheMeta] = useState(null);
 
-  // Thématique du jour
   const [dayInfo, setDayInfo] = useState({ title: null, source: null, weekTheme: null });
   const [dayDraft, setDayDraft] = useState('');
 
@@ -326,7 +313,6 @@ export default function PostEditor({
   const canDelete = post.is_adhoc && !readOnly;
   const isVideo = ['Vidéo courte', 'Séance YouTube', 'Live'].includes(post.format);
   const isCarrousel = post.format === 'Carrousel';
-  // Contenu généré par l'IA et pas encore relu : bloque programmation et publication
   const needsReview = Boolean(post.ai_generated_at && !post.reviewed_at);
 
   useEffect(() => {
@@ -363,7 +349,6 @@ export default function PostEditor({
 
   const removeTag = (tag) => set('tags', form.tags.filter((t) => t !== tag));
 
-  // Gestion des slides
   const addSlide = () => set('slides', [...form.slides, '']);
   const updateSlide = (index, value) => {
     const newSlides = [...form.slides];
@@ -374,7 +359,6 @@ export default function PostEditor({
     set('slides', form.slides.filter((_, i) => i !== index));
   };
 
-  // Upload d'images multiples
   const handleImageUpload = async (e) => {
     const files = Array.from(e.target.files || []);
     e.target.value = '';
@@ -403,7 +387,6 @@ export default function PostEditor({
     set('media_urls', form.media_urls.filter((_, i) => i !== index));
   };
 
-  // Liaison vidéo avec progression en pourcentage, contrôle du quota 3 Go / 7 jours et gestion d'erreur dédiée
   const handleVideoUpload = async (e) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -481,6 +464,44 @@ export default function PostEditor({
     }
   };
 
+  const handleDeleteVideo = async () => {
+    if (!form.video_url) return;
+    if (!window.confirm('Supprimer définitivement cette vidéo de la publication et de Cloudflare R2 ?')) {
+      return;
+    }
+
+    setDeletingVideo(true);
+    try {
+      const res = await api.media.deleteVideo({
+        postId: post.id,
+        url: form.video_url,
+      });
+
+      set('video_url', '');
+      setVideoCacheMeta(null);
+      setUploadBanner(null);
+      if (res?.quota) setQuota(res.quota);
+      if (res?.post) {
+        onUpdated(res.post);
+      } else {
+        const updated = await api.calendar.updatePost(post.id, { ...form, platform, video_url: null });
+        onUpdated(updated.post);
+      }
+      notify('Vidéo supprimée de la publication et de Cloudflare.');
+    } catch (err) {
+      const message = err?.message || 'Impossible de supprimer la vidéo.';
+      setUploadBanner({
+        fileName: getVideoFilename(form.video_url, post.id),
+        percent: 0,
+        stage: 'Échec de suppression',
+        error: message,
+      });
+      notify(message);
+    } finally {
+      setDeletingVideo(false);
+    }
+  };
+
   const resolveDownloadUrl = async (rawUrl) => {
     const clean = String(rawUrl || '').trim();
     if (!clean) return '';
@@ -496,7 +517,6 @@ export default function PostEditor({
     }
   };
 
-  // Téléchargement de la vidéo associée sur l'appareil de l'utilisateur
   const handleDownloadVideo = async () => {
     if (!form.video_url) return;
     const filename = getVideoFilename(form.video_url, post.id);
@@ -527,7 +547,6 @@ export default function PostEditor({
     }
   };
 
-  // Export du script en vrai PDF ou vrai Word, avec la charte de l'application
   const downloadScript = async (format) => {
     const data = {
       title: `Script : ${post.format}`,
@@ -564,7 +583,6 @@ export default function PostEditor({
     }
   };
 
-  // Relit la semaine et met à jour cette publication dans l'affichage et le formulaire
   const reloadPost = async () => {
     const weekStart = mondayOf(post.post_date);
     const r = await api.calendar.posts(weekStart, addDays(weekStart, 6));
@@ -575,8 +593,6 @@ export default function PostEditor({
     }
   };
 
-  // Enregistre la thématique du jour, remet à zéro le contenu IA du jour, puis rédige à nouveau.
-  // Si des contenus validés existent ce jour-là, l'utilisateur confirme avant de les réécrire.
   const regenerateDay = () =>
     withBusy(async () => {
       const title = dayDraft.trim();
@@ -617,7 +633,6 @@ export default function PostEditor({
 
   const onValidate = () =>
     withBusy(async () => {
-      // On enregistre d'abord les modifications, puis on valide la version affichée
       await save();
       const r = await api.calendar.validate(post.id);
       onUpdated(r.post);
@@ -852,7 +867,7 @@ export default function PostEditor({
             {!readOnly && (
               <label
                 className={`px-3 py-1.5 bg-stone-900 text-amber-200 text-xs font-bold rounded-xl cursor-pointer shadow hover:bg-stone-800 ${
-                  uploadingMedia ? 'opacity-50 pointer-events-none' : ''
+                  uploadingMedia || deletingVideo ? 'opacity-50 pointer-events-none' : ''
                 }`}
               >
                 🎬 {uploadingMedia && uploadBanner ? `Envoi (${uploadBanner.percent ?? 0} %)...` : 'Sélectionner / Upload'}
@@ -905,27 +920,41 @@ export default function PostEditor({
           )}
 
           {form.video_url ? (
-            <div className="p-3 bg-white rounded-xl border border-[#E2D5C3] space-y-2">
+            <div className="p-3 bg-white rounded-xl border border-[#E2D5C3] space-y-2.5">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-stone-800 truncate max-w-xs">
                   📹 {getVideoFilename(form.video_url, post.id)}
                 </span>
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={handleDownloadVideo}
-                    disabled={downloadingVideo}
-                    className="px-3 py-1.5 rounded-xl bg-stone-900 text-amber-200 text-xs font-bold shadow hover:bg-stone-800 disabled:opacity-50"
-                  >
-                    {downloadingVideo ? 'Téléchargement...' : '📥 Télécharger'}
-                  </button>
-                </div>
+                <button
+                  type="button"
+                  onClick={handleDownloadVideo}
+                  disabled={downloadingVideo || deletingVideo}
+                  className="px-3 py-1.5 rounded-xl bg-stone-900 text-amber-200 text-xs font-bold shadow hover:bg-stone-800 disabled:opacity-50 shrink-0"
+                >
+                  {downloadingVideo ? 'Téléchargement...' : '📥 Télécharger'}
+                </button>
               </div>
+
               {videoCacheMeta && (
                 <p className="text-[10px] text-stone-500">
                   Taille : {formatBytes(videoCacheMeta.size_bytes)} · Expiration auto :{' '}
                   {new Date(videoCacheMeta.expires_at).toLocaleDateString('fr-FR')}
                 </p>
+              )}
+
+              {!readOnly && (
+                <div className="pt-2 border-t border-[#E2D5C3] flex items-center justify-end">
+                  <button
+                    type="button"
+                    onClick={handleDeleteVideo}
+                    disabled={deletingVideo || downloadingVideo || uploadingMedia}
+                    title="Supprimer la vidéo de la publication et de Cloudflare R2"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-red-50 text-red-700 border border-red-200 text-xs font-bold hover:bg-red-100 disabled:opacity-50"
+                  >
+                    <span aria-hidden="true">🗑️</span>
+                    <span>{deletingVideo ? 'Suppression Cloudflare...' : 'Supprimer la vidéo'}</span>
+                  </button>
+                </div>
               )}
             </div>
           ) : (
