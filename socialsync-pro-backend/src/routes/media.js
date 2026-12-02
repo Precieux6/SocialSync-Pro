@@ -1,14 +1,48 @@
 // socialsync-pro-backend/src/routes/media.js
 import express from 'express';
 import { createClient } from '@supabase/supabase-js';
+import {
+  S3Client,
+  PutObjectCommand,
+  GetObjectCommand,
+  DeleteObjectCommand,
+} from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
 const router = express.Router();
 const ALLOWED_TYPES = ['image', 'video'];
 const ALLOWED_KINDS = ['short', 'long', 'image', 'video'];
 const WEEKLY_QUOTA_BYTES = 3 * 1024 * 1024 * 1024; // 3 Go (3 221 225 472 octets)
+const SUPABASE_FREE_MAX_FILE_BYTES = 50 * 1024 * 1024; // 50 Mo
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const DEFAULT_MEDIA_BUCKET = process.env.SUPABASE_MEDIA_BUCKET || 'media';
 const DEFAULT_VIDEO_BUCKET = process.env.SUPABASE_VIDEO_BUCKET || 'videos';
+
+const R2_ENDPOINT = process.env.R2_ENDPOINT;
+const R2_BUCKET = process.env.R2_BUCKET;
+const R2_ACCESS_KEY_ID = process.env.R2_ACCESS_KEY_ID;
+const R2_SECRET_ACCESS_KEY = process.env.R2_SECRET_ACCESS_KEY;
+
+let cachedR2Client = null;
+
+function isR2Configured() {
+  return Boolean(R2_ENDPOINT && R2_BUCKET && R2_ACCESS_KEY_ID && R2_SECRET_ACCESS_KEY);
+}
+
+function getR2Client() {
+  if (!isR2Configured()) return null;
+  if (!cachedR2Client) {
+    cachedR2Client = new S3Client({
+      region: 'auto',
+      endpoint: R2_ENDPOINT,
+      credentials: {
+        accessKeyId: R2_ACCESS_KEY_ID,
+        secretAccessKey: R2_SECRET_ACCESS_KEY,
+      },
+    });
+  }
+  return cachedR2Client;
+}
 
 function getServiceStorageClient() {
   const url = process.env.SUPABASE_URL;
@@ -17,8 +51,24 @@ function getServiceStorageClient() {
   return createClient(url, key, { auth: { persistSession: false } });
 }
 
+function parseR2Uri(rawUrl) {
+  const str = String(rawUrl || '').trim();
+  if (!str.startsWith('r2://')) return null;
+  const withoutScheme = str.slice(5);
+  const slashIdx = withoutScheme.indexOf('/');
+  if (slashIdx <= 0) return null;
+  return {
+    provider: 'r2',
+    bucket: withoutScheme.slice(0, slashIdx),
+    path: withoutScheme.slice(slashIdx + 1),
+  };
+}
+
 function parseStorageTarget(rawUrl, fallbackBucket) {
-  if (!rawUrl) return { bucket: fallbackBucket, path: null };
+  const r2Target = parseR2Uri(rawUrl);
+  if (r2Target) return r2Target;
+
+  if (!rawUrl) return { provider: 'supabase', bucket: fallbackBucket, path: null };
   try {
     const parsed = new URL(rawUrl);
     const match = parsed.pathname.match(
@@ -26,6 +76,7 @@ function parseStorageTarget(rawUrl, fallbackBucket) {
     );
     if (match) {
       return {
+        provider: 'supabase',
         bucket: decodeURIComponent(match[1]),
         path: decodeURIComponent(match[2]),
       };
@@ -36,9 +87,44 @@ function parseStorageTarget(rawUrl, fallbackBucket) {
   const clean = String(rawUrl).replace(/^\/+/, '');
   const slashIdx = clean.indexOf('/');
   if (slashIdx > 0 && clean.slice(0, slashIdx) === fallbackBucket) {
-    return { bucket: fallbackBucket, path: clean.slice(slashIdx + 1) };
+    return { provider: 'supabase', bucket: fallbackBucket, path: clean.slice(slashIdx + 1) };
   }
-  return { bucket: fallbackBucket, path: clean || null };
+  return { provider: 'supabase', bucket: fallbackBucket, path: clean || null };
+}
+
+async function deleteStoredObjects(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) return;
+  const adminStorage = getServiceStorageClient();
+  const r2 = getR2Client();
+
+  const supabaseByBucket = new Map();
+  const r2Objects = [];
+
+  for (const row of rows) {
+    if (!row?.bucket_name || !row?.storage_path) continue;
+    if (row.provider === 'r2' || String(row.storage_path).startsWith('r2://')) {
+      r2Objects.push({ bucket: row.bucket_name, key: row.storage_path });
+    } else {
+      if (!supabaseByBucket.has(row.bucket_name)) supabaseByBucket.set(row.bucket_name, []);
+      supabaseByBucket.get(row.bucket_name).push(row.storage_path);
+    }
+  }
+
+  if (adminStorage) {
+    for (const [bucket, paths] of supabaseByBucket.entries()) {
+      if (paths.length > 0) {
+        await adminStorage.storage.from(bucket).remove(paths).catch(() => {});
+      }
+    }
+  }
+
+  if (r2 && r2Objects.length > 0) {
+    for (const obj of r2Objects) {
+      await r2
+        .send(new DeleteObjectCommand({ Bucket: obj.bucket, Key: obj.key }))
+        .catch(() => {});
+    }
+  }
 }
 
 async function purgeExpiredCache(db, ownerId) {
@@ -52,20 +138,7 @@ async function purgeExpiredCache(db, ownerId) {
 
   if (!expiredRows || expiredRows.length === 0) return;
 
-  const adminStorage = getServiceStorageClient();
-  if (adminStorage) {
-    const byBucket = new Map();
-    for (const row of expiredRows) {
-      if (!row.bucket_name || !row.storage_path) continue;
-      if (!byBucket.has(row.bucket_name)) byBucket.set(row.bucket_name, []);
-      byBucket.get(row.bucket_name).push(row.storage_path);
-    }
-    for (const [bucket, paths] of byBucket.entries()) {
-      if (paths.length > 0) {
-        await adminStorage.storage.from(bucket).remove(paths).catch(() => {});
-      }
-    }
-  }
+  await deleteStoredObjects(expiredRows);
 
   const ids = expiredRows.map((r) => r.id);
   await db
@@ -152,7 +225,70 @@ router.get('/quota', async (req, res) => {
   }
 });
 
-// POST /api/media/signed-url : génère une URL signée temporaire pour un fichier privé
+// POST /api/media/presign-upload : choisit Supabase (> 50 Mo -> Cloudflare R2 si configuré) et génère l'URL PUT
+router.post('/presign-upload', async (req, res) => {
+  try {
+    await purgeExpiredCache(req.db, req.ownerId);
+
+    const fileName = String(req.body?.fileName || 'video.mp4').trim().slice(0, 255);
+    const mimeType = String(req.body?.mimeType || 'video/mp4').trim().slice(0, 120);
+    const sizeBytes = Math.max(0, Number(req.body?.sizeBytes || 0) || 0);
+    const customPath = String(req.body?.path || '').trim().replace(/^\/+/, '');
+
+    const quota = await getWeeklyUsage(req.db, req.ownerId);
+    if (sizeBytes > 0 && quota.usedBytes + sizeBytes > quota.limitBytes) {
+      return res.status(409).json({
+        success: false,
+        code: 'WEEKLY_QUOTA_EXCEEDED',
+        error:
+          'Quota hebdomadaire dépassé (3 Go maximum par semaine et par équipe). Attendez l’expiration de fichiers anciens ou réduisez la taille du fichier.',
+        quota,
+      });
+    }
+
+    const useR2 =
+      isR2Configured() &&
+      (sizeBytes > SUPABASE_FREE_MAX_FILE_BYTES || req.body?.provider === 'r2');
+
+    if (!useR2) {
+      return res.json({
+        success: true,
+        provider: 'supabase',
+        bucket: DEFAULT_VIDEO_BUCKET,
+        uploadUrl: null,
+        storedRef: null,
+        quota,
+      });
+    }
+
+    const r2 = getR2Client();
+    const safe = fileName.replace(/[^\w.\-]+/g, '_');
+    const objectKey =
+      customPath || `spaces/${req.ownerId}/videos/${Date.now()}_${safe}`;
+
+    const command = new PutObjectCommand({
+      Bucket: R2_BUCKET,
+      Key: objectKey,
+      ContentType: mimeType || 'video/mp4',
+    });
+
+    const uploadUrl = await getSignedUrl(r2, command, { expiresIn: 900 });
+
+    res.json({
+      success: true,
+      provider: 'r2',
+      bucket: R2_BUCKET,
+      key: objectKey,
+      uploadUrl,
+      storedRef: `r2://${R2_BUCKET}/${objectKey}`,
+      quota,
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// POST /api/media/signed-url : génère une URL signée temporaire (Supabase ou Cloudflare R2)
 router.post('/signed-url', async (req, res) => {
   try {
     const rawUrl = String(req.body?.url || req.body?.storagePath || '').trim();
@@ -164,23 +300,44 @@ router.post('/signed-url', async (req, res) => {
       return res.status(400).json({ success: false, error: 'URL ou chemin de fichier requis.' });
     }
 
-    const { bucket, path } = parseStorageTarget(rawUrl, fallbackBucket);
-    if (!path) {
+    const target = parseStorageTarget(rawUrl, fallbackBucket);
+    if (!target.path) {
       return res.status(400).json({ success: false, error: 'Chemin de stockage introuvable.' });
     }
 
+    if (target.provider === 'r2') {
+      const r2 = getR2Client();
+      if (!r2) {
+        return res.status(500).json({ success: false, error: 'Cloudflare R2 non configuré sur le serveur.' });
+      }
+      const signedUrl = await getSignedUrl(
+        r2,
+        new GetObjectCommand({ Bucket: target.bucket, Key: target.path }),
+        { expiresIn }
+      );
+      return res.json({
+        success: true,
+        provider: 'r2',
+        signedUrl,
+        expiresIn,
+        bucket: target.bucket,
+        path: target.path,
+      });
+    }
+
     const client = getServiceStorageClient() || req.db;
-    const { data, error } = await client.storage.from(bucket).createSignedUrl(path, expiresIn);
+    const { data, error } = await client.storage.from(target.bucket).createSignedUrl(target.path, expiresIn);
     if (error) {
       return res.status(400).json({ success: false, error: error.message });
     }
 
     res.json({
       success: true,
+      provider: 'supabase',
       signedUrl: data?.signedUrl || null,
       expiresIn,
-      bucket,
-      path,
+      bucket: target.bucket,
+      path: target.path,
     });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -211,7 +368,11 @@ router.post('/upload', async (req, res) => {
     if (!ALLOWED_TYPES.includes(type)) {
       return res.status(400).json({ success: false, error: 'Type de média invalide.' });
     }
-    if (!/^https?:\/\//.test(url) && !/^[a-zA-Z0-9._/-]+$/.test(url)) {
+    if (
+      !/^https?:\/\//.test(url) &&
+      !/^r2:\/\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._/-]+$/.test(url) &&
+      !/^[a-zA-Z0-9._/-]+$/.test(url)
+    ) {
       return res.status(400).json({ success: false, error: 'URL ou chemin de fichier invalide.' });
     }
 
