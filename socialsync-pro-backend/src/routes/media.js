@@ -102,27 +102,37 @@ async function deleteStoredObjects(rows) {
 
   for (const row of rows) {
     if (!row?.bucket_name || !row?.storage_path) continue;
-    if (row.provider === 'r2' || String(row.storage_path).startsWith('r2://')) {
-      r2Objects.push({ bucket: row.bucket_name, key: row.storage_path });
+    const cleanPath = String(row.storage_path).startsWith('r2://')
+      ? (parseR2Uri(row.storage_path)?.path || row.storage_path)
+      : row.storage_path;
+    const isR2Row =
+      row.provider === 'r2' ||
+      String(row.storage_path).startsWith('r2://') ||
+      (R2_BUCKET && row.bucket_name === R2_BUCKET);
+
+    if (isR2Row) {
+      r2Objects.push({ bucket: row.bucket_name, key: cleanPath });
     } else {
       if (!supabaseByBucket.has(row.bucket_name)) supabaseByBucket.set(row.bucket_name, []);
-      supabaseByBucket.get(row.bucket_name).push(row.storage_path);
+      supabaseByBucket.get(row.bucket_name).push(cleanPath);
     }
   }
 
   if (adminStorage) {
     for (const [bucket, paths] of supabaseByBucket.entries()) {
       if (paths.length > 0) {
-        await adminStorage.storage.from(bucket).remove(paths).catch(() => {});
+        const { error } = await adminStorage.storage.from(bucket).remove(paths);
+        if (error) throw new Error(error.message);
       }
     }
   }
 
-  if (r2 && r2Objects.length > 0) {
+  if (r2Objects.length > 0) {
+    if (!r2) {
+      throw new Error('Cloudflare R2 non configuré sur le serveur pour supprimer la vidéo.');
+    }
     for (const obj of r2Objects) {
-      await r2
-        .send(new DeleteObjectCommand({ Bucket: obj.bucket, Key: obj.key }))
-        .catch(() => {});
+      await r2.send(new DeleteObjectCommand({ Bucket: obj.bucket, Key: obj.key }));
     }
   }
 }
@@ -338,6 +348,107 @@ router.post('/signed-url', async (req, res) => {
       expiresIn,
       bucket: target.bucket,
       path: target.path,
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// DELETE /api/media/video : supprime la vidéo de Cloudflare R2 / Supabase, libère le quota et détache le post
+router.delete('/video', async (req, res) => {
+  try {
+    const postId = req.body?.postId || req.body?.post_id || null;
+    let videoUrl = String(req.body?.url || req.body?.videoUrl || '').trim();
+
+    let postRow = null;
+    if (postId) {
+      const { data, error: postErr } = await req.db
+        .from('editorial_posts')
+        .select('id, video_url, status')
+        .eq('id', postId)
+        .eq('owner_id', req.ownerId)
+        .maybeSingle();
+      if (postErr) return res.status(500).json({ success: false, error: postErr.message });
+      postRow = data;
+      if (!videoUrl && postRow?.video_url) {
+        videoUrl = String(postRow.video_url).trim();
+      }
+    }
+
+    if (!videoUrl && !postId) {
+      return res.status(400).json({ success: false, error: 'Référence vidéo ou identifiant de publication requis.' });
+    }
+
+    const target = parseStorageTarget(videoUrl, DEFAULT_VIDEO_BUCKET);
+    const cacheQuery = req.db
+      .from('team_media_cache')
+      .select('id, bucket_name, storage_path, post_id')
+      .eq('owner_id', req.ownerId)
+      .neq('status', 'deleted');
+
+    const { data: cacheMatches, error: cacheErr } = postId
+      ? await cacheQuery.or(
+          target.path
+            ? `post_id.eq.${postId},storage_path.eq.${target.path}`
+            : `post_id.eq.${postId}`
+        )
+      : await cacheQuery.eq('storage_path', target.path);
+
+    if (cacheErr) return res.status(500).json({ success: false, error: cacheErr.message });
+
+    const objectsToDelete = [];
+    if (cacheMatches && cacheMatches.length > 0) {
+      for (const row of cacheMatches) {
+        objectsToDelete.push({
+          bucket_name: row.bucket_name,
+          storage_path: row.storage_path,
+          provider: row.bucket_name === R2_BUCKET ? 'r2' : target.provider,
+        });
+      }
+    } else if (target.path) {
+      objectsToDelete.push({
+        bucket_name: target.bucket,
+        storage_path: target.path,
+        provider: target.provider,
+      });
+    }
+
+    await deleteStoredObjects(objectsToDelete);
+
+    const nowIso = new Date().toISOString();
+    if (cacheMatches && cacheMatches.length > 0) {
+      await req.db
+        .from('team_media_cache')
+        .update({ status: 'deleted', deleted_at: nowIso })
+        .in('id', cacheMatches.map((r) => r.id));
+    }
+
+    if (videoUrl) {
+      await req.db
+        .from('media_library')
+        .delete()
+        .eq('owner_id', req.ownerId)
+        .eq('url', videoUrl);
+    }
+
+    let updatedPost = null;
+    if (postRow && postRow.status !== 'publie') {
+      const { data, error: updErr } = await req.db
+        .from('editorial_posts')
+        .update({ video_url: null, updated_at: nowIso })
+        .eq('id', postRow.id)
+        .eq('owner_id', req.ownerId)
+        .select()
+        .maybeSingle();
+      if (updErr) return res.status(500).json({ success: false, error: updErr.message });
+      updatedPost = data;
+    }
+
+    const quota = await getWeeklyUsage(req.db, req.ownerId);
+    res.json({
+      success: true,
+      post: updatedPost,
+      quota,
     });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
