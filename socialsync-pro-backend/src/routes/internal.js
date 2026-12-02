@@ -1,6 +1,12 @@
 // socialsync-pro-backend/src/routes/internal.js
 import express from 'express';
 import crypto from 'crypto';
+import {
+  S3Client,
+  GetObjectCommand,
+  DeleteObjectCommand,
+} from '@aws-sdk/client-s3';
+import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { getSupabaseAdmin } from '../utils/supabaseAdmin.js';
 import { decryptSecret } from '../utils/crypto.js';
 import { publishInstagram } from '../services/publishers/instagram.js';
@@ -34,6 +40,42 @@ const STUCK_AFTER_MS = 15 * 60_000;
 const MAX_DETAILS = 5;
 const VIDEO_BUCKET = process.env.SUPABASE_VIDEO_BUCKET || 'videos';
 const SIGNED_PUBLISH_URL_TTL_SEC = 1800; // 30 minutes pour le téléchargement par le réseau social
+
+const R2_ENDPOINT = process.env.R2_ENDPOINT;
+const R2_BUCKET = process.env.R2_BUCKET;
+const R2_ACCESS_KEY_ID = process.env.R2_ACCESS_KEY_ID;
+const R2_SECRET_ACCESS_KEY = process.env.R2_SECRET_ACCESS_KEY;
+
+let cachedR2Client = null;
+
+function getR2Client() {
+  if (!(R2_ENDPOINT && R2_BUCKET && R2_ACCESS_KEY_ID && R2_SECRET_ACCESS_KEY)) {
+    return null;
+  }
+  if (!cachedR2Client) {
+    cachedR2Client = new S3Client({
+      region: 'auto',
+      endpoint: R2_ENDPOINT,
+      credentials: {
+        accessKeyId: R2_ACCESS_KEY_ID,
+        secretAccessKey: R2_SECRET_ACCESS_KEY,
+      },
+    });
+  }
+  return cachedR2Client;
+}
+
+function parseR2Uri(rawUrl) {
+  const str = String(rawUrl || '').trim();
+  if (!str.startsWith('r2://')) return null;
+  const withoutScheme = str.slice(5);
+  const slashIdx = withoutScheme.indexOf('/');
+  if (slashIdx <= 0) return null;
+  return {
+    bucket: withoutScheme.slice(0, slashIdx),
+    key: withoutScheme.slice(slashIdx + 1),
+  };
+}
 
 const PUBLISHERS = {
   instagram: publishInstagram,
@@ -82,11 +124,26 @@ async function loadCredentials(admin, ownerId) {
   return JSON.parse(raw);
 }
 
-// Convertit un chemin de bucket privé en URL signée https pour les réseaux sociaux
+// Convertit une référence r2:// ou un chemin de bucket privé Supabase en URL signée https
 async function resolvePublishablePost(admin, post) {
   if (!post?.video_url || /^https?:\/\//i.test(post.video_url)) {
     return post;
   }
+
+  const r2Target = parseR2Uri(post.video_url);
+  if (r2Target) {
+    const r2 = getR2Client();
+    if (!r2) {
+      throw new Error('Cloudflare R2 non configuré pour signer la vidéo.');
+    }
+    const signedUrl = await getSignedUrl(
+      r2,
+      new GetObjectCommand({ Bucket: r2Target.bucket, Key: r2Target.key }),
+      { expiresIn: SIGNED_PUBLISH_URL_TTL_SEC }
+    );
+    return { ...post, video_url: signedUrl };
+  }
+
   const cleanPath = String(post.video_url)
     .replace(/^\/+/, '')
     .replace(new RegExp(`^${VIDEO_BUCKET}/`), '');
@@ -160,11 +217,19 @@ async function purgeExpiredMediaCache(admin, nowIso) {
     return { purged: 0 };
   }
 
+  const r2 = getR2Client();
   const byBucket = new Map();
+
   for (const row of expiredRows) {
     if (!row.bucket_name || !row.storage_path) continue;
-    if (!byBucket.has(row.bucket_name)) byBucket.set(row.bucket_name, []);
-    byBucket.get(row.bucket_name).push(row.storage_path);
+    if (r2 && R2_BUCKET && row.bucket_name === R2_BUCKET) {
+      await r2
+        .send(new DeleteObjectCommand({ Bucket: row.bucket_name, Key: row.storage_path }))
+        .catch(() => {});
+    } else {
+      if (!byBucket.has(row.bucket_name)) byBucket.set(row.bucket_name, []);
+      byBucket.get(row.bucket_name).push(row.storage_path);
+    }
   }
 
   for (const [bucket, paths] of byBucket.entries()) {
