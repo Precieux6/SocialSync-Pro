@@ -269,6 +269,16 @@ const saveBlob = (blob, filename) => {
   URL.revokeObjectURL(url);
 };
 
+const getVideoFilename = (url, postId) => {
+  try {
+    const clean = decodeURIComponent(url.split('?')[0]);
+    const last = clean.split('/').pop();
+    return last || `video-post-${postId}.mp4`;
+  } catch {
+    return `video-post-${postId}.mp4`;
+  }
+};
+
 export default function PostEditor({
   post,
   themeTitle,
@@ -288,6 +298,7 @@ export default function PostEditor({
   );
   const [busy, setBusy] = useState(false);
   const [uploadingMedia, setUploadingMedia] = useState(false);
+  const [downloadingVideo, setDownloadingVideo] = useState(false);
 
   // Thématique du jour
   const [dayInfo, setDayInfo] = useState({ title: null, source: null, weekTheme: null });
@@ -374,6 +385,31 @@ export default function PostEditor({
       notify(err.message || 'Erreur lors du téléversement de la vidéo.');
     } finally {
       setUploadingMedia(false);
+    }
+  };
+
+  // Téléchargement de la vidéo associée sur l'appareil de l'utilisateur
+  const handleDownloadVideo = async () => {
+    if (!form.video_url) return;
+    const filename = getVideoFilename(form.video_url, post.id);
+    setDownloadingVideo(true);
+    try {
+      const response = await fetch(form.video_url);
+      if (!response.ok) throw new Error('Téléchargement direct indisponible.');
+      const blob = await response.blob();
+      saveBlob(blob, filename);
+      notify('Vidéo téléchargée.');
+    } catch {
+      // Repli si l'URL externe bloque la lecture fetch/CORS : ouverture dans un nouvel onglet
+      const a = document.createElement('a');
+      a.href = form.video_url;
+      a.download = filename;
+      a.target = '_blank';
+      a.rel = 'noreferrer';
+      a.click();
+      notify('Ouverture du lien de téléchargement de la vidéo.');
+    } finally {
+      setDownloadingVideo(false);
     }
   };
 
@@ -710,14 +746,35 @@ export default function PostEditor({
             )}
           </div>
           {form.video_url ? (
-            <div className="p-3 bg-white rounded-xl border border-[#E2D5C3] flex items-center justify-between">
-              <span className="text-xs font-semibold text-stone-800 truncate max-w-xs">📹 {form.video_url.split('/').pop()}</span>
-              <a href={form.video_url} target="_blank" rel="noreferrer" className="text-xs font-bold text-gold-700 hover:underline">
-                Prévisualiser
-              </a>
+            <div className="p-3 bg-white rounded-xl border border-[#E2D5C3] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-stone-800 truncate max-w-xs">
+                📹 {getVideoFilename(form.video_url, post.id)}
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                <a
+                  href={form.video_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="px-3 py-1.5 rounded-xl bg-[#F4EFE6] border border-[#E2D5C3] text-xs font-bold text-stone-800 hover:bg-[#E8DFC9]"
+                >
+                  Prévisualiser
+                </a>
+                <button
+                  type="button"
+                  onClick={handleDownloadVideo}
+                  disabled={downloadingVideo}
+                  className="px-3 py-1.5 rounded-xl bg-stone-900 text-amber-200 text-xs font-bold shadow hover:bg-stone-800 disabled:opacity-50"
+                >
+                  {downloadingVideo ? 'Téléchargement...' : '📥 Télécharger'}
+                </button>
+              </div>
             </div>
           ) : (
-            <p className="text-xs text-stone-400 italic">Aucune vidéo liée pour le moment.</p>
+            <p className="text-xs text-stone-400 italic">
+              {readOnly
+                ? 'Aucune vidéo disponible (fichier archivé ou purgé après publication).'
+                : 'Aucune vidéo liée pour le moment.'}
+            </p>
           )}
         </section>
       )}
