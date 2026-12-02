@@ -99,6 +99,12 @@ export async function uploadFile(bucket, path, file) {
     .from(bucket)
     .upload(path, file, { upsert: true, contentType: file.type });
   if (error) throw new Error(error.message);
+
+  // Le bucket "videos" est privé : on conserve le chemin relatif et on passe par une URL signée
+  if (bucket === 'videos') {
+    return path;
+  }
+
   const { data } = supabase.storage.from(bucket).getPublicUrl(path);
   return data.publicUrl;
 }
@@ -198,6 +204,10 @@ export const api = {
 
   media: {
     list: () => request('/media'),
+    quota: (sizeBytes = 0) =>
+      request(`/media/quota?sizeBytes=${encodeURIComponent(sizeBytes)}`),
+    signedUrl: (payload) =>
+      request('/media/signed-url', { method: 'POST', body: payload }),
     register: (file) => request('/media/upload', { method: 'POST', body: file }),
   },
 
