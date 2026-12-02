@@ -193,7 +193,6 @@ export const api = {
     saveReferenceCalendar: (content) =>
       request('/profile/reference-calendar', { method: 'PUT', body: { content } }),
     uploadReferenceCalendar: (file) => {
-      // Envoi multipart : le navigateur gère lui-même le boundary du FormData
       return authHeaders().then(async ({ headers }) => {
         const form = new FormData();
         form.append('file', file);
@@ -237,16 +236,12 @@ export const api = {
     themes: () => request('/calendar/themes'),
     updateTheme: (weekStart, title) =>
       request(`/calendar/themes/${weekStart}`, { method: 'PUT', body: { title } }),
-    // Thématique d'un jour (AAAA-MM-JJ) : lecture avec repli sur le thème de la semaine
     dailyTheme: (date) => request(`/calendar/daily-themes/${date}`),
-    // Enregistre la thématique et remet à zéro le contenu IA du jour.
-    // includeValidated = true réécrit aussi les contenus déjà validés.
     saveDailyTheme: (date, title, includeValidated = false) =>
       request(`/calendar/daily-themes/${date}`, {
         method: 'PUT',
         body: { title, includeValidated },
       }),
-    // Plage du lundi au dimanche (YYYY-MM-DD)
     posts: (from, to) => request(`/calendar/posts?from=${from}&to=${to}`),
     createPost: (data) => request('/calendar/posts', { method: 'POST', body: data }),
     updatePost: (id, data) => request(`/calendar/posts/${id}`, { method: 'PUT', body: data }),
@@ -276,6 +271,8 @@ export const api = {
     signedUrl: (payload) =>
       request('/media/signed-url', { method: 'POST', body: payload }),
     register: (file) => request('/media/upload', { method: 'POST', body: file }),
+    deleteVideo: (payload) =>
+      request('/media/video', { method: 'DELETE', body: payload }),
   },
 
   comments: {
@@ -292,7 +289,6 @@ export const api = {
     prompt: (theme, platform) =>
       request('/ai/generate-prompt', { method: 'POST', body: { theme, platform } }),
     generateNow: () => request('/ai/generate-now', { method: 'POST' }),
-    // Une étape de rédaction pour la semaine commençant le lundi weekStart
     generateWeek: (weekStart) =>
       request('/ai/generate-week', { method: 'POST', body: { weekStart } }),
   },
