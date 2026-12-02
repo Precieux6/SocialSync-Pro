@@ -25,6 +25,7 @@ const TAG_RE = /^[@#]?[\p{L}\p{N}_.\-]{1,50}$/u;
 const LOCAL_DT_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/;
 const DEFAULT_TZ = 'Europe/Paris';
 const HTTPS_RE = /^https:\/\//;
+const STORAGE_REF_RE = /^(?:https:\/\/\S+|r2:\/\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._/@ -]+|[a-zA-Z0-9._/-]+)$/;
 const MIN_RANGE_DAYS = 7;
 const MAX_RANGE_DAYS = 42;
 
@@ -165,9 +166,6 @@ router.get('/themes', async (req, res) => {
   }
 });
 
-// Thème d'une semaine (lundi au format AAAA-MM-JJ). Modifiable même si la semaine a commencé.
-// Un changement de titre remet à zéro les contenus IA non validés et non modifiés de la semaine,
-// puis met la semaine en file (gen_requested_at) pour une nouvelle rédaction.
 router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
   const weekStart = String(req.params.weekStart || '');
   const title = String(req.body?.title || '').trim().slice(0, 200);
@@ -229,7 +227,6 @@ router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
   }
 });
 
-// Thématique d'un jour : lecture, avec le thème de la semaine en repli
 router.get('/daily-themes/:date', async (req, res) => {
   const date = String(req.params.date || '');
   if (!isValidIsoDate(date)) return res.status(400).json({ success: false, error: 'Date invalide.' });
@@ -264,9 +261,6 @@ router.get('/daily-themes/:date', async (req, res) => {
   }
 });
 
-// Thématique d'un jour. Titre vide = retour au thème de la semaine.
-// Remet à zéro les contenus IA du jour (non publiés, non modifiés à la main).
-// Les contenus validés ne sont réécrits que si includeValidated est vrai.
 router.put('/daily-themes/:date', THEME_EDITORS, async (req, res) => {
   const date = String(req.params.date || '');
   if (!isValidIsoDate(date)) return res.status(400).json({ success: false, error: 'Date invalide.' });
@@ -316,7 +310,6 @@ router.put('/daily-themes/:date', THEME_EDITORS, async (req, res) => {
   }
 });
 
-// Publications d'une plage lundi–dimanche. Les publications manquantes sont créées avant lecture.
 router.get('/posts', async (req, res) => {
   const range = parseRange(req);
   if (range.error) return res.status(400).json({ success: false, error: range.error });
@@ -344,7 +337,6 @@ router.get('/posts', async (req, res) => {
   }
 });
 
-// Publication hors plan (rédigée à la main)
 router.post('/posts', async (req, res) => {
   const postDate = String(req.body?.post_date || '');
   const format = String(req.body?.format || '');
@@ -374,10 +366,6 @@ router.post('/posts', async (req, res) => {
   }
 });
 
-// Modification d'une publication.
-// - Brief modifié (publication non programmée, non hors plan, sans saisie humaine) :
-//   le contenu IA de cette publication est remis à zéro puis réécrit avec le nouveau brief.
-// - Contenu modifié à la main : marqué comme saisie humaine, jamais réécrit.
 router.put('/posts/:id', async (req, res) => {
   if (!UUID_RE.test(req.params.id)) return res.status(400).json({ success: false, error: 'Identifiant invalide.' });
 
@@ -408,8 +396,8 @@ router.put('/posts/:id', async (req, res) => {
 
   if (b.video_url !== undefined) {
     const v = String(b.video_url || '').trim();
-    if (v && !HTTPS_RE.test(v)) {
-      return res.status(400).json({ success: false, error: 'Vidéo : URL https attendue.' });
+    if (v && !STORAGE_REF_RE.test(v)) {
+      return res.status(400).json({ success: false, error: 'Vidéo : URL ou référence de stockage invalide.' });
     }
     patch.video_url = v.slice(0, 500) || null;
   }
@@ -452,7 +440,6 @@ router.put('/posts/:id', async (req, res) => {
       }
     }
 
-    // Régénération : les champs IA envoyés par l'éditeur ne doivent pas être réécrits
     if (generation?.reset) {
       for (const k of AI_KEYS) delete patch[k];
     } else if (contentChanged) {
@@ -484,7 +471,6 @@ router.put('/posts/:id', async (req, res) => {
   }
 });
 
-// Validation humaine : débloque programmation et publication
 router.post('/posts/:id/validate', async (req, res) => {
   if (!UUID_RE.test(req.params.id)) return res.status(400).json({ success: false, error: 'Identifiant invalide.' });
 
