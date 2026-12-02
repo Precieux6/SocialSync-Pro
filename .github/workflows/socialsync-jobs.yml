@@ -50,11 +50,13 @@ jobs:
             exit 1
           fi
 
+          BASE_URL="${API_BASE_URL%/}"
+
           # Appel HTTP d'une route interne ; affiche la réponse JSON
           call() {
             curl -sS --max-time 90 -X POST \
               -H "X-Cron-Secret: $CRON_SECRET" \
-              "$API_BASE_URL/api/internal/$1"
+              "$BASE_URL/api/internal/$1"
           }
 
           # Vrai si la réponse JSON contient "success": true
@@ -68,7 +70,10 @@ jobs:
             for i in $(seq 1 30); do
               body=$(call week-jobs) || { echo "Échec réseau de week-jobs"; return 1; }
               echo "week-jobs #$i : $body"
-              if ! is_ok "$body"; then echo "week-jobs refusé"; return 1; }
+              if ! is_ok "$body"; then
+                echo "week-jobs refusé"
+                return 1
+              fi
 
               errors=$(echo "$body" | jq -r '.errors // 0' 2>/dev/null || echo 0)
               if [ "$errors" != "0" ]; then
