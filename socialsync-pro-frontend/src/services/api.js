@@ -84,60 +84,94 @@ async function request(path, { method = 'GET', body, space = true, timeoutMs } =
   return json;
 }
 
-export async function uploadFile(bucket, path, file) {
+export function uploadFileWithProgress(bucket, path, file, onProgress) {
   const rule = UPLOAD_RULES[bucket];
   if (rule) {
     if (rule.types && !rule.types.includes(file.type)) {
-      throw new Error('Format non accepté. Utilisez une image PNG, JPEG ou WebP.');
+      return Promise.reject(new Error('Format non accepté. Utilisez une image PNG, JPEG ou WebP.'));
     }
     if (rule.maxBytes && file.size > rule.maxBytes) {
-      throw new Error('Fichier trop volumineux (5 Mo maximum).');
+      return Promise.reject(new Error('Fichier trop volumineux (5 Mo maximum).'));
     }
   }
 
-  // Pour les vidéos, demande au backend si Cloudflare R2 est sélectionné (> 50 Mo)
-  if (bucket === 'videos' || file.type?.startsWith('video/')) {
-    const presign = await request('/media/presign-upload', {
-      method: 'POST',
-      body: {
-        fileName: file.name,
-        mimeType: file.type || 'video/mp4',
-        sizeBytes: file.size || 0,
-        path,
-      },
-    });
+  return (async () => {
+    onProgress?.({ percent: 3, stage: 'Préparation et vérification du quota...' });
 
-    if (presign?.provider === 'r2' && presign?.uploadUrl && presign?.storedRef) {
-      const putRes = await fetchWithTimeout(
-        presign.uploadUrl,
-        {
-          method: 'PUT',
-          headers: {
-            'Content-Type': file.type || 'video/mp4',
-          },
-          body: file,
+    // Pour les vidéos, demande au backend si Cloudflare R2 est sélectionné (> 50 Mo)
+    if (bucket === 'videos' || file.type?.startsWith('video/')) {
+      const presign = await request('/media/presign-upload', {
+        method: 'POST',
+        body: {
+          fileName: file.name,
+          mimeType: file.type || 'video/mp4',
+          sizeBytes: file.size || 0,
+          path,
         },
-        15 * 60 * 1000
-      );
-      if (!putRes.ok) {
-        throw new Error(`Échec de l'envoi vers Cloudflare R2 (${putRes.status}).`);
+      });
+
+      if (presign?.provider === 'r2' && presign?.uploadUrl && presign?.storedRef) {
+        await new Promise((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open('PUT', presign.uploadUrl, true);
+          xhr.timeout = 15 * 60 * 1000;
+          xhr.setRequestHeader('Content-Type', file.type || 'video/mp4');
+
+          xhr.upload.onprogress = (event) => {
+            if (event.lengthComputable && event.total > 0) {
+              const pct = Math.min(99, Math.max(5, Math.round((event.loaded / event.total) * 100)));
+              onProgress?.({ percent: pct, stage: `Envoi vers Cloudflare R2 (${pct} %)...` });
+            }
+          };
+
+          xhr.onload = () => {
+            if (xhr.status >= 200 && xhr.status < 300) {
+              onProgress?.({ percent: 100, stage: 'Envoi terminé (100 %)' });
+              resolve();
+            } else {
+              reject(
+                new Error(
+                  `Échec de l'envoi vers Cloudflare R2 (HTTP ${xhr.status}). Vérifiez la règle CORS du bucket.`
+                )
+              );
+            }
+          };
+
+          xhr.onerror = () => {
+            reject(new Error("Erreur réseau ou CORS pendant l'envoi vers Cloudflare R2."));
+          };
+
+          xhr.ontimeout = () => {
+            reject(new Error("Délai d'envoi dépassé vers Cloudflare R2."));
+          };
+
+          xhr.send(file);
+        });
+
+        return presign.storedRef;
       }
-      return presign.storedRef;
     }
-  }
 
-  const { error } = await supabase.storage
-    .from(bucket)
-    .upload(path, file, { upsert: true, contentType: file.type });
-  if (error) throw new Error(error.message);
+    onProgress?.({ percent: 40, stage: 'Envoi vers le stockage...' });
+    const { error } = await supabase.storage
+      .from(bucket)
+      .upload(path, file, { upsert: true, contentType: file.type });
+    if (error) throw new Error(error.message);
 
-  // Le bucket "videos" est privé : on conserve le chemin relatif et on passe par une URL signée
-  if (bucket === 'videos') {
-    return path;
-  }
+    onProgress?.({ percent: 100, stage: 'Envoi terminé (100 %)' });
 
-  const { data } = supabase.storage.from(bucket).getPublicUrl(path);
-  return data.publicUrl;
+    // Le bucket "videos" est privé : on conserve le chemin relatif et on passe par une URL signée
+    if (bucket === 'videos') {
+      return path;
+    }
+
+    const { data } = supabase.storage.from(bucket).getPublicUrl(path);
+    return data.publicUrl;
+  })();
+}
+
+export async function uploadFile(bucket, path, file) {
+  return uploadFileWithProgress(bucket, path, file);
 }
 
 export const api = {
