@@ -32,6 +32,8 @@ const STRATEGY_BUDGET_MS = 45_000;
 const STATS_BUDGET_MS = 45_000;
 const STUCK_AFTER_MS = 15 * 60_000;
 const MAX_DETAILS = 5;
+const VIDEO_BUCKET = process.env.SUPABASE_VIDEO_BUCKET || 'videos';
+const SIGNED_PUBLISH_URL_TTL_SEC = 1800; // 30 minutes pour le téléchargement par le réseau social
 
 const PUBLISHERS = {
   instagram: publishInstagram,
@@ -80,6 +82,25 @@ async function loadCredentials(admin, ownerId) {
   return JSON.parse(raw);
 }
 
+// Convertit un chemin de bucket privé en URL signée https pour les réseaux sociaux
+async function resolvePublishablePost(admin, post) {
+  if (!post?.video_url || /^https?:\/\//i.test(post.video_url)) {
+    return post;
+  }
+  const cleanPath = String(post.video_url)
+    .replace(/^\/+/, '')
+    .replace(new RegExp(`^${VIDEO_BUCKET}/`), '');
+  if (!cleanPath) return post;
+
+  const { data, error } = await admin.storage
+    .from(VIDEO_BUCKET)
+    .createSignedUrl(cleanPath, SIGNED_PUBLISH_URL_TTL_SEC);
+  if (error || !data?.signedUrl) {
+    throw new Error(`Impossible de signer l'URL vidéo (${error?.message || 'chemin invalide'}).`);
+  }
+  return { ...post, video_url: data.signedUrl };
+}
+
 async function publishToNetwork(post, creds) {
   const publisher = PUBLISHERS[post.platform];
   if (!publisher) throw new Error(`Publication vers ${post.platform} non encore branchée.`);
@@ -120,6 +141,50 @@ async function recoverStuckPosts(admin, nowIso) {
     .eq('status', 'en_cours')
     .lt('updated_at', cutoff);
   if (error) console.error('publish-due : récupération des posts bloqués :', error.message);
+}
+
+// Purge les entrées expirées (> 7 jours) de team_media_cache et supprime les objets associés
+async function purgeExpiredMediaCache(admin, nowIso) {
+  const { data: expiredRows, error } = await admin
+    .from('team_media_cache')
+    .select('id, bucket_name, storage_path')
+    .eq('status', 'active')
+    .lte('expires_at', nowIso)
+    .limit(200);
+
+  if (error) {
+    console.error('purge-media-cache : lecture impossible :', error.message);
+    return { purged: 0 };
+  }
+  if (!expiredRows || expiredRows.length === 0) {
+    return { purged: 0 };
+  }
+
+  const byBucket = new Map();
+  for (const row of expiredRows) {
+    if (!row.bucket_name || !row.storage_path) continue;
+    if (!byBucket.has(row.bucket_name)) byBucket.set(row.bucket_name, []);
+    byBucket.get(row.bucket_name).push(row.storage_path);
+  }
+
+  for (const [bucket, paths] of byBucket.entries()) {
+    if (paths.length > 0) {
+      await admin.storage.from(bucket).remove(paths).catch(() => {});
+    }
+  }
+
+  const ids = expiredRows.map((r) => r.id);
+  const { error: uErr } = await admin
+    .from('team_media_cache')
+    .update({ status: 'expired', deleted_at: nowIso })
+    .in('id', ids);
+
+  if (uErr) {
+    console.error('purge-media-cache : mise à jour impossible :', uErr.message);
+    return { purged: 0 };
+  }
+
+  return { purged: ids.length };
 }
 
 // GET|POST /api/internal/publish-due
@@ -172,7 +237,8 @@ async function publishDue(req, res) {
         if (!credsByOwner.has(post.owner_id)) {
           credsByOwner.set(post.owner_id, await loadCredentials(admin, post.owner_id));
         }
-        const { externalId, warning } = await publishToNetwork(post, credsByOwner.get(post.owner_id));
+        const publishablePost = await resolvePublishablePost(admin, post);
+        const { externalId, warning } = await publishToNetwork(publishablePost, credsByOwner.get(post.owner_id));
 
         const saved = await markPublished(admin, post.id, externalId, warning);
         if (!saved) results.unconfirmed += 1;
@@ -531,13 +597,16 @@ async function statsJob(req, res) {
   }
 }
 
-// GET|POST /api/internal/reminders : rappels de tournage, un espace à la fois
+// GET|POST /api/internal/reminders : rappels de tournage + purge du cache média expiré (> 7j)
 async function remindersJob(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
 
   try {
     const admin = getSupabaseAdmin();
     const today = parisToday();
+    const nowIso = new Date().toISOString();
+
+    const purge = await purgeExpiredMediaCache(admin, nowIso);
 
     const { data: owners, error } = await admin
       .from('owner_settings')
@@ -545,7 +614,7 @@ async function remindersJob(req, res) {
       .range(0, 4999);
     if (error) throw new Error(error.message);
 
-    const summary = { spaces: 0, sent: 0, errors: 0 };
+    const summary = { spaces: 0, sent: 0, errors: 0, purgedMedia: purge.purged };
 
     for (const o of owners || []) {
       summary.spaces += 1;
