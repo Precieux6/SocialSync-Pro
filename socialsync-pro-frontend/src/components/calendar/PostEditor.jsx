@@ -388,7 +388,7 @@ export default function PostEditor({
     };
     try {
       const blob = format === 'pdf'
-        ? buildPdf(data)
+        ? await buildPdf(data)
         : await buildDocx(data);
       saveBlob(blob, `script-post-${post.id}.${format}`);
       notify(`Script téléchargé au format ${format.toUpperCase()}`);
@@ -482,6 +482,7 @@ export default function PostEditor({
     });
 
   const onCopyText = async (text, label) => {
+    if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
       notify(`${label} copié.`);
@@ -550,7 +551,11 @@ export default function PostEditor({
           </h3>
           <p className="text-xs text-stone-500">Thème de la semaine : {themeTitle}</p>
         </div>
-        <button onClick={onClose} type="button" className="text-xs font-bold text-stone-600 hover:text-stone-900 px-4 py-2 bg-[#F4EFE6] border border-[#E2D5C3] rounded-xl">
+        <button
+          onClick={onClose}
+          type="button"
+          className="text-xs font-bold text-stone-600 hover:text-stone-900 px-4 py-2 bg-[#F4EFE6] border border-[#E2D5C3] rounded-xl"
+        >
           Fermer ✕
         </button>
       </div>
@@ -655,7 +660,11 @@ export default function PostEditor({
               <span className="text-[10px] text-stone-500">Format JPEG recommandé pour Instagram (Max 10)</span>
             </div>
             {!readOnly && form.media_urls.length < 10 && (
-              <label className={`px-3 py-1.5 bg-stone-900 text-amber-200 text-xs font-bold rounded-xl cursor-pointer shadow hover:bg-stone-800 ${uploadingMedia ? 'opacity-50 pointer-events-none' : ''}`}>
+              <label
+                className={`px-3 py-1.5 bg-stone-900 text-amber-200 text-xs font-bold rounded-xl cursor-pointer shadow hover:bg-stone-800 ${
+                  uploadingMedia ? 'opacity-50 pointer-events-none' : ''
+                }`}
+              >
                 📁 {uploadingMedia ? 'Envoi...' : 'Ajouter des images'}
                 <input type="file" multiple accept={ACCEPTED_IMAGE_TYPES} className="hidden" onChange={handleImageUpload} />
               </label>
@@ -690,7 +699,11 @@ export default function PostEditor({
               </span>
             </div>
             {!readOnly && (
-              <label className={`px-3 py-1.5 bg-stone-900 text-amber-200 text-xs font-bold rounded-xl cursor-pointer shadow hover:bg-stone-800 ${uploadingMedia ? 'opacity-50 pointer-events-none' : ''}`}>
+              <label
+                className={`px-3 py-1.5 bg-stone-900 text-amber-200 text-xs font-bold rounded-xl cursor-pointer shadow hover:bg-stone-800 ${
+                  uploadingMedia ? 'opacity-50 pointer-events-none' : ''
+                }`}
+              >
                 🎬 {uploadingMedia ? 'Envoi...' : 'Sélectionner / Upload'}
                 <input type="file" accept="video/*" className="hidden" onChange={handleVideoUpload} />
               </label>
@@ -747,19 +760,28 @@ export default function PostEditor({
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
             <label className="text-xs font-bold uppercase tracking-wider text-stone-800">Script de la vidéo (À lire)</label>
             <div className="flex gap-2">
-              <button type="button" onClick={() => downloadScript('pdf')} className="px-3 py-1.5 bg-red-700 text-white text-xs font-bold rounded-xl shadow hover:bg-red-800">
+              <button
+                type="button"
+                onClick={() => downloadScript('pdf')}
+                className="px-3 py-1.5 bg-red-700 text-white text-xs font-bold rounded-xl shadow hover:bg-red-800"
+              >
                 📥 PDF
               </button>
-              <button type="button" onClick={() => downloadScript('docx')} className="px-3 py-1.5 bg-blue-700 text-white text-xs font-bold rounded-xl shadow hover:bg-blue-800">
+              <button
+                type="button"
+                onClick={() => downloadScript('docx')}
+                className="px-3 py-1.5 bg-blue-700 text-white text-xs font-bold rounded-xl shadow hover:bg-blue-800"
+              >
                 📥 Word
+              </button>
               <button
                 type="button"
                 onClick={() => onCopyText(form.script, 'Script')}
                 disabled={!form.script?.trim()}
                 className="px-3 py-1.5 bg-[#F4EFE6] border border-[#E2D5C3] text-stone-800 text-xs font-bold rounded-xl hover:bg-[#E8DFC9] disabled:opacity-50"
-                >
+              >
                 📋 Copier
-                </button>
+              </button>
             </div>
           </div>
           <textarea
@@ -814,10 +836,20 @@ export default function PostEditor({
             {isVideo ? 'Prompt miniature' : 'Prompt image'}
           </label>
           <div className="flex gap-2">
-            <button onClick={onGeneratePrompt} disabled={busy || readOnly} type="button" className="bg-[#F4EFE6] border border-[#E2D5C3] text-stone-800 text-xs font-bold px-3 py-1.5 rounded-xl hover:bg-[#E8DFC9] disabled:opacity-50">
+            <button
+              onClick={onGeneratePrompt}
+              disabled={busy || readOnly}
+              type="button"
+              className="bg-[#F4EFE6] border border-[#E2D5C3] text-stone-800 text-xs font-bold px-3 py-1.5 rounded-xl hover:bg-[#E8DFC9] disabled:opacity-50"
+            >
               Suggérer 💡
             </button>
-            <button onClick={() => onCopyText(isVideo ? form.thumbnail_prompt : form.image_prompt, 'Prompt')} disabled={!(isVideo ? form.thumbnail_prompt : form.image_prompt)} type="button" className="bg-[#F4EFE6] border border-[#E2D5C3] text-stone-800 text-xs font-bold px-3 py-1.5 rounded-xl hover:bg-[#E8DFC9] disabled:opacity-50">
+            <button
+              onClick={() => onCopyText(isVideo ? form.thumbnail_prompt : form.image_prompt, 'Prompt')}
+              disabled={!(isVideo ? form.thumbnail_prompt : form.image_prompt)}
+              type="button"
+              className="bg-[#F4EFE6] border border-[#E2D5C3] text-stone-800 text-xs font-bold px-3 py-1.5 rounded-xl hover:bg-[#E8DFC9] disabled:opacity-50"
+            >
               Copier
             </button>
           </div>
@@ -839,9 +871,16 @@ export default function PostEditor({
         </label>
         <div className="flex flex-wrap gap-2">
           {form.tags.map((tag) => (
-            <span key={tag} className="inline-flex items-center gap-1.5 text-[11px] font-bold px-2.5 py-1 rounded-full bg-amber-100 text-amber-900 border border-amber-200">
+            <span
+              key={tag}
+              className="inline-flex items-center gap-1.5 text-[11px] font-bold px-2.5 py-1 rounded-full bg-amber-100 text-amber-900 border border-amber-200"
+            >
               {tag}
-              {!readOnly && <button onClick={() => removeTag(tag)} type="button" className="text-amber-700 hover:text-red-600">×</button>}
+              {!readOnly && (
+                <button onClick={() => removeTag(tag)} type="button" className="text-amber-700 hover:text-red-600">
+                  ×
+                </button>
+              )}
             </span>
           ))}
         </div>
@@ -849,7 +888,12 @@ export default function PostEditor({
           <div className="space-y-2">
             <div className="flex flex-wrap gap-2">
               {SUGGESTED_TAGS.map((t) => (
-                <button key={t} onClick={() => addTag(t)} type="button" className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-[#F4EFE6] border border-[#E2D5C3] text-stone-700 hover:bg-[#E8DFC9]">
+                <button
+                  key={t}
+                  onClick={() => addTag(t)}
+                  type="button"
+                  className="text-[11px] font-bold px-2.5 py-1 rounded-full bg-[#F4EFE6] border border-[#E2D5C3] text-stone-700 hover:bg-[#E8DFC9]"
+                >
                   + {t}
                 </button>
               ))}
@@ -904,15 +948,30 @@ export default function PostEditor({
 
           <div className="flex items-center gap-2 flex-wrap">
             {canDelete && (
-              <button onClick={onDelete} disabled={busy} type="button" className="px-4 py-2.5 rounded-xl bg-red-50 text-red-700 border border-red-200 text-xs font-bold whitespace-nowrap">
+              <button
+                onClick={onDelete}
+                disabled={busy}
+                type="button"
+                className="px-4 py-2.5 rounded-xl bg-red-50 text-red-700 border border-red-200 text-xs font-bold whitespace-nowrap"
+              >
                 Supprimer
               </button>
             )}
-            <button onClick={onSave} disabled={busy} type="button" className="px-4 py-2.5 rounded-xl bg-[#F4EFE6] border border-[#E2D5C3] text-stone-800 text-xs font-bold hover:bg-[#E8DFC9] whitespace-nowrap">
+            <button
+              onClick={onSave}
+              disabled={busy}
+              type="button"
+              className="px-4 py-2.5 rounded-xl bg-[#F4EFE6] border border-[#E2D5C3] text-stone-800 text-xs font-bold hover:bg-[#E8DFC9] whitespace-nowrap"
+            >
               Enregistrer
             </button>
             {post.status === 'programme' ? (
-              <button onClick={onCancelSchedule} disabled={busy} type="button" className="px-4 py-2.5 rounded-xl bg-red-100 text-red-700 text-xs font-bold whitespace-nowrap">
+              <button
+                onClick={onCancelSchedule}
+                disabled={busy}
+                type="button"
+                className="px-4 py-2.5 rounded-xl bg-red-100 text-red-700 text-xs font-bold whitespace-nowrap"
+              >
                 Annuler programmation
               </button>
             ) : (
