@@ -3,7 +3,7 @@ name: SocialSync jobs
 on:
   schedule:
     - cron: '*/10 * * * *'   # publication et rédaction des semaines
-    - cron: '5 * * * *'      # rappels de tournage
+    - cron: '5 * * * *'      # rappels de tournage et purge des médias expirés (> 7j)
     - cron: '0 4 * * *'      # agent stratégique
     - cron: '30 4 * * *'     # statistiques Instagram
     - cron: '30 5 * * *'     # rédaction automatique quotidienne
@@ -68,7 +68,7 @@ jobs:
             for i in $(seq 1 30); do
               body=$(call week-jobs) || { echo "Échec réseau de week-jobs"; return 1; }
               echo "week-jobs #$i : $body"
-              if ! is_ok "$body"; then echo "week-jobs refusé"; return 1; fi
+              if ! is_ok "$body"; then echo "week-jobs refusé"; return 1; }
 
               errors=$(echo "$body" | jq -r '.errors // 0' 2>/dev/null || echo 0)
               if [ "$errors" != "0" ]; then
