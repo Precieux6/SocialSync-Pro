@@ -752,7 +752,14 @@ export default function PostEditor({
               </button>
               <button type="button" onClick={() => downloadScript('docx')} className="px-3 py-1.5 bg-blue-700 text-white text-xs font-bold rounded-xl shadow hover:bg-blue-800">
                 📥 Word
-              </button>
+              <button
+                type="button"
+                onClick={() => onCopyText(form.script, 'Script')}
+                disabled={!form.script?.trim()}
+                className="px-3 py-1.5 bg-[#F4EFE6] border border-[#E2D5C3] text-stone-800 text-xs font-bold rounded-xl hover:bg-[#E8DFC9] disabled:opacity-50"
+                >
+                📋 Copier
+                </button>
             </div>
           </div>
           <textarea
