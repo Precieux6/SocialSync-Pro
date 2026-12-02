@@ -23,6 +23,7 @@ const PLATFORMS = [
 const SUGGESTED_TAGS = ['@followers', '@everyone'];
 const MAX_TAGS = 30;
 const READ_ONLY_ROLE = 'Relecteur / Client';
+const WEEKLY_QUOTA_BYTES = 3 * 1024 * 1024 * 1024;
 // Instagram n'accepte que le JPEG pour les images publiées via l'API
 const ACCEPTED_IMAGE_TYPES = 'image/jpeg, image/jpg';
 
@@ -46,6 +47,14 @@ const addDays = (iso, n) => {
 
 // Lundi de la semaine qui contient la date donnée
 const mondayOf = (iso) => addDays(iso, -((new Date(`${iso}T00:00:00Z`).getUTCDay() + 6) % 7));
+
+const formatBytes = (bytes) => {
+  const n = Number(bytes || 0);
+  if (!Number.isFinite(n) || n <= 0) return '0 Mo';
+  const go = n / (1024 * 1024 * 1024);
+  if (go >= 1) return `${go.toFixed(2)} Go`;
+  return `${(n / (1024 * 1024)).toFixed(1)} Mo`;
+};
 
 const toForm = (post) => ({
   brief: post.brief || '',
@@ -299,6 +308,12 @@ export default function PostEditor({
   const [busy, setBusy] = useState(false);
   const [uploadingMedia, setUploadingMedia] = useState(false);
   const [downloadingVideo, setDownloadingVideo] = useState(false);
+  const [quota, setQuota] = useState({
+    usedBytes: 0,
+    limitBytes: WEEKLY_QUOTA_BYTES,
+    remainingBytes: WEEKLY_QUOTA_BYTES,
+  });
+  const [videoCacheMeta, setVideoCacheMeta] = useState(null);
 
   // Thématique du jour
   const [dayInfo, setDayInfo] = useState({ title: null, source: null, weekTheme: null });
@@ -321,6 +336,21 @@ export default function PostEditor({
       })
       .catch(() => {});
   }, [post.post_date]);
+
+  useEffect(() => {
+    if (!isVideo) return;
+    api.media.list()
+      .then((r) => {
+        if (r?.quota) setQuota(r.quota);
+        const match = (r?.cache || []).find(
+          (item) =>
+            item.post_id === post.id ||
+            (form.video_url && item.storage_path && form.video_url.includes(item.storage_path))
+        );
+        setVideoCacheMeta(match || null);
+      })
+      .catch(() => {});
+  }, [isVideo, post.id, form.video_url]);
 
   const set = (key, value) => setForm((f) => ({ ...f, [key]: value }));
 
@@ -372,19 +402,58 @@ export default function PostEditor({
     set('media_urls', form.media_urls.filter((_, i) => i !== index));
   };
 
-  // Liaison vidéo
+  // Liaison vidéo avec contrôle du quota 3 Go / 7 jours et indexation médiathèque
   const handleVideoUpload = async (e) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
+
     setUploadingMedia(true);
     try {
-      const url = await uploadFile('videos', `posts/${post.id}/video_${Date.now()}`, file);
+      const qCheck = await api.media.quota(file.size);
+      if (qCheck?.quota) setQuota(qCheck.quota);
+      if (qCheck && qCheck.allowed === false) {
+        throw new Error(
+          `Quota hebdomadaire dépassé : il reste ${formatBytes(qCheck.quota?.remainingBytes)} sur 3 Go (7 jours).`
+        );
+      }
+
+      const storagePath = `posts/${post.id}/video_${Date.now()}_${file.name}`;
+      const url = await uploadFile('videos', storagePath, file);
+      const mediaKind = post.format === 'Vidéo courte' ? 'short' : 'long';
+
+      const reg = await api.media.register({
+        name: file.name,
+        type: 'video',
+        url,
+        size: formatBytes(file.size),
+        sizeBytes: file.size,
+        postId: post.id,
+        mimeType: file.type || 'video/mp4',
+        mediaKind,
+      });
+
+      if (reg?.quota) setQuota(reg.quota);
+      if (reg?.cache) setVideoCacheMeta(reg.cache);
+
+      const updated = await api.calendar.updatePost(post.id, { ...form, platform, video_url: url });
+      onUpdated(updated.post);
       set('video_url', url);
-      notify('Vidéo synchronisée.');
+      notify('Vidéo synchronisée (conservation max 7 jours).');
     } catch (err) {
       notify(err.message || 'Erreur lors du téléversement de la vidéo.');
     } finally {
       setUploadingMedia(false);
+    }
+  };
+
+  const resolveDownloadUrl = async (rawUrl) => {
+    if (!api.media?.signedUrl) return rawUrl;
+    try {
+      const r = await api.media.signedUrl({ url: rawUrl, type: 'video', expiresIn: 600 });
+      return r?.signedUrl || rawUrl;
+    } catch {
+      return rawUrl;
     }
   };
 
@@ -394,15 +463,16 @@ export default function PostEditor({
     const filename = getVideoFilename(form.video_url, post.id);
     setDownloadingVideo(true);
     try {
-      const response = await fetch(form.video_url);
+      const targetUrl = await resolveDownloadUrl(form.video_url);
+      const response = await fetch(targetUrl);
       if (!response.ok) throw new Error('Téléchargement direct indisponible.');
       const blob = await response.blob();
       saveBlob(blob, filename);
       notify('Vidéo téléchargée.');
     } catch {
-      // Repli si l'URL externe bloque la lecture fetch/CORS : ouverture dans un nouvel onglet
+      const fallbackUrl = await resolveDownloadUrl(form.video_url);
       const a = document.createElement('a');
-      a.href = form.video_url;
+      a.href = fallbackUrl;
       a.download = filename;
       a.target = '_blank';
       a.rel = 'noreferrer';
@@ -732,6 +802,7 @@ export default function PostEditor({
               <label className="text-xs font-bold uppercase tracking-wider text-stone-800 block">Vidéo associée</label>
               <span className="text-[10px] text-stone-500">
                 {post.format === 'Vidéo courte' ? 'Format vertical 9:16 recommandé' : 'Format horizontal 16:9 recommandé'}
+                {' · '}Quota équipe (7j) : {formatBytes(quota.usedBytes)} / {formatBytes(quota.limitBytes)}
               </span>
             </div>
             {!readOnly && (
@@ -746,34 +817,34 @@ export default function PostEditor({
             )}
           </div>
           {form.video_url ? (
-            <div className="p-3 bg-white rounded-xl border border-[#E2D5C3] flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-              <span className="text-xs font-semibold text-stone-800 truncate max-w-xs">
-                📹 {getVideoFilename(form.video_url, post.id)}
-              </span>
-              <div className="flex items-center gap-2 shrink-0">
-                <a
-                  href={form.video_url}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="px-3 py-1.5 rounded-xl bg-[#F4EFE6] border border-[#E2D5C3] text-xs font-bold text-stone-800 hover:bg-[#E8DFC9]"
-                >
-                  Prévisualiser
-                </a>
-                <button
-                  type="button"
-                  onClick={handleDownloadVideo}
-                  disabled={downloadingVideo}
-                  className="px-3 py-1.5 rounded-xl bg-stone-900 text-amber-200 text-xs font-bold shadow hover:bg-stone-800 disabled:opacity-50"
-                >
-                  {downloadingVideo ? 'Téléchargement...' : '📥 Télécharger'}
-                </button>
+            <div className="p-3 bg-white rounded-xl border border-[#E2D5C3] space-y-2">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-stone-800 truncate max-w-xs">
+                  📹 {getVideoFilename(form.video_url, post.id)}
+                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleDownloadVideo}
+                    disabled={downloadingVideo}
+                    className="px-3 py-1.5 rounded-xl bg-stone-900 text-amber-200 text-xs font-bold shadow hover:bg-stone-800 disabled:opacity-50"
+                  >
+                    {downloadingVideo ? 'Téléchargement...' : '📥 Télécharger'}
+                  </button>
+                </div>
               </div>
+              {videoCacheMeta && (
+                <p className="text-[10px] text-stone-500">
+                  Taille : {formatBytes(videoCacheMeta.size_bytes)} · Expiration auto :{' '}
+                  {new Date(videoCacheMeta.expires_at).toLocaleDateString('fr-FR')}
+                </p>
+              )}
             </div>
           ) : (
             <p className="text-xs text-stone-400 italic">
               {readOnly
                 ? 'Aucune vidéo disponible (fichier archivé ou purgé après publication).'
-                : 'Aucune vidéo liée pour le moment.'}
+                : 'Aucune vidéo liée pour le moment (purge automatique après 7 jours).'}
             </p>
           )}
         </section>
