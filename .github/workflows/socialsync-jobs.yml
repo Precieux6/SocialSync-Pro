@@ -51,9 +51,9 @@ jobs:
           fi
 
           BASE_URL="${API_BASE_URL%/}"
+          RESP=$(mktemp)
 
-          # Délai maximal côté client, par tâche.
-          # Doit rester supérieur au budget serveur de la tâche.
+          # Délai maximal côté client, par tâche (supérieur au budget serveur)
           timeout_for() {
             case "$1" in
               scripts-job) echo 290 ;;
@@ -63,48 +63,48 @@ jobs:
             esac
           }
 
-          # Appel HTTP d'une route interne.
-          # Affiche le corps JSON et le code HTTP ; renvoie 1 si le code n'est pas 2xx.
+          # Appel HTTP. Le corps part dans $RESP ; le code HTTP s'affiche
+          # directement (pas de capture), donc il n'interfère pas avec le JSON.
+          # Renvoie 0 seulement si le code HTTP est 2xx.
           call() {
-            local job="$1"
-            local out code
-            out=$(mktemp)
+            local job="$1" code
             code=$(curl -sS --max-time "$(timeout_for "$job")" -X POST \
               -H "X-Cron-Secret: $CRON_SECRET" \
-              -o "$out" -w "%{http_code}" \
-              "$BASE_URL/api/internal/$job") || { echo "Échec réseau ou délai dépassé pour $job"; rm -f "$out"; return 1; }
-            echo "HTTP $code"
-            cat "$out"; echo
-            rm -f "$out"
+              -o "$RESP" -w "%{http_code}" \
+              "$BASE_URL/api/internal/$job") || { echo "Échec réseau ou délai dépassé pour $job"; return 1; }
+            echo "HTTP $code ($job)"
+            cat "$RESP"; echo
             case "$code" in
               2*) return 0 ;;
               *)  return 1 ;;
             esac
           }
 
-          # Vrai si la réponse JSON contient "success": true
+          # Vrai si le JSON du dernier appel contient "success": true
           is_ok() {
-            [ "$(echo "$1" | jq -r '.success // false' 2>/dev/null)" = "true" ]
+            [ "$(jq -r '.success // false' "$RESP" 2>/dev/null)" = "true" ]
           }
 
-          # week-jobs fait une étape par appel (budget serveur d'environ 50 s).
-          # On relance jusqu'à pending = 0, avec un arrêt en cas d'erreur.
+          # week-jobs fait une étape par appel. On relance jusqu'à pending = 0.
           drain_weeks() {
             for i in $(seq 1 30); do
-              body=$(call week-jobs) || { echo "week-jobs en échec"; return 1; }
+              if ! call week-jobs; then
+                echo "week-jobs en échec"
+                return 1
+              fi
               echo "week-jobs #$i terminé"
-              if ! is_ok "$body"; then
-                echo "week-jobs refusé"
+              if ! is_ok; then
+                echo "week-jobs : success = false"
                 return 1
               fi
 
-              errors=$(echo "$body" | jq -r '.errors // 0' 2>/dev/null || echo 0)
+              errors=$(jq -r '.errors // 0' "$RESP" 2>/dev/null || echo 0)
               if [ "$errors" != "0" ]; then
-                echo "Erreurs détectées : arrêt (voir details dans la réponse)."
+                echo "Erreurs détectées : arrêt (voir la réponse ci-dessus)."
                 return 1
               fi
 
-              pending=$(echo "$body" | jq -r '.pending // 0' 2>/dev/null || echo 0)
+              pending=$(jq -r '.pending // 0' "$RESP" 2>/dev/null || echo 0)
               if [ "$pending" = "0" ]; then
                 echo "Toutes les semaines en file sont rédigées."
                 return 0
@@ -122,12 +122,15 @@ jobs:
               drain_weeks || failed=1
             else
               # Pas de nouvelle tentative automatique : une rédaction relancée peut doubler un travail
-              body=$(call "$job") || { echo "Échec de $job"; failed=1; body=""; }
-              if [ -n "$body" ] && ! is_ok "$body"; then
+              if ! call "$job"; then
+                echo "Échec de $job (code HTTP non 2xx)"
+                failed=1
+              elif ! is_ok; then
                 echo "Échec de $job (success = false)"
                 failed=1
               fi
             fi
             echo
           done
+          rm -f "$RESP"
           exit $failed
