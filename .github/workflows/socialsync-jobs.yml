@@ -17,7 +17,7 @@ on:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 25
     steps:
       - name: Choisir les tâches
         id: pick
@@ -52,11 +52,34 @@ jobs:
 
           BASE_URL="${API_BASE_URL%/}"
 
-          # Appel HTTP d'une route interne ; affiche la réponse JSON
+          # Délai maximal côté client, par tâche.
+          # Doit rester supérieur au budget serveur de la tâche.
+          timeout_for() {
+            case "$1" in
+              scripts-job) echo 290 ;;
+              content-job) echo 230 ;;
+              week-jobs)   echo 90 ;;
+              *)           echo 120 ;;
+            esac
+          }
+
+          # Appel HTTP d'une route interne.
+          # Affiche le corps JSON et le code HTTP ; renvoie 1 si le code n'est pas 2xx.
           call() {
-            curl -sS --max-time 90 -X POST \
+            local job="$1"
+            local out code
+            out=$(mktemp)
+            code=$(curl -sS --max-time "$(timeout_for "$job")" -X POST \
               -H "X-Cron-Secret: $CRON_SECRET" \
-              "$BASE_URL/api/internal/$1"
+              -o "$out" -w "%{http_code}" \
+              "$BASE_URL/api/internal/$job") || { echo "Échec réseau ou délai dépassé pour $job"; rm -f "$out"; return 1; }
+            echo "HTTP $code"
+            cat "$out"; echo
+            rm -f "$out"
+            case "$code" in
+              2*) return 0 ;;
+              *)  return 1 ;;
+            esac
           }
 
           # Vrai si la réponse JSON contient "success": true
@@ -68,8 +91,8 @@ jobs:
           # On relance jusqu'à pending = 0, avec un arrêt en cas d'erreur.
           drain_weeks() {
             for i in $(seq 1 30); do
-              body=$(call week-jobs) || { echo "Échec réseau de week-jobs"; return 1; }
-              echo "week-jobs #$i : $body"
+              body=$(call week-jobs) || { echo "week-jobs en échec"; return 1; }
+              echo "week-jobs #$i terminé"
               if ! is_ok "$body"; then
                 echo "week-jobs refusé"
                 return 1
@@ -98,10 +121,10 @@ jobs:
             if [ "$job" = "week-jobs" ]; then
               drain_weeks || failed=1
             else
-              body=$(call "$job") || { echo "Échec réseau de $job"; failed=1; body=""; }
-              [ -n "$body" ] && echo "$body"
+              # Pas de nouvelle tentative automatique : une rédaction relancée peut doubler un travail
+              body=$(call "$job") || { echo "Échec de $job"; failed=1; body=""; }
               if [ -n "$body" ] && ! is_ok "$body"; then
-                echo "Échec de $job"
+                echo "Échec de $job (success = false)"
                 failed=1
               fi
             fi
