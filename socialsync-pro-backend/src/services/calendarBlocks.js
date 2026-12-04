@@ -47,8 +47,9 @@ export function monthRange(year, monthIndex) {
 }
 
 // Crée les publications manquantes d'une plage de dates, d'après le modèle de l'espace.
-// Seules les lignes du réseau principal comptent pour savoir si un créneau est couvert :
-// une déclinaison Facebook, YouTube ou TikTok ne doit jamais masquer le créneau Instagram.
+// Le modèle ne fournit que le format et l'heure : le sujet vient du thème de la semaine
+// ou de la thématique du jour, jamais du modèle. Le brief reste vide à la création.
+// Seules les lignes du réseau principal comptent pour savoir si un créneau est couvert.
 export async function ensureRange(db, ownerId, from, to) {
   const { data: existing, error: eErr } = await db
     .from('editorial_posts')
@@ -91,7 +92,7 @@ export async function ensureRange(db, ownerId, from, to) {
         format: slot.format,
         platform: MODEL_PLATFORM,
         publish_time: slot.publish_time,
-        brief: slot.brief || '',
+        brief: '',
         status: 'brouillon',
         is_adhoc: false,
       });
