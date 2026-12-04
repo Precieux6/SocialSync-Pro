@@ -10,6 +10,8 @@ import { FORMATS } from '../constants/formats';
 
 const READ_ONLY_ROLE = 'Relecteur / Client';
 const NO_THEME = 'Thème à définir';
+// Réseau principal : seul il produit une carte par créneau dans la grille
+const MAIN_PLATFORM = 'instagram';
 
 const STATUS_STYLE = {
   brouillon: 'bg-stone-100 text-stone-700 border-stone-200',
@@ -35,6 +37,14 @@ const badgeOf = (post) => {
   };
 };
 
+// Nombre de lignes par réseau secondaire, pour les liens « Facebook · 2 »
+const countByPlatform = (list = []) =>
+  list.reduce((acc, p) => {
+    const net = p.platform || MAIN_PLATFORM;
+    acc[net] = (acc[net] || 0) + 1;
+    return acc;
+  }, {});
+
 const shiftMonthAnchor = (iso, delta) => {
   const d = new Date(`${iso}T00:00:00Z`);
   return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + delta, 1)).toISOString().slice(0, 10);
@@ -55,7 +65,7 @@ function AddPostModal({ date, onClose, onCreated, notify }) {
   const create = async (format) => {
     setBusy(true);
     try {
-      const r = await api.calendar.createPost({ post_date: date, format, platform: 'instagram' });
+      const r = await api.calendar.createPost({ post_date: date, format, platform: MAIN_PLATFORM });
       onCreated(r.post);
     } catch (e) {
       notify(e.message);
@@ -151,10 +161,15 @@ export default function CalendarPage({ notify }) {
     }
   }, [scrollToToday, weeks]);
 
+  // Séparation : cartes du réseau principal d'un côté, déclinaisons de l'autre
   const postsByDate = useMemo(() => {
-    const map = {};
-    for (const p of posts) (map[p.post_date] ||= []).push(p);
-    return map;
+    const main = {};
+    const others = {};
+    for (const p of posts) {
+      const bucket = (p.platform || MAIN_PLATFORM) === MAIN_PLATFORM ? main : others;
+      (bucket[p.post_date] ||= []).push(p);
+    }
+    return { main, others };
   }, [posts]);
 
   const goPrev = () => setAnchor((a) => (mode === 'week' ? addDays(a, -7) : shiftMonthAnchor(a, -1)));
@@ -165,8 +180,11 @@ export default function CalendarPage({ notify }) {
   };
 
   const openPost = (post) => {
-    const net = post.platform || 'instagram';
+    const net = post.platform || MAIN_PLATFORM;
     window.location.hash = `jour/${post.post_date}/${net}`;
+  };
+  const openNetwork = (date, net) => {
+    window.location.hash = `jour/${date}/${net}`;
   };
   const closeDayPage = () => {
     window.location.hash = '';
@@ -220,8 +238,7 @@ export default function CalendarPage({ notify }) {
     setAdding(null);
     notify('Publication ajoutée.');
     if (post?.post_date && post?.id) {
-      const net = post.platform || 'instagram';
-      window.location.hash = `jour/${post.post_date}/${net}`;
+      openNetwork(post.post_date, post.platform || MAIN_PLATFORM);
     } else {
       load();
     }
@@ -246,7 +263,7 @@ export default function CalendarPage({ notify }) {
         <div>
           <h2 className="text-2xl font-serif font-bold text-stone-900">Calendrier éditorial</h2>
           <p className="text-xs text-stone-500 mt-1">
-            Cliquez sur une publication pour l'ouvrir sur sa page. Le « + » ajoute une publication hors plan.
+            Cliquez sur une publication pour l'ouvrir sur sa page. Les liens « Facebook · 2 » ouvrent les déclinaisons du jour. Le « + » ajoute une publication hors plan.
           </p>
           <p className="text-xs font-bold text-gold-700 mt-2">Aujourd'hui : {shortDate(today)}</p>
         </div>
@@ -348,6 +365,8 @@ export default function CalendarPage({ notify }) {
                 <div className="grid grid-cols-7 gap-2">
                   {week.days.map((day) => {
                     const isToday = day.date === today;
+                    const mainPosts = postsByDate.main[day.date] || [];
+                    const others = countByPlatform(postsByDate.others[day.date]);
                     return (
                       <div
                         key={day.date}
@@ -372,7 +391,7 @@ export default function CalendarPage({ notify }) {
                           </button>
                         </div>
 
-                        {(postsByDate[day.date] || []).map((post) => {
+                        {mainPosts.map((post) => {
                           const badge = badgeOf(post);
                           return (
                             <button
@@ -383,9 +402,6 @@ export default function CalendarPage({ notify }) {
                               <span className="text-[10px] font-bold text-stone-800 block leading-tight">
                                 {post.format}{post.is_adhoc ? ' · hors plan' : ''}
                               </span>
-                              {post.platform && (
-                                <span className="block text-[9px] font-bold text-stone-500 capitalize">{post.platform}</span>
-                              )}
                               <span className={`inline-block mt-0.5 text-[9px] font-bold px-1.5 py-0.5 rounded-full border ${badge.style}`}>
                                 {badge.label}
                               </span>
@@ -399,6 +415,18 @@ export default function CalendarPage({ notify }) {
                             </button>
                           );
                         })}
+
+                        {Object.entries(others).map(([net, n]) => (
+                          <button
+                            key={net}
+                            type="button"
+                            onClick={() => openNetwork(day.date, net)}
+                            title={`Voir les ${n} publication(s) sur ${net}`}
+                            className="w-full text-left text-[9px] font-bold text-stone-500 hover:text-stone-900 capitalize px-1"
+                          >
+                            {net} · {n}
+                          </button>
+                        ))}
                       </div>
                     );
                   })}
