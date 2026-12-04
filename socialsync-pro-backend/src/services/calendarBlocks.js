@@ -4,6 +4,7 @@ import { loadTemplate } from './weeklyTemplate.js';
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const PARIS_TZ = 'Europe/Paris';
+const PLATFORMS = ['instagram', 'facebook', 'youtube', 'tiktok'];
 
 export const isValidIsoDate = (s) =>
   DATE_RE.test(String(s || '')) && !Number.isNaN(Date.parse(`${s}T00:00:00Z`));
@@ -42,12 +43,12 @@ export function monthRange(year, monthIndex) {
   return { from, to };
 }
 
-// Crée les publications manquantes d'une plage de dates, d'après le modèle de l'espace.
-// Ne crée jamais de doublon : comparaison format par format, jour par jour.
+// Crée les publications manquantes (sur toutes les plateformes) d'une plage de dates,
+// d'après le modèle de l'espace. Ne crée jamais de doublon.
 export async function ensureRange(db, ownerId, from, to) {
   const { data: existing, error: eErr } = await db
     .from('editorial_posts')
-    .select('post_date, format')
+    .select('post_date, format, platform')
     .eq('owner_id', ownerId)
     .eq('is_adhoc', false)
     .gte('post_date', from)
@@ -56,7 +57,10 @@ export async function ensureRange(db, ownerId, from, to) {
 
   const have = new Map();
   for (const p of existing || []) {
-    const key = `${p.post_date}|${p.format}`;
+    const net = PLATFORMS.includes(String(p.platform || '').toLowerCase())
+      ? String(p.platform).toLowerCase()
+      : 'instagram';
+    const key = `${p.post_date}|${p.format}|${net}`;
     have.set(key, (have.get(key) || 0) + 1);
   }
 
@@ -68,23 +72,25 @@ export async function ensureRange(db, ownerId, from, to) {
     const seen = new Map();
 
     for (const slot of template.days[d]) {
-      const key = `${date}|${slot.format}`;
-      const occurrence = (seen.get(key) || 0) + 1;
-      seen.set(key, occurrence);
-      if (occurrence <= (have.get(key) || 0)) continue;
+      for (const platform of PLATFORMS) {
+        const key = `${date}|${slot.format}|${platform}`;
+        const occurrence = (seen.get(key) || 0) + 1;
+        seen.set(key, occurrence);
+        if (occurrence <= (have.get(key) || 0)) continue;
 
-      rows.push({
-        owner_id: ownerId,
-        post_date: date,
-        week_num: isoWeekNumber(date),
-        day_index: d,
-        format: slot.format,
-        platform: 'instagram',
-        publish_time: slot.publish_time,
-        brief: slot.brief || '',
-        status: 'brouillon',
-        is_adhoc: false,
-      });
+        rows.push({
+          owner_id: ownerId,
+          post_date: date,
+          week_num: isoWeekNumber(date),
+          day_index: d,
+          format: slot.format,
+          platform,
+          publish_time: slot.publish_time,
+          brief: slot.brief || '',
+          status: 'brouillon',
+          is_adhoc: false,
+        });
+      }
     }
   }
 
