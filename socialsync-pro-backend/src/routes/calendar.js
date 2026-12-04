@@ -145,15 +145,13 @@ const sameContent = (a, b) =>
 
 const weekStarted = (weekStart) => weekStart <= parisToday();
 
-// Garantit que chaque publication planifiée sur une date dispose de ses fiches
-// sur tous les réseaux (instagram, facebook, youtube, tiktok) en recopiant
-// le contenu déjà rédigé s'il existe.
 async function ensureMultiPlatformPosts(db, ownerId, posts) {
   if (!Array.isArray(posts) || !posts.length) return posts;
 
   const groups = new Map();
   for (const p of posts) {
     if (p.is_adhoc || p.source_post_id) continue;
+    if (Array.isArray(FORMATS) && FORMATS.length && !FORMATS.includes(p.format)) continue;
     const key = `${p.post_date}|${p.format}`;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(p);
