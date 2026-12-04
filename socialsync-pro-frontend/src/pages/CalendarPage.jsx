@@ -176,17 +176,14 @@ export default function CalendarPage({ notify }) {
     ? `Du ${dayMonth(from)} au ${dayMonth(to)} ${to.slice(0, 4)}`
     : `${MONTH_NAMES[Number(anchor.slice(5, 7)) - 1]} ${anchor.slice(0, 4)}`;
 
-  const generateWeek = async (weekStart) => {
+  const generateWeek = useCallback(async (weekStart) => {
     setBusyWeek(weekStart);
     let produced = 0;
     try {
-      for (let step = 0; step < 40; step++) {
+      for (let step = 0; step < 120; step++) {
         const r = await api.ai.generateWeek(weekStart);
         if (r.done) break;
-        if (!r.generated) {
-          throw new Error("Rédaction interrompue : une publication n'a pas pu être rédigée. Le cycle automatique reprendra.");
-        }
-        produced += r.generated;
+        produced += r.generated || 0;
       }
       notify(produced
         ? `${produced} élément(s) rédigé(s) pour la semaine du ${shortDate(weekStart)}.`
@@ -197,7 +194,7 @@ export default function CalendarPage({ notify }) {
       setBusyWeek(null);
       await load();
     }
-  };
+  }, [load, notify]);
 
   const saveTheme = async (weekStart) => {
     const title = draftTitle.trim();
@@ -208,14 +205,9 @@ export default function CalendarPage({ notify }) {
       await load();
 
       const g = r?.generation || {};
-      if (g.reset) {
-        notify('Thème enregistré. Les contenus non validés et non modifiés de cette semaine sont réécrits.');
-        generateWeek(weekStart);
-      } else if (g.started) {
-        notify('Thème enregistré. Semaine déjà commencée : les contenus existants sont conservés.');
-      } else if (g.queued) {
-        notify(`Thème de la semaine du ${shortDate(weekStart)} enregistré.`);
-        generateWeek(weekStart);
+      if (g.reset || g.queued) {
+        notify(`Thème enregistré. Génération de la semaine du ${shortDate(weekStart)} en cours...`);
+        await generateWeek(weekStart);
       } else {
         notify(`Thème de la semaine du ${shortDate(weekStart)} enregistré.`);
       }
