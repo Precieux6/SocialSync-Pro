@@ -2,6 +2,7 @@
 // Transforme les vidéos « Vidéo long format » du lundi en deux shorts (mercredi et samedi),
 // chacun publié sur Instagram, Facebook, TikTok et YouTube, en brouillons à valider.
 // Gemini analyse la vidéo (passages, sous-titres). Claude relit l'image et rédige les légendes.
+// Sources : bucket privé R2_BUCKET. Clips publics : bucket dédié R2_CLIPS_BUCKET.
 import 'dotenv/config';
 import fs from 'fs';
 import os from 'os';
@@ -32,19 +33,27 @@ const MAX_REF_CHARS = 20000;
 const MAX_SCRIPT_CHARS = 30000;
 
 const CAPTION_LIMITS = { instagram: 2200, facebook: 2200, tiktok: 2200, youtube: 5000 };
-const YOUTUBE_TITLE_MAX = 100;
 
 // ---------- Contrôles de démarrage ----------
 
 const REQUIRED = [
   'SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'ENCRYPTION_KEY', 'GEMINI_API_KEY',
-  'R2_ENDPOINT', 'R2_BUCKET', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'R2_PUBLIC_BASE',
+  'R2_ENDPOINT', 'R2_BUCKET', 'R2_CLIPS_BUCKET', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'R2_PUBLIC_BASE',
 ];
 for (const key of REQUIRED) {
   if (!process.env[key]) {
     console.error(`Variable manquante : ${key}`);
     process.exit(1);
   }
+}
+
+// Garde-fou : le domaine public ne doit pas pointer vers le bucket des sources
+if (process.env.R2_CLIPS_BUCKET === process.env.R2_BUCKET) {
+  console.error('R2_CLIPS_BUCKET ne doit pas être le bucket des sources privées (R2_BUCKET).');
+  process.exit(1);
+}
+if (/\/$/.test(process.env.R2_PUBLIC_BASE)) {
+  console.warn('R2_PUBLIC_BASE se termine par « / » : la barre finale sera retirée.');
 }
 
 // Le cron se déclenche à 5 h et 6 h UTC : seule l'exécution de 7 h à Paris est traitée
@@ -171,7 +180,7 @@ async function analyzeWithGemini(localPath, scriptHint) {
       .filter((s) => s.end - s.start >= 20 && s.end - s.start <= 70)
       .sort((a, b) => a.start - b.start)
       .slice(0, 2);
-    if (valid.length < 2) throw new Error('Gemini n\'a pas proposé deux passages valides');
+    if (valid.length < 2) throw new Error("Gemini n'a pas proposé deux passages valides");
     return valid;
   } finally {
     await gemini.files.delete({ name: file.name }).catch(() => {});
@@ -248,12 +257,12 @@ async function writeCaptions({ apiKey, reference, hook, transcript, frameB64 }) 
   return { coverOk: data.cover_ok !== false, note: clip(data.note, 300), captions };
 }
 
-// ---------- Étape 4 : envoi du clip sur le domaine public ----------
+// ---------- Étape 4 : envoi du clip dans le bucket public ----------
 
 async function uploadClip(ownerId, localPath) {
   const key = `shorts/${ownerId}/${crypto.randomUUID()}.mp4`;
   await r2.send(new PutObjectCommand({
-    Bucket: process.env.R2_BUCKET,
+    Bucket: process.env.R2_CLIPS_BUCKET,
     Key: key,
     Body: fs.createReadStream(localPath),
     ContentType: 'video/mp4',
@@ -269,7 +278,7 @@ async function processLongPost(post, apiKey, reference) {
   const src = path.join(dir, 'source.mp4');
 
   try {
-    // Téléchargement de la source depuis R2
+    // Téléchargement de la source depuis le bucket privé
     const m = /^r2:\/\/([^/]+)\/(.+)$/.exec(post.video_url || '');
     if (!m) throw new Error('vidéo non stockée sur R2 (r2:// attendu)');
     const obj = await r2.send(new GetObjectCommand({ Bucket: m[1], Key: m[2] }));
@@ -299,10 +308,10 @@ async function processLongPost(post, apiKey, reference) {
       const url = await uploadClip(post.owner_id, outPath);
       const date = addDays(weekStart, SLOTS[i].offset);
 
-      // Un brief à vérifier si Claude signale un problème d'image
+      // Mention à vérifier si Claude signale un problème d'image
       const briefBase = clip(seg.hook, 2000);
       const brief = !coverOk || note
-        ? `${briefBase}\n⚠ À vérifier : ${note || 'image d\'aperçu à contrôler'}`
+        ? `${briefBase}\n⚠ À vérifier : ${note || "image d'aperçu à contrôler"}`
         : briefBase;
 
       for (const platform of NETWORKS) {
