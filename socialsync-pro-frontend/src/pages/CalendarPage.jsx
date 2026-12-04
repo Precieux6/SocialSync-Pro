@@ -3,8 +3,9 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import DayPage from './DayPage';
+import AiStatusPanel from '../components/calendar/AiStatusPanel';
 import {
-  MONTH_NAMES, addDays, buildMonthWeeks, buildWeek, dayMonth, shortDate, todayIso,
+  MONTH_NAMES, addDays, buildMonthWeeks, buildWeek, dayMonth, shortDate, todayIso, startOfWeek,
 } from '../utils/calendarGrid';
 import { FORMATS } from '../constants/formats';
 
@@ -93,7 +94,7 @@ function AddPostModal({ date, onClose, onCreated, notify }) {
 }
 
 export default function CalendarPage({ notify }) {
-  const { userRole } = useAuth();
+  const { userRole, myProfile, ownerProfile } = useAuth();
   const [mode, setMode] = useState('month');
   const [anchor, setAnchor] = useState(() => todayIso());
   const [scrollToToday, setScrollToToday] = useState(false);
@@ -102,6 +103,9 @@ export default function CalendarPage({ notify }) {
 
   const [route, setRoute] = useState(routeFromHash);
   const canEdit = Boolean(userRole) && userRole !== READ_ONLY_ROLE;
+
+  // Rédaction automatique : lue depuis le profil (l'API de statut ne la renvoie pas)
+  const [autoGenerate, setAutoGenerate] = useState(null);
 
   const view = useMemo(() => {
     if (mode === 'week') return buildWeek(anchor);
@@ -120,11 +124,21 @@ export default function CalendarPage({ notify }) {
   const [busyWeek, setBusyWeek] = useState(null);
   const [adding, setAdding] = useState(null);
 
+  // La semaine suivante : c'est là qu'on affiche le panneau de statut
+  const nextWeekStart = addDays(startOfWeek(today), 7);
+
   useEffect(() => {
     const onHash = () => setRoute(routeFromHash());
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
+
+  useEffect(() => {
+    if (!canEdit) return;
+    api.profile.get()
+      .then((r) => setAutoGenerate(Boolean(r.automation?.autoGenerate)))
+      .catch(() => setAutoGenerate(null));
+  }, [canEdit]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -349,6 +363,10 @@ export default function CalendarPage({ notify }) {
                     )}
                   </div>
                 </div>
+
+                {canEdit && week.weekStart === nextWeekStart && (
+                  <AiStatusPanel notify={notify} autoGenerate={autoGenerate} />
+                )}
 
                 <div className="grid grid-cols-7 gap-2">
                   {week.days.map((day) => {
