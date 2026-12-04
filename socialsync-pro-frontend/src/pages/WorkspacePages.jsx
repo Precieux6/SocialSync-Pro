@@ -4,7 +4,7 @@ import { api, uploadFileWithProgress } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import CommentsManager from '../components/Comments/CommentsManager';
 
-const WEEKLY_QUOTA_BYTES = 3 * 1024 * 1024 * 1024; // 3 Go / 7 jours
+const WEEKLY_QUOTA_BYTES = 5 * 1024 * 1024 * 1024; // 5 Go / 7 jours
 
 const formatBytes = (bytes) => {
   const n = Number(bytes || 0);
@@ -101,7 +101,7 @@ export function ToFilmPage({ notify }) {
       fileName: file.name,
       sizeLabel: formatBytes(file.size),
       percent: 1,
-      stage: 'Vérification du quota 3 Go / 7 jours...',
+      stage: 'Vérification du quota 5 Go / 7 jours...',
       error: null,
     });
 
@@ -109,7 +109,7 @@ export function ToFilmPage({ notify }) {
       const qCheck = await api.media.quota(file.size);
       if (qCheck && qCheck.allowed === false) {
         throw new Error(
-          `Quota hebdomadaire dépassé : il reste ${formatBytes(qCheck.quota?.remainingBytes)} sur 3 Go (7 jours).`
+          `Quota hebdomadaire dépassé : il reste ${formatBytes(qCheck.quota?.remainingBytes)} sur 5 Go (7 jours).`
         );
       }
 
@@ -140,7 +140,7 @@ export function ToFilmPage({ notify }) {
       await api.calendar.updatePost(v.id, { video_url: url });
       setVideos((list) => list.map((x) => (x.id === v.id ? { ...x, video_url: url } : x)));
       setUploadBanner(null);
-      notify('Vidéo déposée (conservation max 7 jours). Les rappels de tournage sont arrêtés.');
+      notify('Vidéo déposée (conservation max 10 jours). Les rappels de tournage sont arrêtés.');
     } catch (e) {
       const msg = e?.message || 'Erreur lors du dépôt de la vidéo.';
       setUploadBanner({
@@ -166,7 +166,7 @@ export function ToFilmPage({ notify }) {
           <span>Vidéos à tourner ({videos.length})</span>
         </h2>
         <p className="text-xs text-stone-500">
-          Triées par date de publication. Les vidéos sont conservées 7 jours maximum (quota 3 Go / semaine par équipe).
+          Triées par date de publication. Les vidéos sont conservées 10 jours maximum (quota 5 Go / semaine par équipe).
         </p>
         <UploadBanner banner={uploadBanner} onDismiss={() => setUploadBanner(null)} />
       </div>
@@ -277,7 +277,7 @@ export function MediaPage({ notify }) {
       fileName: file.name,
       sizeLabel: formatBytes(file.size),
       percent: 1,
-      stage: type === 'video' ? 'Vérification du quota 3 Go / 7 jours...' : 'Préparation du fichier...',
+      stage: type === 'video' ? 'Vérification du quota 5 Go / 7 jours...' : 'Préparation du fichier...',
       error: null,
     });
 
@@ -287,7 +287,7 @@ export function MediaPage({ notify }) {
         if (qCheck?.quota) setQuota(qCheck.quota);
         if (qCheck && qCheck.allowed === false) {
           throw new Error(
-            `Quota hebdomadaire dépassé : il reste ${formatBytes(qCheck.quota?.remainingBytes)} sur 3 Go (7 jours).`
+            `Quota hebdomadaire dépassé : il reste ${formatBytes(qCheck.quota?.remainingBytes)} sur 5 Go (7 jours).`
           );
         }
       }
@@ -358,7 +358,7 @@ export function MediaPage({ notify }) {
         <div className="space-y-1">
           <h2 className="text-2xl font-serif font-bold text-stone-900">Médiathèque</h2>
           <p className="text-xs text-stone-500">
-            Visuels et vidéos prêts à être utilisés · Quota vidéos : {formatBytes(quota.usedBytes)} / {formatBytes(quota.limitBytes)} sur 7 jours (purge auto sous 7j).
+            Visuels et vidéos prêts à être utilisés · Quota vidéos : {formatBytes(quota.usedBytes)} / {formatBytes(quota.limitBytes)} sur 7 jours (purge auto sous 10 jours).
           </p>
           <div className="w-full max-w-sm bg-[#E8DFC9] h-2 rounded-full overflow-hidden mt-2">
             <div className="bg-stone-900 h-full transition-all" style={{ width: `${usagePercent}%` }} />
@@ -377,7 +377,7 @@ export function MediaPage({ notify }) {
         <div className="bg-[#FAF7F2] p-5 rounded-3xl border border-[#E2D5C3] space-y-3">
           <div className="flex items-center justify-between">
             <h3 className="font-serif font-bold text-sm text-stone-900">
-              Cache vidéos d'équipe ({cacheItems.length}) — Expiration auto 7 jours
+              Cache vidéos d'équipe ({cacheItems.length}) — Expiration auto 10 jours
             </h3>
             <span className="text-[11px] text-stone-500">
               Reste disponible : {formatBytes(quota.remainingBytes)}
