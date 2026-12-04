@@ -4,6 +4,10 @@ import { loadTemplate } from './weeklyTemplate.js';
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const PARIS_TZ = 'Europe/Paris';
+// Plateforme principale : le modèle hebdomadaire ne crée que des lignes de ce réseau
+const MODEL_PLATFORM = 'instagram';
+// Code Postgres d'une violation de contrainte unique (course entre deux créations)
+const UNIQUE_VIOLATION = '23505';
 
 export const isValidIsoDate = (s) =>
   DATE_RE.test(String(s || '')) && !Number.isNaN(Date.parse(`${s}T00:00:00Z`));
@@ -43,25 +47,24 @@ export function monthRange(year, monthIndex) {
 }
 
 // Crée les publications manquantes d'une plage de dates, d'après le modèle de l'espace.
-// 1 seule ligne par créneau prévu sur la plateforme principale ('instagram') afin de
-// respecter la contrainte unique et d'éviter les doublons visuels dans le calendrier.
+// Seules les lignes du réseau principal comptent pour savoir si un créneau est couvert :
+// une déclinaison Facebook, YouTube ou TikTok ne doit jamais masquer le créneau Instagram.
 export async function ensureRange(db, ownerId, from, to) {
   const { data: existing, error: eErr } = await db
     .from('editorial_posts')
-    .select('post_date, format, platform')
+    .select('post_date, format')
     .eq('owner_id', ownerId)
+    .eq('is_adhoc', false)
+    .eq('platform', MODEL_PLATFORM)
     .gte('post_date', from)
     .lte('post_date', to);
   if (eErr) throw new Error(eErr.message);
 
+  // Nombre de lignes existantes par (date, format) sur le réseau principal
   const haveByDateFormat = new Map();
-  const existingKeys = new Set();
-
   for (const p of existing || []) {
-    const net = String(p.platform || 'instagram').toLowerCase().trim() || 'instagram';
-    existingKeys.add(`${p.post_date}|${p.format}|${net}`);
-    const dfKey = `${p.post_date}|${p.format}`;
-    haveByDateFormat.set(dfKey, (haveByDateFormat.get(dfKey) || 0) + 1);
+    const key = `${p.post_date}|${p.format}`;
+    haveByDateFormat.set(key, (haveByDateFormat.get(key) || 0) + 1);
   }
 
   const template = await loadTemplate(db, ownerId);
@@ -69,27 +72,24 @@ export async function ensureRange(db, ownerId, from, to) {
 
   for (let date = from; date <= to; date = addDays(date, 1)) {
     const d = dayIndexOf(date);
+    // Nombre de créneaux du modèle déjà traités pour ce (date, format) ce jour-là
     const seenInDay = new Map();
 
     for (const slot of template.days[d] || []) {
-      const dfKey = `${date}|${slot.format}`;
-      const occurrence = (seenInDay.get(dfKey) || 0) + 1;
-      seenInDay.set(dfKey, occurrence);
+      const key = `${date}|${slot.format}`;
+      const occurrence = (seenInDay.get(key) || 0) + 1;
+      seenInDay.set(key, occurrence);
 
-      if (occurrence <= (haveByDateFormat.get(dfKey) || 0)) continue;
+      // Le créneau n'est couvert que si une ligne existe déjà pour ce rang
+      if (occurrence <= (haveByDateFormat.get(key) || 0)) continue;
 
-      const platform = 'instagram';
-      const fullKey = `${date}|${slot.format}|${platform}`;
-      if (existingKeys.has(fullKey)) continue;
-
-      existingKeys.add(fullKey);
       rowsToInsert.push({
         owner_id: ownerId,
         post_date: date,
         week_num: isoWeekNumber(date),
         day_index: d,
         format: slot.format,
-        platform,
+        platform: MODEL_PLATFORM,
         publish_time: slot.publish_time,
         brief: slot.brief || '',
         status: 'brouillon',
@@ -100,13 +100,12 @@ export async function ensureRange(db, ownerId, from, to) {
 
   if (rowsToInsert.length === 0) return 0;
 
-  const { error } = await db
-    .from('editorial_posts')
-    .upsert(rowsToInsert, {
-      onConflict: 'owner_id,post_date,format,platform',
-      ignoreDuplicates: true,
-    });
-
-  if (error) throw new Error(error.message);
+  const { error } = await db.from('editorial_posts').insert(rowsToInsert);
+  if (error) {
+    // Une autre exécution (cron ou interface) vient de créer une partie de ces lignes :
+    // ce n'est pas une erreur, on ne réessaie pas ici.
+    if (error.code === UNIQUE_VIOLATION) return 0;
+    throw new Error(error.message);
+  }
   return rowsToInsert.length;
 }
