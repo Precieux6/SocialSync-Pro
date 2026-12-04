@@ -28,6 +28,7 @@ const HTTPS_RE = /^https:\/\//;
 const STORAGE_REF_RE = /^(?:https:\/\/\S+|r2:\/\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._/@ -]+|[a-zA-Z0-9._/-]+)$/;
 const MIN_RANGE_DAYS = 7;
 const MAX_RANGE_DAYS = 42;
+const PLATFORMS = ['instagram', 'facebook', 'youtube', 'tiktok'];
 
 const THEME_EDITORS = requireRole('Propriétaire', 'Éditeur', 'Community Manager');
 
@@ -340,23 +341,51 @@ router.get('/posts', async (req, res) => {
 router.post('/posts', async (req, res) => {
   const postDate = String(req.body?.post_date || '');
   const format = String(req.body?.format || '');
+  const rawPlatform = String(req.body?.platform || 'instagram').toLowerCase();
+  const platform = PLATFORMS.includes(rawPlatform) ? rawPlatform : 'instagram';
 
   if (!isValidIsoDate(postDate)) return res.status(400).json({ success: false, error: 'Date invalide.' });
   if (!FORMATS.includes(format)) return res.status(400).json({ success: false, error: 'Format invalide.' });
 
   try {
+    const insertRow = {
+      owner_id: req.ownerId,
+      post_date: postDate,
+      week_num: isoWeekNumber(postDate),
+      day_index: dayIndexOf(postDate),
+      format,
+      platform,
+      status: 'brouillon',
+      is_adhoc: true,
+    };
+
+    if (req.body?.brief !== undefined) {
+      insertRow.brief = String(req.body.brief || '').trim().slice(0, 5000);
+    }
+    if (req.body?.caption !== undefined) {
+      insertRow.caption = String(req.body.caption || '').slice(0, 2200);
+    }
+    if (req.body?.script !== undefined) {
+      insertRow.script = String(req.body.script || '').slice(0, 40000);
+    }
+    if (Array.isArray(req.body?.slides)) {
+      insertRow.slides = req.body.slides.map((s) => String(s).trim().slice(0, 300)).filter(Boolean).slice(0, 8);
+    }
+    if (Array.isArray(req.body?.tags)) {
+      insertRow.tags = [...new Set(
+        req.body.tags.map((t) => String(t).trim()).filter((t) => t && TAG_RE.test(t))
+      )].slice(0, 30);
+    }
+    if (req.body?.image_prompt !== undefined) {
+      insertRow.image_prompt = String(req.body.image_prompt || '').slice(0, 2000);
+    }
+    if (req.body?.thumbnail_prompt !== undefined) {
+      insertRow.thumbnail_prompt = String(req.body.thumbnail_prompt || '').slice(0, 2000);
+    }
+
     const { data, error } = await req.db
       .from('editorial_posts')
-      .insert([{
-        owner_id: req.ownerId,
-        post_date: postDate,
-        week_num: isoWeekNumber(postDate),
-        day_index: dayIndexOf(postDate),
-        format,
-        platform: 'instagram',
-        status: 'brouillon',
-        is_adhoc: true,
-      }])
+      .insert([insertRow])
       .select()
       .single();
     if (error) return res.status(500).json({ success: false, error: error.message });
