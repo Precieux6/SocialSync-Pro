@@ -43,42 +43,41 @@ export function monthRange(year, monthIndex) {
   return { from, to };
 }
 
-// Crée les publications manquantes (sur toutes les plateformes) d'une plage de dates,
-// d'après le modèle de l'espace. Ne crée jamais de doublon.
+const normalizePlatform = (p) => {
+  const clean = String(p || 'instagram').toLowerCase().trim();
+  return PLATFORMS.includes(clean) ? clean : 'instagram';
+};
+
+// Crée les publications manquantes d'une plage de dates, d'après le modèle de l'espace.
+// Respecte strictement la contrainte unique (owner_id, post_date, format, platform).
 export async function ensureRange(db, ownerId, from, to) {
   const { data: existing, error: eErr } = await db
     .from('editorial_posts')
     .select('post_date, format, platform')
     .eq('owner_id', ownerId)
-    .eq('is_adhoc', false)
     .gte('post_date', from)
     .lte('post_date', to);
   if (eErr) throw new Error(eErr.message);
 
-  const have = new Map();
-  for (const p of existing || []) {
-    const net = PLATFORMS.includes(String(p.platform || '').toLowerCase())
-      ? String(p.platform).toLowerCase()
-      : 'instagram';
-    const key = `${p.post_date}|${p.format}|${net}`;
-    have.set(key, (have.get(key) || 0) + 1);
-  }
+  const existingKeys = new Set(
+    (existing || []).map((p) => `${p.post_date}|${p.format}|${normalizePlatform(p.platform)}`)
+  );
 
   const template = await loadTemplate(db, ownerId);
-  const rows = [];
+  const rowsToInsert = [];
+  const queuedKeys = new Set();
 
   for (let date = from; date <= to; date = addDays(date, 1)) {
     const d = dayIndexOf(date);
-    const seen = new Map();
+    const daySlots = template.days[d] || [];
 
-    for (const slot of template.days[d]) {
+    for (const slot of daySlots) {
       for (const platform of PLATFORMS) {
         const key = `${date}|${slot.format}|${platform}`;
-        const occurrence = (seen.get(key) || 0) + 1;
-        seen.set(key, occurrence);
-        if (occurrence <= (have.get(key) || 0)) continue;
+        if (existingKeys.has(key) || queuedKeys.has(key)) continue;
 
-        rows.push({
+        queuedKeys.add(key);
+        rowsToInsert.push({
           owner_id: ownerId,
           post_date: date,
           week_num: isoWeekNumber(date),
@@ -94,8 +93,15 @@ export async function ensureRange(db, ownerId, from, to) {
     }
   }
 
-  if (rows.length === 0) return 0;
-  const { error } = await db.from('editorial_posts').insert(rows);
+  if (rowsToInsert.length === 0) return 0;
+
+  const { error } = await db
+    .from('editorial_posts')
+    .upsert(rowsToInsert, {
+      onConflict: 'owner_id,post_date,format,platform',
+      ignoreDuplicates: true,
+    });
+
   if (error) throw new Error(error.message);
-  return rows.length;
+  return rowsToInsert.length;
 }
