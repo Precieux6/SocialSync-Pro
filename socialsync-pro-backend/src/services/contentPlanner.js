@@ -389,7 +389,7 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
   const todo = (rows || []).filter(
     (p) => p.status !== 'publie' && !p.ai_generated_at && !p.caption?.trim()
   );
-  if (!todo.length) return { weekStart, kind, requested: 0, generated: 0 };
+  if (!todo.length) return { weekStart, kind, requested: 0, generated: 0, current: [] };
 
   const theme = await loadTheme(db, ownerId, weekStart);
   const dayThemes = await loadDayThemes(db, ownerId, weekStart);
@@ -499,7 +499,13 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
     generated += 1;
   }
 
-  return { weekStart, kind, requested: batch.length, generated };
+  return {
+    weekStart,
+    kind,
+    requested: batch.length,
+    generated,
+    current: batch.map((p) => ({ date: p.post_date, format: p.format })),
+  };
 }
 
 async function scriptJob({ db, ownerId, apiKey, reference, post, deadline, maxParts = Infinity }) {
@@ -549,11 +555,11 @@ async function scriptJob({ db, ownerId, apiKey, reference, post, deadline, maxPa
   }
 
   if (texts.length < parts) {
-    return { weekStart, kind: 'script', requested: 1, generated: 1, partial: true };
+    return { weekStart, kind: 'script', requested: 1, generated: 1, partial: true, current: [{ date: post.post_date, format: post.format }] };
   }
 
   const script = clean(texts.join('\n\n'), SCRIPT_MAX);
-  if (!script) return { weekStart, kind: 'script', requested: 1, generated: 0 };
+  if (!script) return { weekStart, kind: 'script', requested: 1, generated: 0, current: [] };
 
   const { error } = await db
     .from('editorial_posts')
@@ -562,7 +568,7 @@ async function scriptJob({ db, ownerId, apiKey, reference, post, deadline, maxPa
     .eq('owner_id', ownerId)
     .neq('status', 'publie');
   if (error) throw new Error(`enregistrement du script : ${error.message}`);
-  return { weekStart, kind: 'script', requested: 1, generated: 1 };
+  return { weekStart, kind: 'script', requested: 1, generated: 1, current: [{ date: post.post_date, format: post.format }] };
 }
 
 async function dueJobs(db, ownerId, today) {
@@ -629,10 +635,10 @@ export async function runWeekStep({ db, ownerId, apiKey, reference, weekStart, b
   await ensureRange(db, ownerId, weekStart, addDays(weekStart, 6));
 
   const next = await nextWeekJob(db, ownerId, weekStart);
-  if (!next) return { weekStart, done: true, requested: 0, generated: 0 };
+  if (!next) return { weekStart, done: true, requested: 0, generated: 0, current: [] };
 
   if (budgetMs < MIN_STEP_START_MS) {
-    return { weekStart, done: false, kind: next.kind, requested: 0, generated: 0, skipped: 'budget' };
+    return { weekStart, done: false, kind: next.kind, requested: 0, generated: 0, skipped: 'budget', current: [] };
   }
 
   const deadline = Date.now() + budgetMs;
@@ -654,10 +660,12 @@ export async function runWeekStep({ db, ownerId, apiKey, reference, weekStart, b
       requested: r.requested,
       generated: r.generated,
       partial: Boolean(r.partial),
+      current: r.current
+        || (next.kind === 'script' ? [{ date: next.post.post_date, format: next.post.format }] : []),
     };
   } catch (err) {
     if (err instanceof BudgetExceeded) {
-      return { weekStart, done: false, kind: next.kind, requested: 1, generated: 0, partial: true };
+      return { weekStart, done: false, kind: next.kind, requested: 1, generated: 0, partial: true, current: [] };
     }
     throw wrapStepError(next.kind, err);
   }
