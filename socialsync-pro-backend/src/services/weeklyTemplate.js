@@ -6,6 +6,7 @@ export const DAY_LABELS = ['Lundi', 'Mardi', 'Mercredi', 'Jeudi', 'Vendredi', 'S
 const MAX_SLOTS_PER_DAY = 10;
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const REFERENCE_KEYS = ['brief', 'image_prompt', 'thumbnail_prompt', 'caption_example', 'script_example', 'note'];
+const PLATFORMS = ['instagram', 'facebook', 'youtube', 'tiktok'];
 
 const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
 
@@ -148,46 +149,55 @@ function planDay(ownerId, list, wanted, date, day) {
     if (Array.isArray(FORMATS) && FORMATS.length && !FORMATS.includes(format)) continue;
 
     const want = wantedByFormat.get(format) || [];
-    const existing = list.filter((r) => r.format === format);
 
-    if (want.length === 0) {
-      for (const row of existing) {
-        if (row.status !== 'publie' && row.status !== 'programme') {
+    for (const platform of PLATFORMS) {
+      const existing = list.filter(
+        (r) => r.format === format && (String(r.platform || 'instagram').toLowerCase()) === platform
+      );
+
+      if (want.length === 0) {
+        for (const row of existing) {
+          if (row.status !== 'publie' && row.status !== 'programme') {
+            removeIds.push(row.id);
+          }
+        }
+        continue;
+      }
+
+      const frozen = existing.filter(
+        (r) => !isRewritable(r) || r.status === 'programme' || r.status === 'publie'
+      );
+      const open = existing.filter(
+        (r) => isRewritable(r) && r.status !== 'programme' && r.status !== 'publie'
+      );
+      const slotsLeft = Math.max(0, want.length - frozen.length);
+
+      open.forEach((row, i) => {
+        if (i < slotsLeft) {
+          const slot = want[frozen.length + i];
+          if (slot && String(row.publish_time || '').slice(0, 5) !== slot.publish_time) {
+            timeUpdates.push({ id: row.id, publish_time: slot.publish_time });
+          }
+        } else {
           removeIds.push(row.id);
         }
-      }
-      continue;
-    }
-
-    const frozen = existing.filter((r) => !isRewritable(r) || r.status === 'programme' || r.status === 'publie');
-    const open = existing.filter((r) => isRewritable(r) && r.status !== 'programme' && r.status !== 'publie');
-    const slotsLeft = Math.max(0, want.length - frozen.length);
-
-    open.forEach((row, i) => {
-      if (i < slotsLeft) {
-        const slot = want[frozen.length + i];
-        if (slot && String(row.publish_time || '').slice(0, 5) !== slot.publish_time) {
-          timeUpdates.push({ id: row.id, publish_time: slot.publish_time });
-        }
-      } else {
-        removeIds.push(row.id);
-      }
-    });
-
-    const covered = frozen.length + Math.min(open.length, slotsLeft);
-    for (let i = covered; i < want.length; i++) {
-      inserts.push({
-        owner_id: ownerId,
-        post_date: date,
-        week_num: list[0]?.week_num ?? isoWeekNumber(date),
-        day_index: day,
-        format,
-        platform: 'instagram',
-        publish_time: want[i].publish_time,
-        brief: want[i].brief || '',
-        status: 'brouillon',
-        is_adhoc: false,
       });
+
+      const covered = frozen.length + Math.min(open.length, slotsLeft);
+      for (let i = covered; i < want.length; i++) {
+        inserts.push({
+          owner_id: ownerId,
+          post_date: date,
+          week_num: list[0]?.week_num ?? isoWeekNumber(date),
+          day_index: day,
+          format,
+          platform,
+          publish_time: want[i].publish_time,
+          brief: want[i].brief || '',
+          status: 'brouillon',
+          is_adhoc: false,
+        });
+      }
     }
   }
 
