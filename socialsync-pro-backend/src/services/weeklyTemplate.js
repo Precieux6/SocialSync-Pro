@@ -5,7 +5,8 @@ import { isoWeekNumber, startOfWeek } from './calendarBlocks.js';
 export const DAY_LABELS = ['Lundi', 'Mardi', 'Mercredi', 'Jeudi', 'Vendredi', 'Samedi', 'Dimanche'];
 const MAX_SLOTS_PER_DAY = 10;
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
-const REFERENCE_KEYS = ['brief', 'image_prompt', 'thumbnail_prompt', 'caption_example', 'script_example', 'note'];
+// Le brief n'est pas une référence de contenu : le sujet vient du thème ou de la thématique du jour
+const REFERENCE_KEYS = ['image_prompt', 'thumbnail_prompt', 'caption_example', 'script_example', 'note'];
 // Plateforme principale : seules ces lignes sont gérées par le modèle hebdomadaire
 const MODEL_PLATFORM = 'instagram';
 
@@ -131,6 +132,7 @@ export function referencesFor(template, dayIndex, format, occurrence = 0) {
 const isProtected = (row) =>
   row.status === 'publie' || row.status === 'programme' || row.status === 'en_cours' || Boolean(row.manual_edited_at);
 
+// Le modèle ne décide que de l'heure et du nombre de créneaux, jamais du contenu ni du sujet.
 function planDay(ownerId, list, wanted, date, day) {
   const removeIds = [];
   const syncUpdates = [];
@@ -164,13 +166,9 @@ function planDay(ownerId, list, wanted, date, day) {
     editable.forEach((row, i) => {
       if (i < slotsLeft) {
         const slot = want[locked.length + i];
-        const nextTime = slot.publish_time;
-        const nextBrief = slot.brief || '';
         const curTime = String(row.publish_time || '').slice(0, 5);
-        const curBrief = row.brief || '';
-
-        if (curTime !== nextTime || curBrief !== nextBrief) {
-          syncUpdates.push({ id: row.id, patch: { publish_time: nextTime, brief: nextBrief } });
+        if (curTime !== slot.publish_time) {
+          syncUpdates.push({ id: row.id, patch: { publish_time: slot.publish_time } });
         }
       } else {
         removeIds.push(row.id);
@@ -187,7 +185,7 @@ function planDay(ownerId, list, wanted, date, day) {
         format,
         platform: MODEL_PLATFORM,
         publish_time: want[i].publish_time,
-        brief: want[i].brief || '',
+        brief: '',
         status: 'brouillon',
         is_adhoc: false,
       });
