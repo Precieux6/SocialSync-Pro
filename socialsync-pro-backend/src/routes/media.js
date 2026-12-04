@@ -12,9 +12,9 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 const router = express.Router();
 const ALLOWED_TYPES = ['image', 'video'];
 const ALLOWED_KINDS = ['short', 'long', 'image', 'video'];
-const WEEKLY_QUOTA_BYTES = 3 * 1024 * 1024 * 1024; // 3 Go (3 221 225 472 octets)
-const SUPABASE_FREE_MAX_FILE_BYTES = 50 * 1024 * 1024; // 50 Mo
-const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+const WEEKLY_QUOTA_BYTES = 5 * 1024 * 1024 * 1024;       // 5 Go par fenêtre glissante de 7 jours
+const QUOTA_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+const CACHE_RETENTION_MS = 10 * 24 * 60 * 60 * 1000;     // rétention des vidéos : 10 jours
 const DEFAULT_MEDIA_BUCKET = process.env.SUPABASE_MEDIA_BUCKET || 'media';
 const DEFAULT_VIDEO_BUCKET = process.env.SUPABASE_VIDEO_BUCKET || 'videos';
 
@@ -64,6 +64,7 @@ function parseR2Uri(rawUrl) {
   };
 }
 
+// Références r2:// (nouvelles vidéos) et URL Supabase (anciennes vidéos, lecture seule)
 function parseStorageTarget(rawUrl, fallbackBucket) {
   const r2Target = parseR2Uri(rawUrl);
   if (r2Target) return r2Target;
@@ -158,7 +159,7 @@ async function purgeExpiredCache(db, ownerId) {
 }
 
 async function getWeeklyUsage(db, ownerId) {
-  const sinceIso = new Date(Date.now() - SEVEN_DAYS_MS).toISOString();
+  const sinceIso = new Date(Date.now() - QUOTA_WINDOW_MS).toISOString();
   const { data, error } = await db
     .from('team_media_cache')
     .select('size_bytes, expires_at, status')
@@ -181,7 +182,7 @@ async function getWeeklyUsage(db, ownerId) {
   };
 }
 
-// GET /api/media : médiathèque de l'espace actif + quota 3 Go / 7 jours
+// GET /api/media : médiathèque de l'espace actif + quota 5 Go / 7 jours
 router.get('/', async (req, res) => {
   try {
     await purgeExpiredCache(req.db, req.ownerId);
@@ -216,7 +217,7 @@ router.get('/', async (req, res) => {
   }
 });
 
-// GET /api/media/quota : vérification du quota hebdomadaire (3 Go / 7 jours)
+// GET /api/media/quota : vérification du quota hebdomadaire (5 Go / 7 jours)
 router.get('/quota', async (req, res) => {
   try {
     await purgeExpiredCache(req.db, req.ownerId);
@@ -235,9 +236,16 @@ router.get('/quota', async (req, res) => {
   }
 });
 
-// POST /api/media/presign-upload : choisit Supabase (> 50 Mo -> Cloudflare R2 si configuré) et génère l'URL PUT
+// POST /api/media/presign-upload : toutes les vidéos vont sur Cloudflare R2
 router.post('/presign-upload', async (req, res) => {
   try {
+    if (!isR2Configured()) {
+      return res.status(503).json({
+        success: false,
+        error: 'Stockage vidéo Cloudflare R2 non configuré sur le serveur.',
+      });
+    }
+
     await purgeExpiredCache(req.db, req.ownerId);
 
     const fileName = String(req.body?.fileName || 'video.mp4').trim().slice(0, 255);
@@ -250,31 +258,13 @@ router.post('/presign-upload', async (req, res) => {
       return res.status(409).json({
         success: false,
         code: 'WEEKLY_QUOTA_EXCEEDED',
-        error:
-          'Quota hebdomadaire dépassé (3 Go maximum par semaine et par équipe). Attendez l’expiration de fichiers anciens ou réduisez la taille du fichier.',
+        error: 'Quota hebdomadaire dépassé (5 Go maximum par semaine et par équipe). Attendez l’expiration de fichiers anciens ou réduisez la taille du fichier.',
         quota,
       });
     }
 
-    const useR2 =
-      isR2Configured() &&
-      (sizeBytes > SUPABASE_FREE_MAX_FILE_BYTES || req.body?.provider === 'r2');
-
-    if (!useR2) {
-      return res.json({
-        success: true,
-        provider: 'supabase',
-        bucket: DEFAULT_VIDEO_BUCKET,
-        uploadUrl: null,
-        storedRef: null,
-        quota,
-      });
-    }
-
-    const r2 = getR2Client();
     const safe = fileName.replace(/[^\w.\-]+/g, '_');
-    const objectKey =
-      customPath || `spaces/${req.ownerId}/videos/${Date.now()}_${safe}`;
+    const objectKey = customPath || `spaces/${req.ownerId}/videos/${Date.now()}_${safe}`;
 
     const command = new PutObjectCommand({
       Bucket: R2_BUCKET,
@@ -282,7 +272,7 @@ router.post('/presign-upload', async (req, res) => {
       ContentType: mimeType || 'video/mp4',
     });
 
-    const uploadUrl = await getSignedUrl(r2, command, { expiresIn: 900 });
+    const uploadUrl = await getSignedUrl(getR2Client(), command, { expiresIn: 900 });
 
     res.json({
       success: true,
@@ -298,7 +288,7 @@ router.post('/presign-upload', async (req, res) => {
   }
 });
 
-// POST /api/media/signed-url : génère une URL signée temporaire (Supabase ou Cloudflare R2)
+// POST /api/media/signed-url : URL signée temporaire (R2, ou Supabase pour les anciennes vidéos)
 router.post('/signed-url', async (req, res) => {
   try {
     const rawUrl = String(req.body?.url || req.body?.storagePath || '').trim();
@@ -354,7 +344,7 @@ router.post('/signed-url', async (req, res) => {
   }
 });
 
-// DELETE /api/media/video : supprime la vidéo de Cloudflare R2 / Supabase, libère le quota et détache le post
+// DELETE /api/media/video : supprime la vidéo de R2 (ou Supabase, ancienne), libère le quota et détache le post
 router.delete('/video', async (req, res) => {
   try {
     const postId = req.body?.postId || req.body?.post_id || null;
@@ -455,7 +445,7 @@ router.delete('/video', async (req, res) => {
   }
 });
 
-// POST /api/media/upload : enregistrement d'un média + contrôle du quota 3 Go / 7 jours
+// POST /api/media/upload : enregistrement d'un média + contrôle du quota 5 Go / 7 jours
 router.post('/upload', async (req, res) => {
   try {
     await purgeExpiredCache(req.db, req.ownerId);
@@ -492,8 +482,7 @@ router.post('/upload', async (req, res) => {
       return res.status(409).json({
         success: false,
         code: 'WEEKLY_QUOTA_EXCEEDED',
-        error:
-          'Quota hebdomadaire dépassé (3 Go maximum par semaine et par équipe). Attendez l’expiration de fichiers anciens ou réduisez la taille du fichier.',
+        error: 'Quota hebdomadaire dépassé (5 Go maximum par semaine et par équipe). Attendez l’expiration de fichiers anciens ou réduisez la taille du fichier.',
         quota,
       });
     }
@@ -522,7 +511,7 @@ router.post('/upload', async (req, res) => {
       const fallbackBucket = type === 'video' ? DEFAULT_VIDEO_BUCKET : DEFAULT_MEDIA_BUCKET;
       const target = parseStorageTarget(url, fallbackBucket);
       const storagePath = target.path || `${req.ownerId}/${Date.now()}_${name}`;
-      const expiresAt = new Date(Date.now() + SEVEN_DAYS_MS).toISOString();
+      const expiresAt = new Date(Date.now() + CACHE_RETENTION_MS).toISOString();
 
       const { data: insertedCache, error: cacheError } = await req.db
         .from('team_media_cache')
