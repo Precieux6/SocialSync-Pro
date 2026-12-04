@@ -648,12 +648,9 @@ export default function PostEditor({
 
       const weekStart = mondayOf(post.post_date);
       let produced = 0;
-      for (let step = 0; step < 40; step++) {
+      for (let step = 0; step < 120; step++) {
         const g = await api.ai.generateWeek(weekStart);
         if (g.done) break;
-        if (!g.generated && !g.skipped) {
-          throw new Error("Rédaction interrompue : une publication n'a pas pu être rédigée.");
-        }
         produced += g.generated || 0;
       }
 
