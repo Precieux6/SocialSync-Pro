@@ -6,7 +6,6 @@ export const DAY_LABELS = ['Lundi', 'Mardi', 'Mercredi', 'Jeudi', 'Vendredi', 'S
 const MAX_SLOTS_PER_DAY = 10;
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const REFERENCE_KEYS = ['brief', 'image_prompt', 'thumbnail_prompt', 'caption_example', 'script_example', 'note'];
-const PLATFORMS = ['instagram', 'facebook', 'youtube', 'tiktok'];
 
 const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
 
@@ -125,16 +124,12 @@ export function referencesFor(template, dayIndex, format, occurrence = 0) {
   return referencesOf(matches[occurrence] || matches[0] || null);
 }
 
-const isRewritable = (r) =>
-  r.status === 'brouillon'
-  && !r.ai_generated_at
-  && !r.reviewed_at
-  && !r.manual_edited_at
-  && !String(r.caption || '').trim();
+const isLockedStatus = (status) =>
+  status === 'publie' || status === 'programme' || status === 'en_cours';
 
 function planDay(ownerId, list, wanted, date, day) {
   const removeIds = [];
-  const timeUpdates = [];
+  const syncUpdates = [];
   const inserts = [];
 
   const wantedByFormat = new Map();
@@ -149,59 +144,57 @@ function planDay(ownerId, list, wanted, date, day) {
     if (Array.isArray(FORMATS) && FORMATS.length && !FORMATS.includes(format)) continue;
 
     const want = wantedByFormat.get(format) || [];
+    const existing = list.filter((r) => r.format === format);
 
-    for (const platform of PLATFORMS) {
-      const existing = list.filter(
-        (r) => r.format === format && (String(r.platform || 'instagram').toLowerCase()) === platform
-      );
-
-      if (want.length === 0) {
-        for (const row of existing) {
-          if (row.status !== 'publie' && row.status !== 'programme') {
-            removeIds.push(row.id);
-          }
-        }
-        continue;
-      }
-
-      const frozen = existing.filter(
-        (r) => !isRewritable(r) || r.status === 'programme' || r.status === 'publie'
-      );
-      const open = existing.filter(
-        (r) => isRewritable(r) && r.status !== 'programme' && r.status !== 'publie'
-      );
-      const slotsLeft = Math.max(0, want.length - frozen.length);
-
-      open.forEach((row, i) => {
-        if (i < slotsLeft) {
-          const slot = want[frozen.length + i];
-          if (slot && String(row.publish_time || '').slice(0, 5) !== slot.publish_time) {
-            timeUpdates.push({ id: row.id, publish_time: slot.publish_time });
-          }
-        } else {
+    if (want.length === 0) {
+      for (const row of existing) {
+        if (!isLockedStatus(row.status)) {
           removeIds.push(row.id);
         }
-      });
-
-      const covered = frozen.length + Math.min(open.length, slotsLeft);
-      for (let i = covered; i < want.length; i++) {
-        inserts.push({
-          owner_id: ownerId,
-          post_date: date,
-          week_num: list[0]?.week_num ?? isoWeekNumber(date),
-          day_index: day,
-          format,
-          platform,
-          publish_time: want[i].publish_time,
-          brief: want[i].brief || '',
-          status: 'brouillon',
-          is_adhoc: false,
-        });
       }
+      continue;
+    }
+
+    const locked = existing.filter((r) => isLockedStatus(r.status));
+    const editable = existing.filter((r) => !isLockedStatus(r.status));
+    const slotsLeft = Math.max(0, want.length - locked.length);
+
+    editable.forEach((row, i) => {
+      if (i < slotsLeft) {
+        const slot = want[locked.length + i];
+        const nextTime = slot.publish_time;
+        const nextBrief = slot.brief || '';
+        const curTime = String(row.publish_time || '').slice(0, 5);
+        const curBrief = row.brief || '';
+
+        if (curTime !== nextTime || (!row.manual_edited_at && curBrief !== nextBrief)) {
+          const patch = { publish_time: nextTime };
+          if (!row.manual_edited_at) patch.brief = nextBrief;
+          syncUpdates.push({ id: row.id, patch });
+        }
+      } else {
+        removeIds.push(row.id);
+      }
+    });
+
+    const covered = locked.length + Math.min(editable.length, slotsLeft);
+    for (let i = covered; i < want.length; i++) {
+      inserts.push({
+        owner_id: ownerId,
+        post_date: date,
+        week_num: list[0]?.week_num ?? isoWeekNumber(date),
+        day_index: day,
+        format,
+        platform: 'instagram',
+        publish_time: want[i].publish_time,
+        brief: want[i].brief || '',
+        status: 'brouillon',
+        is_adhoc: false,
+      });
     }
   }
 
-  return { removeIds, timeUpdates, inserts };
+  return { removeIds, syncUpdates, inserts };
 }
 
 export async function syncFutureFromTemplate(db, ownerId, days, todayIso) {
@@ -212,12 +205,13 @@ export async function syncFutureFromTemplate(db, ownerId, days, todayIso) {
   for (const day of days) {
     const { data: rows, error } = await db
       .from('editorial_posts')
-      .select('id, post_date, format, platform, week_num, publish_time, status, caption, ai_generated_at, reviewed_at, manual_edited_at')
+      .select('id, post_date, format, platform, week_num, publish_time, brief, status, manual_edited_at, created_at')
       .eq('owner_id', ownerId)
       .eq('day_index', day)
       .eq('is_adhoc', false)
       .gte('post_date', fromDate)
-      .order('post_date', { ascending: true });
+      .order('post_date', { ascending: true })
+      .order('created_at', { ascending: true });
     if (error) throw new Error(error.message);
 
     const byDate = new Map();
@@ -227,7 +221,7 @@ export async function syncFutureFromTemplate(db, ownerId, days, todayIso) {
     }
 
     for (const [date, list] of byDate) {
-      const { removeIds, timeUpdates, inserts } = planDay(ownerId, list, template.days[day], date, day);
+      const { removeIds, syncUpdates, inserts } = planDay(ownerId, list, template.days[day], date, day);
 
       if (removeIds.length) {
         const { error: dErr } = await db
@@ -239,10 +233,10 @@ export async function syncFutureFromTemplate(db, ownerId, days, todayIso) {
         report.removed += removeIds.length;
       }
 
-      for (const u of timeUpdates) {
+      for (const u of syncUpdates) {
         const { error: uErr } = await db
           .from('editorial_posts')
-          .update({ publish_time: u.publish_time })
+          .update(u.patch)
           .eq('id', u.id)
           .eq('owner_id', ownerId);
         if (uErr) throw new Error(uErr.message);
@@ -258,3 +252,39 @@ export async function syncFutureFromTemplate(db, ownerId, days, todayIso) {
   }
   return report;
 }
+```[cite: 5, 7, 12, 14, 15]
+
+---
+
+### 2. Suppression de la création de doublons multi-réseaux dans `contentPlanner.js`
+
+Dans `socialsync-pro-backend/src/services/contentPlanner.js`, retire l'appel `await syncSiblingPlatforms(...)` dans `planJob` (et la fonction `syncSiblingPlatforms`) afin que la génération IA remplisse uniquement le créneau planifié dans le calendrier éditorial sans créer de lignes parallèles pour d'autres plateformes[cite: 3, 13, 14].
+
+---
+
+### 3. Nettoyage immédiat des doublons existants dans Supabase (SQL Editor)
+
+Exécute cette requête dans l'éditeur SQL de Supabase pour supprimer les doublons non publiés / non programmés / non en cours, de sorte que le calendrier n'affiche plus qu'une ligne par créneau du modèle :
+
+```sql
+with ranked as (
+  select
+    id,
+    row_number() over (
+      partition by owner_id, post_date, format
+      order by
+        case when status in ('publie', 'programme', 'en_cours') then 0 else 1 end,
+        case when platform = 'instagram' then 0 else 1 end,
+        created_at asc nulls last,
+        id asc
+    ) as rn,
+    status
+  from editorial_posts
+  where coalesce(is_adhoc, false) = false
+)
+delete from editorial_posts
+where id in (
+  select id from ranked
+  where rn > 1
+    and status not in ('publie', 'programme', 'en_cours')
+);
