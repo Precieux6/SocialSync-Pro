@@ -4,7 +4,7 @@ import { api } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import DayPage from './DayPage';
 import {
-  MONTH_NAMES, addDays, buildMonthWeeks, buildWeek, dayMonth, shortDate, startOfWeek, todayIso,
+  MONTH_NAMES, addDays, buildMonthWeeks, buildWeek, dayMonth, shortDate, todayIso,
 } from '../utils/calendarGrid';
 import { FORMATS } from '../constants/formats';
 
@@ -35,15 +35,11 @@ const badgeOf = (post) => {
   };
 };
 
-// Premier jour du mois de la date donnée, décalé de delta mois
 const shiftMonthAnchor = (iso, delta) => {
   const d = new Date(`${iso}T00:00:00Z`);
   return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + delta, 1)).toISOString().slice(0, 10);
 };
 
-// Adresse de la page ouverte :
-//   #post/AAAA-MM-JJ/<id>            : une publication
-//   #jour/AAAA-MM-JJ/<réseau>        : un réseau pour un jour donné
 const routeFromHash = () => {
   const h = window.location.hash;
   let m = /^#post\/(\d{4}-\d{2}-\d{2})\/([0-9a-f-]{36})$/i.exec(h);
@@ -59,7 +55,7 @@ function AddPostModal({ date, onClose, onCreated, notify }) {
   const create = async (format) => {
     setBusy(true);
     try {
-      const r = await api.calendar.createPost({ post_date: date, format });
+      const r = await api.calendar.createPost({ post_date: date, format, platform: 'instagram' });
       onCreated(r.post);
     } catch (e) {
       notify(e.message);
@@ -96,16 +92,13 @@ function AddPostModal({ date, onClose, onCreated, notify }) {
 
 export default function CalendarPage({ notify }) {
   const { userRole } = useAuth();
-  const [mode, setMode] = useState('month'); // 'month' | 'week'
+  const [mode, setMode] = useState('month');
   const [anchor, setAnchor] = useState(() => todayIso());
   const [scrollToToday, setScrollToToday] = useState(false);
   const today = todayIso();
   const todayRef = useRef(null);
 
-  // Page ouverte (null = calendrier)
   const [route, setRoute] = useState(routeFromHash);
-
-  // Propriétaire, Éditeur et Community Manager peuvent modifier les thèmes et rédiger
   const canEdit = Boolean(userRole) && userRole !== READ_ONLY_ROLE;
 
   const view = useMemo(() => {
@@ -125,7 +118,6 @@ export default function CalendarPage({ notify }) {
   const [busyWeek, setBusyWeek] = useState(null);
   const [adding, setAdding] = useState(null);
 
-  // Suit l'adresse : bouton précédent, rechargement, lien direct
   useEffect(() => {
     const onHash = () => setRoute(routeFromHash());
     window.addEventListener('hashchange', onHash);
@@ -152,7 +144,6 @@ export default function CalendarPage({ notify }) {
     load();
   }, [load]);
 
-  // Après « Aujourd'hui », fait défiler la page jusqu'à la case du jour
   useEffect(() => {
     if (scrollToToday && todayRef.current) {
       todayRef.current.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
@@ -174,7 +165,8 @@ export default function CalendarPage({ notify }) {
   };
 
   const openPost = (post) => {
-    window.location.hash = `post/${post.post_date}/${post.id}`;
+    const net = post.platform || 'instagram';
+    window.location.hash = `jour/${post.post_date}/${net}`;
   };
   const closeDayPage = () => {
     window.location.hash = '';
@@ -184,8 +176,6 @@ export default function CalendarPage({ notify }) {
     ? `Du ${dayMonth(from)} au ${dayMonth(to)} ${to.slice(0, 4)}`
     : `${MONTH_NAMES[Number(anchor.slice(5, 7)) - 1]} ${anchor.slice(0, 4)}`;
 
-  // Rédige une semaine étape par étape. Chaque appel rédige une publication ou une partie de script.
-  // Si aucun thème n'existe, Claude en propose un à la première étape.
   const generateWeek = async (weekStart) => {
     setBusyWeek(weekStart);
     let produced = 0;
@@ -209,8 +199,6 @@ export default function CalendarPage({ notify }) {
     }
   };
 
-  // Enregistre le thème. Si la semaine n'est pas commencée et que le titre change, les contenus
-  // IA non modifiés et non validés sont réécrits automatiquement. Une semaine commencée garde ses contenus.
   const saveTheme = async (weekStart) => {
     const title = draftTitle.trim();
     if (!title) return;
@@ -240,13 +228,13 @@ export default function CalendarPage({ notify }) {
     setAdding(null);
     notify('Publication ajoutée.');
     if (post?.post_date && post?.id) {
-      window.location.hash = `post/${post.post_date}/${post.id}`;
+      const net = post.platform || 'instagram';
+      window.location.hash = `jour/${post.post_date}/${net}`;
     } else {
       load();
     }
   };
 
-  // Page dédiée : remplace tout le calendrier
   if (route) {
     return (
       <DayPage
