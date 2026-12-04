@@ -31,6 +31,8 @@ const MAX_RANGE_DAYS = 42;
 const PLATFORMS = ['instagram', 'facebook', 'youtube', 'tiktok'];
 
 const THEME_EDITORS = requireRole('Propriétaire', 'Éditeur', 'Community Manager');
+// Rôles qui peuvent modifier le contenu (ensureRange écrit en base)
+const CONTENT_EDITORS = ['Propriétaire', 'Éditeur', 'Community Manager'];
 
 const AI_KEYS = ['caption', 'image_prompt', 'thumbnail_prompt', 'first_comment', 'tags', 'script', 'slides'];
 const HUMAN_KEYS = [...AI_KEYS, 'media_urls', 'video_url'];
@@ -309,7 +311,10 @@ router.get('/posts', async (req, res) => {
   if (range.error) return res.status(400).json({ success: false, error: range.error });
 
   try {
-    await ensureRange(req.db, req.ownerId, range.from, range.to);
+    // Seuls les rôles qui peuvent écrire déclenchent la création des créneaux manquants
+    if (CONTENT_EDITORS.includes(req.userRole)) {
+      await ensureRange(req.db, req.ownerId, range.from, range.to);
+    }
 
     const { data, error } = await req.db
       .from('editorial_posts')
@@ -445,9 +450,18 @@ router.put('/posts/:id', async (req, res) => {
       return res.status(404).json({ success: false, error: 'Publication introuvable ou déjà publiée.' });
     }
 
+    // Une publication programmée ne se modifie pas : le réseau risque de publier l'ancien contenu
+    const contentTouched = HUMAN_KEYS.some((k) => k in patch && !sameContent(patch[k], current[k]));
+    if (current.status === 'programme' && contentTouched) {
+      return res.status(409).json({
+        success: false,
+        error: 'Publication programmée : annulez la programmation avant de modifier son contenu.',
+      });
+    }
+
     const now = new Date().toISOString();
     const briefChanged = 'brief' in patch && patch.brief !== String(current.brief || '').trim();
-    const contentChanged = HUMAN_KEYS.some((k) => k in patch && !sameContent(patch[k], current[k]));
+    const contentChanged = contentTouched;
 
     let generation = null;
     if (briefChanged) {
@@ -531,6 +545,9 @@ router.delete('/posts/:id', async (req, res) => {
     if (post.status === 'publie') {
       return res.status(409).json({ success: false, error: 'Une publication déjà publiée ne peut pas être supprimée.' });
     }
+    if (post.status === 'programme') {
+      return res.status(409).json({ success: false, error: 'Annulez la programmation avant de supprimer cette publication.' });
+    }
 
     const { error } = await req.db
       .from('editorial_posts')
@@ -586,6 +603,7 @@ router.post('/posts/:id/schedule', async (req, res) => {
   }
 });
 
+// Enregistre la publication pour le prochain passage du cron (au plus tard dans 10 minutes)
 router.post('/posts/:id/publish-now', async (req, res) => {
   if (!UUID_RE.test(req.params.id)) return res.status(400).json({ success: false, error: 'Identifiant invalide.' });
 
@@ -593,6 +611,9 @@ router.post('/posts/:id/publish-now', async (req, res) => {
     const post = await loadPost(req, req.params.id);
     if (!post) return res.status(404).json({ success: false, error: 'Publication introuvable.' });
     if (post.status === 'publie') return res.status(409).json({ success: false, error: 'Déjà publiée.' });
+    if (post.status === 'programme') {
+      return res.status(409).json({ success: false, error: 'Déjà programmée : annulez la programmation pour la modifier.' });
+    }
     if (!post.caption?.trim()) {
       return res.status(400).json({ success: false, error: 'Rédigez la légende avant de publier.' });
     }
@@ -610,7 +631,11 @@ router.post('/posts/:id/publish-now', async (req, res) => {
       .single();
     if (error) return res.status(500).json({ success: false, error: error.message });
 
-    res.status(202).json({ success: true, post: data, message: 'Publication enregistrée pour envoi immédiat.' });
+    res.status(202).json({
+      success: true,
+      post: data,
+      message: 'Publication mise en file. Elle partira au prochain passage du planificateur, dans un délai maximal de 10 minutes.',
+    });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
