@@ -131,3 +131,7 @@ app.use((err, req, res, next) => {
   console.error('Erreur serveur :', err);
   res.status(500).json({ success: false, error: 'Erreur interne.' });
 });
+
+app.listen(PORT, () => {
+  console.log(`Serveur SocialSync Pro en écoute sur le port ${PORT}`);
+});
