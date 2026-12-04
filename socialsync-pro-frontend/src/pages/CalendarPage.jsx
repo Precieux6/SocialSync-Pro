@@ -52,6 +52,14 @@ const routeFromHash = () => {
   return null;
 };
 
+// Libellé lisible d'un créneau renvoyé par le serveur : « lundi 7 décembre · Photo »
+const libelleOf = (c) => {
+  const jour = new Date(`${c.date}T00:00:00Z`).toLocaleDateString('fr-FR', {
+    weekday: 'long', day: 'numeric', month: 'long', timeZone: 'UTC',
+  });
+  return `${jour} · ${c.format}`;
+};
+
 function AddPostModal({ date, onClose, onCreated, notify }) {
   const [busy, setBusy] = useState(false);
 
@@ -94,7 +102,7 @@ function AddPostModal({ date, onClose, onCreated, notify }) {
 }
 
 export default function CalendarPage({ notify }) {
-  const { userRole, myProfile, ownerProfile } = useAuth();
+  const { userRole } = useAuth();
   const [mode, setMode] = useState('month');
   const [anchor, setAnchor] = useState(() => todayIso());
   const [scrollToToday, setScrollToToday] = useState(false);
@@ -123,6 +131,8 @@ export default function CalendarPage({ notify }) {
   const [draftTitle, setDraftTitle] = useState('');
   const [busyWeek, setBusyWeek] = useState(null);
   const [adding, setAdding] = useState(null);
+  // Progression de la rédaction manuelle : dernier créneau rédigé, nombre de publications
+  const [progress, setProgress] = useState(null);
 
   // La semaine suivante : c'est là qu'on affiche le panneau de statut
   const nextWeekStart = addDays(startOfWeek(today), 7);
@@ -198,12 +208,20 @@ export default function CalendarPage({ notify }) {
 
   const generateWeek = useCallback(async (weekStart) => {
     setBusyWeek(weekStart);
+    setProgress({ weekStart, date: null, label: null, produced: 0 });
     let produced = 0;
     try {
       for (let step = 0; step < 120; step++) {
         const r = await api.ai.generateWeek(weekStart);
         if (r.done) break;
         produced += r.generated || 0;
+        const cur = Array.isArray(r.current) && r.current.length ? r.current[0] : null;
+        setProgress({
+          weekStart,
+          date: cur?.date ?? null,
+          label: cur ? libelleOf(cur) : null,
+          produced,
+        });
       }
       notify(produced
         ? `${produced} élément(s) rédigé(s) pour la semaine du ${shortDate(weekStart)}.`
@@ -212,6 +230,7 @@ export default function CalendarPage({ notify }) {
       notify(e.message);
     } finally {
       setBusyWeek(null);
+      setProgress(null);
       await load();
     }
   }, [load, notify]);
@@ -342,7 +361,13 @@ export default function CalendarPage({ notify }) {
                   )}
 
                   <div className="flex items-center gap-2">
-                    {busy && <span className="text-[11px] font-bold text-gold-700">Rédaction en cours...</span>}
+                    {busy && (
+                      <span className="text-[11px] font-bold text-gold-700">
+                        {progress?.label
+                          ? `Dernier rédigé : ${progress.label} (${progress.produced})`
+                          : 'Rédaction en cours...'}
+                      </span>
+                    )}
                     {canEdit && editingWeek !== week.weekStart && (
                       <button
                         onClick={() => { setEditingWeek(week.weekStart); setDraftTitle(title || ''); }}
@@ -372,13 +397,14 @@ export default function CalendarPage({ notify }) {
                   {week.days.map((day) => {
                     const isToday = day.date === today;
                     const dayPosts = mainPostsByDate[day.date] || [];
+                    const enCours = progress?.weekStart === week.weekStart && progress?.date === day.date;
                     return (
                       <div
                         key={day.date}
                         ref={isToday ? todayRef : null}
                         className={`rounded-xl border border-[#E2D5C3] p-1.5 min-h-[120px] space-y-1 ${
                           day.inMonth ? 'bg-white' : 'bg-[#F4EFE6]/50 opacity-60'
-                        } ${isToday ? 'ring-2 ring-gold-500' : ''}`}
+                        } ${isToday ? 'ring-2 ring-gold-500' : ''} ${enCours ? 'ring-2 ring-amber-500 bg-amber-50' : ''}`}
                       >
                         <div className="flex items-start justify-between">
                           <div className="leading-tight">
