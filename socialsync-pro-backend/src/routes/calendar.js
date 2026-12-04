@@ -145,66 +145,6 @@ const sameContent = (a, b) =>
 
 const weekStarted = (weekStart) => weekStart <= parisToday();
 
-async function ensureMultiPlatformPosts(db, ownerId, posts) {
-  if (!Array.isArray(posts) || !posts.length) return posts;
-
-  const groups = new Map();
-  for (const p of posts) {
-    if (p.is_adhoc || p.source_post_id) continue;
-    if (Array.isArray(FORMATS) && FORMATS.length && !FORMATS.includes(p.format)) continue;
-    const key = `${p.post_date}|${p.format}`;
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(p);
-  }
-
-  const toInsert = [];
-  for (const group of groups.values()) {
-    const existingPlatforms = new Set(group.map((p) => String(p.platform || '').toLowerCase()));
-    const templatePost =
-      group.find((p) => p.caption?.trim() || p.ai_generated_at) || group[0];
-
-    for (const net of PLATFORMS) {
-      if (existingPlatforms.has(net)) continue;
-      toInsert.push({
-        owner_id: ownerId,
-        post_date: templatePost.post_date,
-        week_num: templatePost.week_num ?? isoWeekNumber(templatePost.post_date),
-        day_index: templatePost.day_index ?? dayIndexOf(templatePost.post_date),
-        publish_time: templatePost.publish_time ?? null,
-        format: templatePost.format,
-        platform: net,
-        status: 'brouillon',
-        is_adhoc: false,
-        brief: templatePost.brief || '',
-        caption: templatePost.caption || '',
-        first_comment: templatePost.first_comment || '',
-        tags: Array.isArray(templatePost.tags) ? templatePost.tags : [],
-        image_prompt: templatePost.image_prompt || '',
-        thumbnail_prompt: templatePost.thumbnail_prompt || '',
-        script: templatePost.script || '',
-        slides: Array.isArray(templatePost.slides) ? templatePost.slides : [],
-        media_urls: Array.isArray(templatePost.media_urls) ? templatePost.media_urls : [],
-        video_url: templatePost.video_url || null,
-        ai_generated_at: templatePost.ai_generated_at || null,
-      });
-    }
-  }
-
-  if (!toInsert.length) return posts;
-
-  const { data: inserted, error } = await db
-    .from('editorial_posts')
-    .insert(toInsert)
-    .select('*');
-
-  if (error) {
-    console.warn('ensureMultiPlatformPosts :', error.message);
-    return posts;
-  }
-
-  return [...posts, ...(inserted || [])];
-}
-
 router.get('/themes', async (req, res) => {
   try {
     const { data, error } = await req.db
@@ -381,13 +321,11 @@ router.get('/posts', async (req, res) => {
       .order('publish_time', { ascending: true });
     if (error) return res.status(500).json({ success: false, error: error.message });
 
-    const syncedPosts = await ensureMultiPlatformPosts(req.db, req.ownerId, data || []);
-
     const [themes, timezone] = await Promise.all([
       loadThemes(req, range.from, range.to),
       spaceTimezone(req),
     ]);
-    res.json({ success: true, from: range.from, to: range.to, themes, timezone, posts: syncedPosts });
+    res.json({ success: true, from: range.from, to: range.to, themes, timezone, posts: data || [] });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
