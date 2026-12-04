@@ -41,10 +41,16 @@ const shiftMonthAnchor = (iso, delta) => {
   return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + delta, 1)).toISOString().slice(0, 10);
 };
 
-// Date ouverte dans l'adresse (#jour/AAAA-MM-JJ), ou null
-const dayFromHash = () => {
-  const m = /^#jour\/(\d{4}-\d{2}-\d{2})$/.exec(window.location.hash);
-  return m ? m[1] : null;
+// Adresse de la page ouverte :
+//   #post/AAAA-MM-JJ/<id>            : une publication
+//   #jour/AAAA-MM-JJ/<réseau>        : un réseau pour un jour donné
+const routeFromHash = () => {
+  const h = window.location.hash;
+  let m = /^#post\/(\d{4}-\d{2}-\d{2})\/([0-9a-f-]{36})$/i.exec(h);
+  if (m) return { date: m[1], id: m[2], platform: null };
+  m = /^#jour\/(\d{4}-\d{2}-\d{2})\/(instagram|facebook|tiktok|youtube)$/.exec(h);
+  if (m) return { date: m[1], id: null, platform: m[2] };
+  return null;
 };
 
 function AddPostModal({ date, onClose, onCreated, notify }) {
@@ -96,8 +102,8 @@ export default function CalendarPage({ notify }) {
   const today = todayIso();
   const todayRef = useRef(null);
 
-  // Date ouverte en page dédiée (null = calendrier)
-  const [openDay, setOpenDay] = useState(dayFromHash);
+  // Page ouverte (null = calendrier)
+  const [route, setRoute] = useState(routeFromHash);
 
   // Propriétaire, Éditeur et Community Manager peuvent modifier les thèmes et rédiger
   const canEdit = Boolean(userRole) && userRole !== READ_ONLY_ROLE;
@@ -119,9 +125,9 @@ export default function CalendarPage({ notify }) {
   const [busyWeek, setBusyWeek] = useState(null);
   const [adding, setAdding] = useState(null);
 
-  // Suit l'adresse : bouton précédent, rechargement, lien direct vers un jour
+  // Suit l'adresse : bouton précédent, rechargement, lien direct
   useEffect(() => {
-    const onHash = () => setOpenDay(dayFromHash());
+    const onHash = () => setRoute(routeFromHash());
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
@@ -167,8 +173,8 @@ export default function CalendarPage({ notify }) {
     setScrollToToday(true);
   };
 
-  const openDayPage = (date) => {
-    window.location.hash = `jour/${date}`;
+  const openPost = (post) => {
+    window.location.hash = `post/${post.post_date}/${post.id}`;
   };
   const closeDayPage = () => {
     window.location.hash = '';
@@ -230,24 +236,26 @@ export default function CalendarPage({ notify }) {
     }
   };
 
-  const onPostCreated = async (post) => {
+  const onPostCreated = (post) => {
     setAdding(null);
-    await load();
-    if (post?.post_date) openDayPage(post.post_date);
     notify('Publication ajoutée.');
+    if (post?.post_date && post?.id) {
+      window.location.hash = `post/${post.post_date}/${post.id}`;
+    } else {
+      load();
+    }
   };
 
-  // Page jour dédiée : remplace tout le calendrier
-  if (openDay) {
+  // Page dédiée : remplace tout le calendrier
+  if (route) {
     return (
       <DayPage
-        key={openDay}
-        date={openDay}
+        key={window.location.hash}
+        route={route}
         notify={notify}
         canEdit={canEdit}
         timezone={timezone}
         onBack={closeDayPage}
-        onNavigate={openDayPage}
       />
     );
   }
@@ -389,7 +397,7 @@ export default function CalendarPage({ notify }) {
                           return (
                             <button
                               key={post.id}
-                              onClick={() => openDayPage(post.post_date)}
+                              onClick={() => openPost(post)}
                               className="w-full text-left rounded-lg border border-[#E2D5C3] bg-[#FAF7F2] hover:border-gold-500 p-1.5 transition-all"
                             >
                               <span className="text-[10px] font-bold text-stone-800 block leading-tight">
