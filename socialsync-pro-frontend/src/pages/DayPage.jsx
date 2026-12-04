@@ -8,40 +8,79 @@ import { addDays, shortDate, startOfWeek } from '../utils/calendarGrid';
 export const NETWORKS = [
   { id: 'instagram', label: 'Instagram', icon: 'fa-brands fa-instagram' },
   { id: 'facebook', label: 'Facebook', icon: 'fa-brands fa-facebook' },
-  { id: 'tiktok', label: 'TikTok', icon: 'fa-brands fa-tiktok' },
   { id: 'youtube', label: 'YouTube', icon: 'fa-brands fa-youtube' },
+  { id: 'tiktok', label: 'TikTok', icon: 'fa-brands fa-tiktok' },
 ];
 
-export default function DayPage({ date, notify, canEdit, timezone, onBack, onNavigate }) {
-  const [posts, setPosts] = useState(null);
+// Valeur de focusId quand le contenu n'existe pas sur le réseau choisi
+const NONE = 'none';
+
+// Deux publications désignent le même contenu sur deux réseaux :
+// un même short (même source et même vidéo), ou une publication sans source de même format.
+const sameContent = (a, b) =>
+  a.source_post_id
+    ? a.source_post_id === b.source_post_id && a.video_url === b.video_url
+    : !b.source_post_id && a.format === b.format;
+
+export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
+  const [date, setDate] = useState(route.date);
+  const [platform, setPlatform] = useState(route.platform || 'instagram');
+  // focusId : publication affichée. null = premier contenu du réseau ce jour-là. NONE = aucun.
+  const [focusId, setFocusId] = useState(route.id || null);
+  const [dayPosts, setDayPosts] = useState([]);
   const [themes, setThemes] = useState({});
-  const [draft, setDraft] = useState({});
+  const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
-  const weekStart = startOfWeek(date);
+  const [format, setFormat] = useState('Photo');
 
   const load = useCallback(async () => {
-    setPosts(null);
     try {
+      const weekStart = startOfWeek(date);
       const r = await api.calendar.posts(weekStart, addDays(weekStart, 6));
-      setPosts((r.posts || []).filter((p) => p.post_date === date));
+      setDayPosts((r.posts || []).filter((p) => p.post_date === date));
       setThemes(r.themes || {});
     } catch (e) {
       notify(e.message);
-      setPosts([]);
+    } finally {
+      setReady(true);
     }
-  }, [date, weekStart, notify]);
+  }, [date, notify]);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    load();
+  }, [load]);
 
-  const addPost = async (platform) => {
+  const focused = focusId && focusId !== NONE ? dayPosts.find((p) => p.id === focusId) : null;
+  const current = focusId === NONE
+    ? null
+    : focused || dayPosts.find((p) => p.platform === platform) || null;
+  const network = current ? current.platform : platform;
+  const netLabel = NETWORKS.find((n) => n.id === network)?.label || network;
+  const theme = themes[startOfWeek(date)] || 'Thème à définir';
+
+  // Passe au même contenu sur un autre réseau ; sinon signale son absence
+  const switchNetwork = (net) => {
+    setPlatform(net);
+    if (!current) {
+      setFocusId(null);
+      return;
+    }
+    const sibling = dayPosts.find((p) => p.platform === net && sameContent(current, p));
+    setFocusId(sibling ? sibling.id : NONE);
+  };
+
+  const moveDay = (delta) => {
+    setReady(false);
+    setFocusId(null);
+    setDate((d) => addDays(d, delta));
+  };
+
+  const addPost = async () => {
     setBusy(true);
     try {
-      const r = await api.calendar.createPost({
-        post_date: date,
-        format: draft[platform] || 'Photo',
-        platform,
-      });
-      setPosts((list) => [...(list || []), r.post]);
+      const r = await api.calendar.createPost({ post_date: date, format, platform: network });
+      setDayPosts((list) => [...list, r.post]);
+      setFocusId(r.post.id);
       notify('Publication ajoutée.');
     } catch (e) {
       notify(e.message);
@@ -50,78 +89,109 @@ export default function DayPage({ date, notify, canEdit, timezone, onBack, onNav
     }
   };
 
-  const updated = (p) => setPosts((list) => list.map((x) => (x.id === p.id ? p : x)));
-  const deleted = (id) => setPosts((list) => list.filter((x) => x.id !== id));
-  const theme = themes[weekStart] || 'Thème à définir';
+  const onUpdated = (p) =>
+    setDayPosts((list) => list.map((x) => (x.id === p.id ? { ...x, ...p } : x)));
+
+  const onDeleted = (id) => {
+    setDayPosts((list) => list.filter((x) => x.id !== id));
+    setFocusId(null);
+  };
+
+  if (!ready) return <p className="text-xs text-stone-500">Chargement...</p>;
 
   return (
     <div className="space-y-6 max-w-4xl">
-      <div className="bg-[#FAF7F2] p-6 rounded-3xl border border-[#E2D5C3] flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div>
-          <button onClick={onBack} className="text-xs font-bold text-gold-700 hover:text-stone-900">
-            ← Retour au calendrier
-          </button>
-          <h2 className="text-2xl font-serif font-bold text-stone-900 mt-2">{shortDate(date)}</h2>
-          <p className="text-xs text-stone-500">Thème de la semaine : {theme}</p>
+      <div className="bg-[#FAF7F2] p-6 rounded-3xl border border-[#E2D5C3] space-y-5">
+        <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+          <div>
+            <button onClick={onBack} type="button" className="text-xs font-bold text-gold-700 hover:text-stone-900">
+              ← Retour au calendrier
+            </button>
+            <h2 className="text-2xl font-serif font-bold text-stone-900 mt-2">{shortDate(date)}</h2>
+            <p className="text-xs text-stone-500">Thème de la semaine : {theme}</p>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => moveDay(-1)}
+              type="button"
+              className="px-3 py-2 rounded-xl bg-[#F4EFE6] border border-[#E2D5C3] text-xs font-bold text-stone-800"
+            >
+              ‹ Jour précédent
+            </button>
+            <button
+              onClick={() => moveDay(1)}
+              type="button"
+              className="px-3 py-2 rounded-xl bg-[#F4EFE6] border border-[#E2D5C3] text-xs font-bold text-stone-800"
+            >
+              Jour suivant ›
+            </button>
+          </div>
         </div>
-        <div className="flex items-center gap-2">
-          <button onClick={() => onNavigate(addDays(date, -1))} className="px-3 py-2 rounded-xl bg-[#F4EFE6] border border-[#E2D5C3] font-bold">‹ Jour précédent</button>
-          <button onClick={() => onNavigate(addDays(date, 1))} className="px-3 py-2 rounded-xl bg-[#F4EFE6] border border-[#E2D5C3] font-bold">Jour suivant ›</button>
+
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+          {NETWORKS.map((n) => {
+            const active = network === n.id;
+            const count = dayPosts.filter((p) => p.platform === n.id).length;
+            return (
+              <button
+                key={n.id}
+                type="button"
+                onClick={() => switchNetwork(n.id)}
+                className={`py-2.5 px-3 rounded-xl text-xs font-bold transition-all border ${
+                  active
+                    ? 'bg-stone-900 text-amber-200 border-stone-900 shadow'
+                    : 'bg-[#F4EFE6] text-stone-700 border-[#E2D5C3] hover:bg-[#E8DFC9]'
+                }`}
+              >
+                <i className={`${n.icon} mr-1.5`}></i>
+                {n.label} <span className="opacity-70">({count})</span>
+              </button>
+            );
+          })}
         </div>
       </div>
 
-      {!posts && <p className="text-xs text-stone-500">Chargement...</p>}
-
-      {posts && NETWORKS.map((n) => {
-        const list = posts.filter((p) => p.platform === n.id);
-        return (
-          <section key={n.id} className="bg-white border border-[#E2D5C3] rounded-3xl p-6 space-y-4">
-            <header className="flex flex-wrap items-center justify-between gap-3">
-              <h3 className="font-serif font-bold text-lg text-stone-900 flex items-center gap-2">
-                <i className={n.icon}></i> {n.label}
-                <span className="text-xs text-stone-500 font-sans">({list.length})</span>
-              </h3>
-              {canEdit && (
-                <div className="flex items-center gap-2">
-                  <select
-                    value={draft[n.id] || 'Photo'}
-                    onChange={(e) => setDraft((d) => ({ ...d, [n.id]: e.target.value }))}
-                    className="bg-[#F4EFE6] border border-[#E2D5C3] rounded-xl p-2 text-xs font-bold"
-                  >
-                    {FORMATS.map((f) => <option key={f} value={f}>{f}</option>)}
-                  </select>
-                  <button
-                    onClick={() => addPost(n.id)}
-                    disabled={busy}
-                    className="px-3 py-2 rounded-xl bg-stone-900 text-amber-200 text-xs font-bold disabled:opacity-50"
-                  >
-                    + Ajouter
-                  </button>
-                </div>
-              )}
-            </header>
-
-            {list.length === 0 && (
-              <p className="text-xs italic text-stone-400">Aucune publication sur {n.label} ce jour.</p>
-            )}
-
-            {list.map((p) => (
-              <PostEditor
-                key={p.id}
-                post={p}
-                themeTitle={theme}
-                ownerTimezone={timezone}
-                lockedPlatform={n.id}
-                onUpdated={updated}
-                onDeleted={deleted}
-                onClose={onBack}
-                onRefresh={load}
-                notify={notify}
-              />
-            ))}
-          </section>
-        );
-      })}
+      {current ? (
+        <PostEditor
+          key={current.id}
+          post={current}
+          themeTitle={theme}
+          ownerTimezone={timezone}
+          lockedPlatform={current.platform}
+          onUpdated={onUpdated}
+          onDeleted={onDeleted}
+          onClose={onBack}
+          onRefresh={load}
+          notify={notify}
+        />
+      ) : (
+        <div className="bg-white border border-[#E2D5C3] rounded-3xl p-10 text-center space-y-4">
+          <p className="text-sm text-stone-600">
+            {focusId === NONE
+              ? `Ce contenu n'existe pas encore sur ${netLabel}.`
+              : `Aucune publication sur ${netLabel} pour cette date.`}
+          </p>
+          {canEdit && (
+            <div className="flex flex-col sm:flex-row items-center justify-center gap-3">
+              <select
+                value={format}
+                onChange={(e) => setFormat(e.target.value)}
+                className="bg-[#F4EFE6] border border-[#E2D5C3] rounded-xl p-2.5 text-xs font-bold"
+              >
+                {FORMATS.map((f) => <option key={f} value={f}>{f}</option>)}
+              </select>
+              <button
+                onClick={addPost}
+                disabled={busy}
+                type="button"
+                className="px-4 py-2.5 rounded-xl bg-stone-900 text-amber-200 text-xs font-bold shadow disabled:opacity-50"
+              >
+                + Ajouter sur {netLabel}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
