@@ -6,6 +6,8 @@ export const DAY_LABELS = ['Lundi', 'Mardi', 'Mercredi', 'Jeudi', 'Vendredi', 'S
 const MAX_SLOTS_PER_DAY = 10;
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const REFERENCE_KEYS = ['brief', 'image_prompt', 'thumbnail_prompt', 'caption_example', 'script_example', 'note'];
+// Plateforme principale : seules ces lignes sont gérées par le modèle hebdomadaire
+const MODEL_PLATFORM = 'instagram';
 
 const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
 
@@ -124,8 +126,10 @@ export function referencesFor(template, dayIndex, format, occurrence = 0) {
   return referencesOf(matches[occurrence] || matches[0] || null);
 }
 
-const isLockedStatus = (status) =>
-  status === 'publie' || status === 'programme' || status === 'en_cours';
+// Ligne figée : publiée, programmée, en cours, ou saisie à la main.
+// Elle occupe son créneau et n'est jamais supprimée ni réécrite par le modèle.
+const isProtected = (row) =>
+  row.status === 'publie' || row.status === 'programme' || row.status === 'en_cours' || Boolean(row.manual_edited_at);
 
 function planDay(ownerId, list, wanted, date, day) {
   const removeIds = [];
@@ -141,22 +145,20 @@ function planDay(ownerId, list, wanted, date, day) {
   const allFormats = new Set([...list.map((r) => r.format), ...wantedByFormat.keys()]);
 
   for (const format of allFormats) {
-    if (Array.isArray(FORMATS) && FORMATS.length && !FORMATS.includes(format)) continue;
+    if (!FORMATS.includes(format)) continue;
 
     const want = wantedByFormat.get(format) || [];
     const existing = list.filter((r) => r.format === format);
 
     if (want.length === 0) {
       for (const row of existing) {
-        if (!isLockedStatus(row.status)) {
-          removeIds.push(row.id);
-        }
+        if (!isProtected(row)) removeIds.push(row.id);
       }
       continue;
     }
 
-    const locked = existing.filter((r) => isLockedStatus(r.status));
-    const editable = existing.filter((r) => !isLockedStatus(r.status));
+    const locked = existing.filter(isProtected);
+    const editable = existing.filter((r) => !isProtected(r));
     const slotsLeft = Math.max(0, want.length - locked.length);
 
     editable.forEach((row, i) => {
@@ -167,10 +169,8 @@ function planDay(ownerId, list, wanted, date, day) {
         const curTime = String(row.publish_time || '').slice(0, 5);
         const curBrief = row.brief || '';
 
-        if (curTime !== nextTime || (!row.manual_edited_at && curBrief !== nextBrief)) {
-          const patch = { publish_time: nextTime };
-          if (!row.manual_edited_at) patch.brief = nextBrief;
-          syncUpdates.push({ id: row.id, patch });
+        if (curTime !== nextTime || curBrief !== nextBrief) {
+          syncUpdates.push({ id: row.id, patch: { publish_time: nextTime, brief: nextBrief } });
         }
       } else {
         removeIds.push(row.id);
@@ -185,7 +185,7 @@ function planDay(ownerId, list, wanted, date, day) {
         week_num: list[0]?.week_num ?? isoWeekNumber(date),
         day_index: day,
         format,
-        platform: 'instagram',
+        platform: MODEL_PLATFORM,
         publish_time: want[i].publish_time,
         brief: want[i].brief || '',
         status: 'brouillon',
@@ -209,6 +209,7 @@ export async function syncFutureFromTemplate(db, ownerId, days, todayIso) {
       .eq('owner_id', ownerId)
       .eq('day_index', day)
       .eq('is_adhoc', false)
+      .eq('platform', MODEL_PLATFORM)
       .gte('post_date', fromDate)
       .order('post_date', { ascending: true })
       .order('created_at', { ascending: true });
@@ -252,39 +253,3 @@ export async function syncFutureFromTemplate(db, ownerId, days, todayIso) {
   }
   return report;
 }
-```[cite: 5, 7, 12, 14, 15]
-
----
-
-### 2. Suppression de la création de doublons multi-réseaux dans `contentPlanner.js`
-
-Dans `socialsync-pro-backend/src/services/contentPlanner.js`, retire l'appel `await syncSiblingPlatforms(...)` dans `planJob` (et la fonction `syncSiblingPlatforms`) afin que la génération IA remplisse uniquement le créneau planifié dans le calendrier éditorial sans créer de lignes parallèles pour d'autres plateformes[cite: 3, 13, 14].
-
----
-
-### 3. Nettoyage immédiat des doublons existants dans Supabase (SQL Editor)
-
-Exécute cette requête dans l'éditeur SQL de Supabase pour supprimer les doublons non publiés / non programmés / non en cours, de sorte que le calendrier n'affiche plus qu'une ligne par créneau du modèle :
-
-```sql
-with ranked as (
-  select
-    id,
-    row_number() over (
-      partition by owner_id, post_date, format
-      order by
-        case when status in ('publie', 'programme', 'en_cours') then 0 else 1 end,
-        case when platform = 'instagram' then 0 else 1 end,
-        created_at asc nulls last,
-        id asc
-    ) as rn,
-    status
-  from editorial_posts
-  where coalesce(is_adhoc, false) = false
-)
-delete from editorial_posts
-where id in (
-  select id from ranked
-  where rn > 1
-    and status not in ('publie', 'programme', 'en_cours')
-);
