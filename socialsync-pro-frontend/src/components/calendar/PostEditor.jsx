@@ -25,6 +25,7 @@ const MAX_TAGS = 30;
 const READ_ONLY_ROLE = 'Relecteur / Client';
 const WEEKLY_QUOTA_BYTES = 5 * 1024 * 1024 * 1024; // 5 Go / 7 jours
 const ACCEPTED_IMAGE_TYPES = 'image/jpeg, image/jpg';
+const VIDEO_FORMAT_LIST = ['Vidéo courte', 'Vidéo long format', 'Séance YouTube', 'Live'];
 
 const BRAND = {
   appName: 'SocialSync Pro',
@@ -314,7 +315,7 @@ export default function PostEditor({
   const canEditDay = Boolean(userRole) && userRole !== READ_ONLY_ROLE;
   const dayLocked = post.status === 'programme';
   const canDelete = post.is_adhoc && !readOnly;
-  const isVideo = ['Vidéo courte', 'Séance YouTube', 'Live'].includes(post.format);
+  const isVideo = VIDEO_FORMAT_LIST.includes(post.format);
   const isVerticalVideo = post.format === 'Vidéo courte';
   const isCarrousel = post.format === 'Carrousel';
   const needsReview = Boolean(post.ai_generated_at && !post.reviewed_at);
@@ -823,7 +824,7 @@ export default function PostEditor({
         </div>
       </section>
 
-      {/* Réseau : onglets libres, ou réseau fixé par la section de la page jour */}
+      {/* Réseau */}
       {lockedPlatform ? (
         <p className="text-xs font-bold uppercase tracking-wider text-stone-600">
           Réseau : {PLATFORMS.find((p) => p.id === lockedPlatform)?.label || lockedPlatform}
@@ -969,7 +970,6 @@ export default function PostEditor({
 
           {form.video_url ? (
             <div className="p-4 bg-white rounded-2xl border border-[#E2D5C3] space-y-4">
-              {/* Cadre de prévisualisation */}
               <div className="flex flex-col items-center justify-center bg-stone-950/95 rounded-2xl p-4 border border-stone-800">
                 <div
                   className={`relative overflow-hidden rounded-xl bg-black shadow-xl ${
@@ -1004,7 +1004,6 @@ export default function PostEditor({
                 </span>
               </div>
 
-              {/* Infos fichier + Télécharger */}
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pt-1">
                 <div className="min-w-0">
                   <p className="text-xs font-bold text-stone-800 truncate">
@@ -1200,7 +1199,7 @@ export default function PostEditor({
           rows={3}
           value={isVideo ? form.thumbnail_prompt : form.image_prompt}
           disabled={readOnly}
-          maxLength={1000}
+          maxLength={4000}
           onChange={(e) => set(isVideo ? 'thumbnail_prompt' : 'image_prompt', e.target.value)}
           className={`${inputClass} font-mono`}
         />
