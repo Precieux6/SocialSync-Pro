@@ -387,58 +387,6 @@ function occurrencesOf(rows) {
   return out;
 }
 
-async function syncSiblingPlatforms(db, ownerId, original, update, targets) {
-  const primary = String(original.platform || 'instagram').toLowerCase();
-  const extraPlatforms = targets.filter((net) => net !== primary);
-  if (!extraPlatforms.length) return;
-
-  const { data: existing, error: eErr } = await db
-    .from('editorial_posts')
-    .select('id, platform, manual_edited_at, status, publish_time, brief')
-    .eq('owner_id', ownerId)
-    .eq('post_date', original.post_date)
-    .eq('format', original.format)
-    .in('platform', extraPlatforms);
-  if (eErr) {
-    console.warn('syncSiblingPlatforms : lecture impossible', eErr.message);
-    return;
-  }
-
-  const byPlatform = new Map((existing || []).map((row) => [row.platform, row]));
-
-  for (const net of extraPlatforms) {
-    const found = byPlatform.get(net);
-    if (found) {
-      if (found.status === 'publie' || found.manual_edited_at) continue;
-      const { error: uErr } = await db
-        .from('editorial_posts')
-        .update({ ...update, platform: net })
-        .eq('id', found.id)
-        .eq('owner_id', ownerId);
-      if (uErr) console.warn('syncSiblingPlatforms : mise à jour impossible', net, uErr.message);
-    } else {
-      const { error: iErr } = await db
-        .from('editorial_posts')
-        .upsert([{
-          owner_id: ownerId,
-          post_date: original.post_date,
-          week_num: weekNumOf(original.post_date),
-          day_index: dayIndexOf(original.post_date),
-          format: original.format,
-          platform: net,
-          publish_time: original.publish_time || '18:00',
-          status: 'brouillon',
-          is_adhoc: false,
-          ...update,
-        }], {
-          onConflict: 'owner_id,post_date,format,platform',
-          ignoreDuplicates: false,
-        });
-      if (iErr) console.warn('syncSiblingPlatforms : upsert impossible', net, iErr.message);
-    }
-  }
-}
-
 async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadline }) {
   const formats = kind === 'heavy' ? HEAVY_FORMATS : LIGHT_FORMATS;
 
@@ -473,7 +421,6 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
     days: new Set(batch.map((p) => dayIndexOf(p.post_date))),
   });
 
-  const refsByPostId = new Map();
   const payloadPosts = batch.map((p) => {
     const references = referencesFor(
       template,
@@ -481,7 +428,6 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
       p.format,
       occurrence.get(p.id) ?? 0
     );
-    if (references) refsByPostId.set(p.id, references);
     const plateformesCibles = targetPlatformsFor(p, references, null);
     return {
       id: p.id,
@@ -568,9 +514,6 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
       console.error('planJob : publication non mise à jour', row.id, uErr.message);
       continue;
     }
-
-    const targets = targetPlatformsFor(original, refsByPostId.get(original.id), row.platforms);
-    await syncSiblingPlatforms(db, ownerId, original, update, targets);
 
     generated += 1;
   }
