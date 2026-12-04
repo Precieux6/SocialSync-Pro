@@ -16,14 +16,14 @@ import { useAuth } from '../../context/AuthContext';
 const PLATFORMS = [
   { id: 'instagram', label: 'Instagram' },
   { id: 'facebook', label: 'Facebook' },
-  { id: 'youtube', label: 'YouTube' },
   { id: 'tiktok', label: 'TikTok' },
+  { id: 'youtube', label: 'YouTube' },
 ];
 
 const SUGGESTED_TAGS = ['@followers', '@everyone'];
 const MAX_TAGS = 30;
 const READ_ONLY_ROLE = 'Relecteur / Client';
-const WEEKLY_QUOTA_BYTES = 3 * 1024 * 1024 * 1024;
+const WEEKLY_QUOTA_BYTES = 5 * 1024 * 1024 * 1024; // 5 Go / 7 jours
 const ACCEPTED_IMAGE_TYPES = 'image/jpeg, image/jpg';
 
 const BRAND = {
@@ -279,6 +279,7 @@ export default function PostEditor({
   post,
   themeTitle,
   ownerTimezone,
+  lockedPlatform = null,
   onUpdated,
   onDeleted,
   onClose,
@@ -287,7 +288,7 @@ export default function PostEditor({
 }) {
   const { userRole } = useAuth();
   const [form, setForm] = useState(toForm(post));
-  const [platform, setPlatform] = useState(post.platform || 'instagram');
+  const [platform, setPlatform] = useState(lockedPlatform || post.platform || 'instagram');
   const [tagInput, setTagInput] = useState('');
   const [scheduleAt, setScheduleAt] = useState(() =>
     toLocalInputValue(new Date(Date.now() + 60 * 60 * 1000), ownerTimezone || 'Europe/Paris')
@@ -445,7 +446,7 @@ export default function PostEditor({
       fileName: file.name,
       sizeLabel: formatBytes(file.size),
       percent: 1,
-      stage: 'Vérification du quota 3 Go / 7 jours...',
+      stage: 'Vérification du quota 5 Go / 7 jours...',
       error: null,
     });
 
@@ -454,7 +455,7 @@ export default function PostEditor({
       if (qCheck?.quota) setQuota(qCheck.quota);
       if (qCheck && qCheck.allowed === false) {
         throw new Error(
-          `Quota hebdomadaire dépassé : il reste ${formatBytes(qCheck.quota?.remainingBytes)} sur 3 Go (7 jours).`
+          `Quota hebdomadaire dépassé : il reste ${formatBytes(qCheck.quota?.remainingBytes)} sur 5 Go (7 jours).`
         );
       }
 
@@ -755,13 +756,15 @@ export default function PostEditor({
           </h3>
           <p className="text-xs text-stone-500">Thème de la semaine : {themeTitle}</p>
         </div>
-        <button
-          onClick={onClose}
-          type="button"
-          className="text-xs font-bold text-stone-600 hover:text-stone-900 px-4 py-2 bg-[#F4EFE6] border border-[#E2D5C3] rounded-xl"
-        >
-          Fermer ✕
-        </button>
+        {onClose && (
+          <button
+            onClick={onClose}
+            type="button"
+            className="text-xs font-bold text-stone-600 hover:text-stone-900 px-4 py-2 bg-[#F4EFE6] border border-[#E2D5C3] rounded-xl"
+          >
+            Retour ✕
+          </button>
+        )}
       </div>
 
       {/* Bandeau de relecture */}
@@ -820,26 +823,32 @@ export default function PostEditor({
         </div>
       </section>
 
-      {/* Onglets horizontaux des réseaux sociaux */}
-      <div className="space-y-2">
-        <label className="block text-xs font-bold uppercase tracking-wider text-stone-600">Réseau social cible</label>
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-          {PLATFORMS.map((p) => (
-            <button
-              key={p.id}
-              type="button"
-              onClick={() => setPlatform(p.id)}
-              className={`py-2.5 px-3 rounded-xl text-xs font-bold transition-all border ${
-                platform === p.id
-                  ? 'bg-stone-900 text-amber-200 border-stone-900 shadow'
-                  : 'bg-[#F4EFE6] text-stone-700 border-[#E2D5C3] hover:bg-[#E8DFC9]'
-              }`}
-            >
-              {p.label}
-            </button>
-          ))}
+      {/* Réseau : onglets libres, ou réseau fixé par la section de la page jour */}
+      {lockedPlatform ? (
+        <p className="text-xs font-bold uppercase tracking-wider text-stone-600">
+          Réseau : {PLATFORMS.find((p) => p.id === lockedPlatform)?.label || lockedPlatform}
+        </p>
+      ) : (
+        <div className="space-y-2">
+          <label className="block text-xs font-bold uppercase tracking-wider text-stone-600">Réseau social cible</label>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            {PLATFORMS.map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => setPlatform(p.id)}
+                className={`py-2.5 px-3 rounded-xl text-xs font-bold transition-all border ${
+                  platform === p.id
+                    ? 'bg-stone-900 text-amber-200 border-stone-900 shadow'
+                    : 'bg-[#F4EFE6] text-stone-700 border-[#E2D5C3] hover:bg-[#E8DFC9]'
+                }`}
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
         </div>
-      </div>
+      )}
 
       {/* Brief */}
       <section className="space-y-2">
@@ -960,7 +969,7 @@ export default function PostEditor({
 
           {form.video_url ? (
             <div className="p-4 bg-white rounded-2xl border border-[#E2D5C3] space-y-4">
-              {/* Cadre de prévisualisation façon Meta Business Suite */}
+              {/* Cadre de prévisualisation */}
               <div className="flex flex-col items-center justify-center bg-stone-950/95 rounded-2xl p-4 border border-stone-800">
                 <div
                   className={`relative overflow-hidden rounded-xl bg-black shadow-xl ${
@@ -1018,7 +1027,6 @@ export default function PostEditor({
                 </button>
               </div>
 
-              {/* Bouton corbeille juste sous la vidéo */}
               {!readOnly && (
                 <div className="pt-2.5 border-t border-[#E2D5C3] flex items-center justify-between gap-2">
                   <span className="text-[11px] text-stone-500">
