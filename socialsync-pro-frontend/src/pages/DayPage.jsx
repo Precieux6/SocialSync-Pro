@@ -111,11 +111,11 @@ export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
         image_prompt: current.image_prompt || '',
         thumbnail_prompt: current.thumbnail_prompt || '',
       });
-      setDayPosts((list) => [...list, r.post]);
+      await load();
       setPlatform(targetNet);
-      setFocusId(r.post.id);
+      setFocusId(r.post?.id || null);
       const targetLabel = NETWORKS.find((n) => n.id === targetNet)?.label || targetNet;
-      notify(`Contenu dupliqué sur ${targetLabel}.`);
+      notify(`Contenu décliné sur ${targetLabel}.`);
     } catch (e) {
       notify(e.message);
     } finally {
