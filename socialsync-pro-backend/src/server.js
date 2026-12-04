@@ -36,28 +36,37 @@ app.set('trust proxy', 1);
 
 const cleanOrigin = (s) => String(s || '').trim().replace(/\/+$/, '');
 
-const allowedOrigins = [
+const DEFAULT_ORIGINS = [
+  'https://app.social-sync-pro.com',
+  'https://social-sync-pro.vercel.app',
+];
+
+const allowedOrigins = Array.from(new Set([
+  ...DEFAULT_ORIGINS.map(cleanOrigin),
   ...(process.env.CLIENT_URL || '').split(',').map(cleanOrigin).filter(Boolean),
   ...(process.env.APP_URL ? [cleanOrigin(process.env.APP_URL)] : []),
   ...(!IS_PROD ? ['http://localhost:3000', 'http://localhost:5173'] : []),
-];
+]));
 
 if (!IS_PROD) console.log('allowedOrigins :', allowedOrigins);
 
 app.use(helmet());
 
-app.use(cors({
+const corsOptions = {
   origin: (origin, callback) => {
-    if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
-    // Sans ce journal, une origine refusée ne laisse qu'une « erreur CORS » côté navigateur
+    const normalized = cleanOrigin(origin);
+    if (!origin || allowedOrigins.includes(normalized)) return callback(null, true);
     console.warn('CORS : origine refusée :', origin);
     return callback(null, false);
   },
-  methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
+  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization', 'X-Owner-Id', 'X-Cron-Secret'],
   credentials: true,
   optionsSuccessStatus: 204,
-}));
+};
+
+app.use(cors(corsOptions));
+app.options('*', cors(corsOptions));
 
 app.use(express.json({ limit: '200kb' }));
 app.use(express.urlencoded({ extended: true }));
@@ -121,8 +130,4 @@ app.use((req, res) => {
 app.use((err, req, res, next) => {
   console.error('Erreur serveur :', err);
   res.status(500).json({ success: false, error: 'Erreur interne.' });
-});
-
-app.listen(PORT, () => {
-  console.log(`Serveur SocialSync Pro en écoute sur le port ${PORT}`);
 });
