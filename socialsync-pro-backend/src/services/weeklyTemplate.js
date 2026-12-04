@@ -5,6 +5,7 @@ export const DAY_LABELS = ['Lundi', 'Mardi', 'Mercredi', 'Jeudi', 'Vendredi', 'S
 const MAX_SLOTS_PER_DAY = 10;
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const REFERENCE_KEYS = ['brief', 'image_prompt', 'thumbnail_prompt', 'caption_example', 'script_example', 'note'];
+const PLATFORMS = ['instagram', 'facebook', 'youtube', 'tiktok'];
 
 const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
 
@@ -20,7 +21,6 @@ const blankSlot = (format) => ({
   note: '',
 });
 
-// Ligne de base de données -> créneau
 const fromRow = (row) => ({
   format: row.format,
   publish_time: String(row.publish_time || '18:00').slice(0, 5),
@@ -33,8 +33,6 @@ const fromRow = (row) => ({
   note: row.note || '',
 });
 
-// Valide et nettoie les créneaux envoyés par l'interface.
-// Lève une erreur lisible au premier problème.
 export function normalizeSlots(input) {
   if (!Array.isArray(input)) throw new Error('Créneaux : liste attendue.');
   if (input.length > MAX_SLOTS_PER_DAY) {
@@ -66,7 +64,6 @@ export function normalizeSlots(input) {
   });
 }
 
-// Modèle effectif de l'espace : base si initialisé, sinon modèle par défaut (lecture seule)
 export async function loadTemplate(db, ownerId) {
   const [stateRes, slotsRes] = await Promise.all([
     db.from('weekly_template_state').select('owner_id').eq('owner_id', ownerId).maybeSingle(),
@@ -98,7 +95,6 @@ async function replaceDay(db, ownerId, day, slots) {
   if (error) throw new Error(`enregistrement du jour ${day} : ${error.message}`);
 }
 
-// Marque le modèle comme initialisé, pour qu'il soit lu à la place du modèle par défaut
 async function ensureTemplateState(db, ownerId) {
   const { error } = await db
     .from('weekly_template_state')
@@ -106,8 +102,6 @@ async function ensureTemplateState(db, ownerId) {
   if (error) throw new Error(`initialisation du modèle : ${error.message}`);
 }
 
-// Enregistre les mêmes créneaux sur un ou plusieurs jours.
-// Premier enregistrement : le modèle par défaut est d'abord écrit en base.
 export async function saveTemplateDays(db, ownerId, days, slots) {
   const current = await loadTemplate(db, ownerId);
   if (current.isDefault) {
@@ -117,7 +111,6 @@ export async function saveTemplateDays(db, ownerId, days, slots) {
   await ensureTemplateState(db, ownerId);
 }
 
-// Références d'un créneau, transmises à Claude
 export function referencesOf(slot) {
   if (!slot) return null;
   const out = {};
@@ -126,13 +119,11 @@ export function referencesOf(slot) {
   return Object.keys(out).length ? out : null;
 }
 
-// Références du n-ième créneau d'un format donné un jour donné
 export function referencesFor(template, dayIndex, format, occurrence = 0) {
   const matches = (template.days[dayIndex] || []).filter((s) => s.format === format);
   return referencesOf(matches[occurrence] || matches[0] || null);
 }
 
-// Une publication est modifiable par le modèle tant qu'aucun contenu n'a été rédigé, validé ou saisi à la main
 const isRewritable = (r) =>
   r.status === 'brouillon'
   && !r.ai_generated_at
@@ -140,7 +131,6 @@ const isRewritable = (r) =>
   && !r.manual_edited_at
   && !String(r.caption || '').trim();
 
-// Compare les publications d'une date au modèle du jour et renvoie les changements
 function planDay(ownerId, list, wanted, date, day) {
   const removeIds = [];
   const timeUpdates = [];
@@ -148,6 +138,8 @@ function planDay(ownerId, list, wanted, date, day) {
   const formats = new Set([...list.map((r) => r.format), ...wanted.map((s) => s.format)]);
 
   for (const format of formats) {
+    if (Array.isArray(FORMATS) && FORMATS.length && !FORMATS.includes(format)) continue;
+
     const want = wanted.filter((s) => s.format === format);
     const existing = list.filter((r) => r.format === format);
     const frozen = existing.filter((r) => !isRewritable(r));
@@ -167,25 +159,25 @@ function planDay(ownerId, list, wanted, date, day) {
 
     const covered = frozen.length + Math.min(open.length, slotsLeft);
     for (let i = covered; i < want.length; i++) {
-      inserts.push({
-        owner_id: ownerId,
-        post_date: date,
-        week_num: list[0].week_num,
-        day_index: day,
-        format,
-        platform: 'instagram',
-        publish_time: want[i].publish_time,
-        brief: want[i].brief || '',
-        status: 'brouillon',
-        is_adhoc: false,
-      });
+      for (const net of PLATFORMS) {
+        inserts.push({
+          owner_id: ownerId,
+          post_date: date,
+          week_num: list[0].week_num,
+          day_index: day,
+          format,
+          platform: net,
+          publish_time: want[i].publish_time,
+          brief: want[i].brief || '',
+          status: 'brouillon',
+          is_adhoc: false,
+        });
+      }
     }
   }
   return { removeIds, timeUpdates, inserts };
 }
 
-// Applique le modèle courant aux publications futures non rédigées des jours modifiés.
-// Les publications rédigées, validées ou modifiées à la main ne sont jamais touchées.
 export async function syncFutureFromTemplate(db, ownerId, days, todayIso) {
   const template = await loadTemplate(db, ownerId);
   const report = { added: 0, removed: 0, updated: 0 };
@@ -193,7 +185,7 @@ export async function syncFutureFromTemplate(db, ownerId, days, todayIso) {
   for (const day of days) {
     const { data: rows, error } = await db
       .from('editorial_posts')
-      .select('id, post_date, format, week_num, publish_time, status, caption, ai_generated_at, reviewed_at, manual_edited_at')
+      .select('id, post_date, format, platform, week_num, publish_time, status, caption, ai_generated_at, reviewed_at, manual_edited_at')
       .eq('owner_id', ownerId)
       .eq('day_index', day)
       .eq('is_adhoc', false)
