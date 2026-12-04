@@ -12,11 +12,8 @@ export const NETWORKS = [
   { id: 'tiktok', label: 'TikTok', icon: 'fa-brands fa-tiktok' },
 ];
 
-// Valeur de focusId quand le contenu n'existe pas sur le réseau choisi
 const NONE = 'none';
 
-// Deux publications désignent le même contenu sur deux réseaux :
-// un même short (même source et même vidéo), ou une publication sans source de même format.
 const sameContent = (a, b) =>
   a.source_post_id
     ? a.source_post_id === b.source_post_id && a.video_url === b.video_url
@@ -25,21 +22,24 @@ const sameContent = (a, b) =>
 export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
   const [date, setDate] = useState(route.date);
   const [platform, setPlatform] = useState(route.platform || 'instagram');
-  // focusId : publication affichée. null = premier contenu du réseau ce jour-là. NONE = aucun.
   const [focusId, setFocusId] = useState(route.id || null);
   const [dayPosts, setDayPosts] = useState([]);
   const [themes, setThemes] = useState({});
   const [ready, setReady] = useState(false);
+  const [loadError, setLoadError] = useState(null);
   const [busy, setBusy] = useState(false);
   const [format, setFormat] = useState('Photo');
 
   const load = useCallback(async () => {
+    setLoadError(null);
     try {
       const weekStart = startOfWeek(date);
       const r = await api.calendar.posts(weekStart, addDays(weekStart, 6));
       setDayPosts((r.posts || []).filter((p) => p.post_date === date));
       setThemes(r.themes || {});
     } catch (e) {
+      setLoadError(e.message);
+      setDayPosts([]);
       notify(e.message);
     } finally {
       setReady(true);
@@ -58,7 +58,6 @@ export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
   const netLabel = NETWORKS.find((n) => n.id === network)?.label || network;
   const theme = themes[startOfWeek(date)] || 'Thème à définir';
 
-  // Passe au même contenu sur un autre réseau ; sinon signale son absence
   const switchNetwork = (net) => {
     setPlatform(net);
     if (!current) {
@@ -66,7 +65,12 @@ export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
       return;
     }
     const sibling = dayPosts.find((p) => p.platform === net && sameContent(current, p));
-    setFocusId(sibling ? sibling.id : NONE);
+    if (sibling) {
+      setFocusId(sibling.id);
+      return;
+    }
+    const anyOnNet = dayPosts.find((p) => p.platform === net);
+    setFocusId(anyOnNet ? anyOnNet.id : NONE);
   };
 
   const moveDay = (delta) => {
@@ -81,7 +85,35 @@ export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
       const r = await api.calendar.createPost({ post_date: date, format, platform: network });
       setDayPosts((list) => [...list, r.post]);
       setFocusId(r.post.id);
-      notify('Publication ajoutée.');
+      notify(`Publication ajoutée sur ${netLabel}.`);
+    } catch (e) {
+      notify(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const cloneToNetwork = async (targetNet) => {
+    if (!current) return;
+    setBusy(true);
+    try {
+      const r = await api.calendar.createPost({
+        post_date: date,
+        format: current.format,
+        platform: targetNet,
+        brief: current.brief || '',
+        caption: current.caption || '',
+        script: current.script || '',
+        slides: Array.isArray(current.slides) ? current.slides : [],
+        tags: Array.isArray(current.tags) ? current.tags : [],
+        image_prompt: current.image_prompt || '',
+        thumbnail_prompt: current.thumbnail_prompt || '',
+      });
+      setDayPosts((list) => [...list, r.post]);
+      setPlatform(targetNet);
+      setFocusId(r.post.id);
+      const targetLabel = NETWORKS.find((n) => n.id === targetNet)?.label || targetNet;
+      notify(`Contenu dupliqué sur ${targetLabel}.`);
     } catch (e) {
       notify(e.message);
     } finally {
@@ -99,8 +131,23 @@ export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
 
   if (!ready) return <p className="text-xs text-stone-500">Chargement...</p>;
 
+  const otherNetworks = NETWORKS.filter((n) => n.id !== network);
+
   return (
     <div className="space-y-6 max-w-4xl">
+      {loadError && (
+        <div className="p-3 bg-red-50 border border-red-200 text-red-700 text-xs rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+          <span>Erreur de chargement : {loadError}</span>
+          <button
+            onClick={load}
+            type="button"
+            className="px-3 py-1.5 rounded-lg bg-white border border-red-200 text-red-700 font-bold shrink-0"
+          >
+            Réessayer
+          </button>
+        </div>
+      )}
+
       <div className="bg-[#FAF7F2] p-6 rounded-3xl border border-[#E2D5C3] space-y-5">
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div>
@@ -149,6 +196,24 @@ export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
             );
           })}
         </div>
+
+        {canEdit && current && (
+          <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-[#E2D5C3]">
+            <span className="text-[11px] text-stone-500 font-semibold">Décliner vers :</span>
+            {otherNetworks.map((n) => (
+              <button
+                key={n.id}
+                type="button"
+                disabled={busy}
+                onClick={() => cloneToNetwork(n.id)}
+                className="px-3 py-1.5 rounded-full bg-white hover:bg-[#F4EFE6] border border-[#E2D5C3] text-[11px] font-bold text-stone-800 disabled:opacity-50"
+              >
+                <i className={`${n.icon} mr-1`}></i>
+                {n.label}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
 
       {current ? (
@@ -168,7 +233,7 @@ export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
         <div className="bg-white border border-[#E2D5C3] rounded-3xl p-10 text-center space-y-4">
           <p className="text-sm text-stone-600">
             {focusId === NONE
-              ? `Ce contenu n'existe pas encore sur ${netLabel}.`
+              ? `Aucune fiche dédiée sur ${netLabel} pour cette date.`
               : `Aucune publication sur ${netLabel} pour cette date.`}
           </p>
           {canEdit && (
