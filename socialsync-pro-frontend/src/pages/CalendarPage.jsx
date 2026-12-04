@@ -2,7 +2,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../services/api';
 import { useAuth } from '../context/AuthContext';
-import PostEditor from '../components/calendar/PostEditor';
+import DayPage from './DayPage';
 import {
   MONTH_NAMES, addDays, buildMonthWeeks, buildWeek, dayMonth, shortDate, startOfWeek, todayIso,
 } from '../utils/calendarGrid';
@@ -39,6 +39,12 @@ const badgeOf = (post) => {
 const shiftMonthAnchor = (iso, delta) => {
   const d = new Date(`${iso}T00:00:00Z`);
   return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + delta, 1)).toISOString().slice(0, 10);
+};
+
+// Date ouverte dans l'adresse (#jour/AAAA-MM-JJ), ou null
+const dayFromHash = () => {
+  const m = /^#jour\/(\d{4}-\d{2}-\d{2})$/.exec(window.location.hash);
+  return m ? m[1] : null;
 };
 
 function AddPostModal({ date, onClose, onCreated, notify }) {
@@ -90,6 +96,9 @@ export default function CalendarPage({ notify }) {
   const today = todayIso();
   const todayRef = useRef(null);
 
+  // Date ouverte en page dédiée (null = calendrier)
+  const [openDay, setOpenDay] = useState(dayFromHash);
+
   // Propriétaire, Éditeur et Community Manager peuvent modifier les thèmes et rédiger
   const canEdit = Boolean(userRole) && userRole !== READ_ONLY_ROLE;
 
@@ -105,11 +114,17 @@ export default function CalendarPage({ notify }) {
   const [timezone, setTimezone] = useState('Europe/Paris');
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState(null);
-  const [selectedId, setSelectedId] = useState(null);
   const [editingWeek, setEditingWeek] = useState(null);
   const [draftTitle, setDraftTitle] = useState('');
   const [busyWeek, setBusyWeek] = useState(null);
   const [adding, setAdding] = useState(null);
+
+  // Suit l'adresse : bouton précédent, rechargement, lien direct vers un jour
+  useEffect(() => {
+    const onHash = () => setOpenDay(dayFromHash());
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -128,7 +143,6 @@ export default function CalendarPage({ notify }) {
   }, [from, to]);
 
   useEffect(() => {
-    setSelectedId(null);
     load();
   }, [load]);
 
@@ -146,14 +160,18 @@ export default function CalendarPage({ notify }) {
     return map;
   }, [posts]);
 
-  const selected = posts.find((p) => p.id === selectedId) || null;
-  const selectedTheme = selected ? themes[startOfWeek(selected.post_date)] || NO_THEME : '';
-
   const goPrev = () => setAnchor((a) => (mode === 'week' ? addDays(a, -7) : shiftMonthAnchor(a, -1)));
   const goNext = () => setAnchor((a) => (mode === 'week' ? addDays(a, 7) : shiftMonthAnchor(a, 1)));
   const goToday = () => {
     setAnchor(todayIso());
     setScrollToToday(true);
+  };
+
+  const openDayPage = (date) => {
+    window.location.hash = `jour/${date}`;
+  };
+  const closeDayPage = () => {
+    window.location.hash = '';
   };
 
   const titleLabel = mode === 'week'
@@ -212,21 +230,27 @@ export default function CalendarPage({ notify }) {
     }
   };
 
-  const onPostUpdated = (updated) => {
-    setPosts((list) => list.map((p) => (p.id === updated.id ? updated : p)));
-  };
-
-  const onPostDeleted = (id) => {
-    setPosts((list) => list.filter((p) => p.id !== id));
-    setSelectedId(null);
-  };
-
   const onPostCreated = async (post) => {
     setAdding(null);
     await load();
-    if (post?.id) setSelectedId(post.id);
+    if (post?.post_date) openDayPage(post.post_date);
     notify('Publication ajoutée.');
   };
+
+  // Page jour dédiée : remplace tout le calendrier
+  if (openDay) {
+    return (
+      <DayPage
+        key={openDay}
+        date={openDay}
+        notify={notify}
+        canEdit={canEdit}
+        timezone={timezone}
+        onBack={closeDayPage}
+        onNavigate={openDayPage}
+      />
+    );
+  }
 
   return (
     <div className="space-y-6">
@@ -234,7 +258,7 @@ export default function CalendarPage({ notify }) {
         <div>
           <h2 className="text-2xl font-serif font-bold text-stone-900">Calendrier éditorial</h2>
           <p className="text-xs text-stone-500 mt-1">
-            Cliquez sur une publication pour la rédiger. Le « + » ajoute une publication hors plan.
+            Cliquez sur une publication pour l'ouvrir sur sa page. Le « + » ajoute une publication hors plan.
           </p>
           <p className="text-xs font-bold text-gold-700 mt-2">Aujourd'hui : {shortDate(today)}</p>
         </div>
@@ -365,14 +389,15 @@ export default function CalendarPage({ notify }) {
                           return (
                             <button
                               key={post.id}
-                              onClick={() => setSelectedId(post.id)}
-                              className={`w-full text-left rounded-lg border p-1.5 transition-all ${
-                                selectedId === post.id ? 'border-gold-500 bg-white shadow' : 'border-[#E2D5C3] bg-[#FAF7F2] hover:border-gold-500'
-                              }`}
+                              onClick={() => openDayPage(post.post_date)}
+                              className="w-full text-left rounded-lg border border-[#E2D5C3] bg-[#FAF7F2] hover:border-gold-500 p-1.5 transition-all"
                             >
                               <span className="text-[10px] font-bold text-stone-800 block leading-tight">
                                 {post.format}{post.is_adhoc ? ' · hors plan' : ''}
                               </span>
+                              {post.platform && (
+                                <span className="block text-[9px] font-bold text-stone-500 capitalize">{post.platform}</span>
+                              )}
                               <span className={`inline-block mt-0.5 text-[9px] font-bold px-1.5 py-0.5 rounded-full border ${badge.style}`}>
                                 {badge.label}
                               </span>
@@ -395,24 +420,6 @@ export default function CalendarPage({ notify }) {
           })}
         </div>
       </div>
-
-      {selected && (
-        <div className="fixed inset-0 z-50 bg-stone-900/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
-          <div className="w-full max-w-2xl max-h-[90vh] overflow-y-auto">
-            <PostEditor
-              key={selected.id}
-              post={selected}
-              themeTitle={selectedTheme}
-              ownerTimezone={timezone}
-              onUpdated={onPostUpdated}
-              onDeleted={onPostDeleted}
-              onClose={() => setSelectedId(null)}
-              onRefresh={load}
-              notify={notify}
-            />
-          </div>
-        </div>
-      )}
 
       {adding && (
         <AddPostModal
