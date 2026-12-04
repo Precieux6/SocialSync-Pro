@@ -1,11 +1,11 @@
 // socialsync-pro-backend/src/services/weeklyTemplate.js
 import { DEFAULT_TEMPLATE, FORMATS } from '../config/formats.js';
+import { isoWeekNumber, startOfWeek } from './calendarBlocks.js';
 
 export const DAY_LABELS = ['Lundi', 'Mardi', 'Mercredi', 'Jeudi', 'Vendredi', 'Samedi', 'Dimanche'];
 const MAX_SLOTS_PER_DAY = 10;
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const REFERENCE_KEYS = ['brief', 'image_prompt', 'thumbnail_prompt', 'caption_example', 'script_example', 'note'];
-const PLATFORMS = ['instagram', 'facebook', 'youtube', 'tiktok'];
 
 const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
 
@@ -135,15 +135,32 @@ function planDay(ownerId, list, wanted, date, day) {
   const removeIds = [];
   const timeUpdates = [];
   const inserts = [];
-  const formats = new Set([...list.map((r) => r.format), ...wanted.map((s) => s.format)]);
 
-  for (const format of formats) {
+  const wantedByFormat = new Map();
+  for (const slot of wanted) {
+    if (!wantedByFormat.has(slot.format)) wantedByFormat.set(slot.format, []);
+    wantedByFormat.get(slot.format).push(slot);
+  }
+
+  const allFormats = new Set([...list.map((r) => r.format), ...wantedByFormat.keys()]);
+
+  for (const format of allFormats) {
     if (Array.isArray(FORMATS) && FORMATS.length && !FORMATS.includes(format)) continue;
 
-    const want = wanted.filter((s) => s.format === format);
+    const want = wantedByFormat.get(format) || [];
     const existing = list.filter((r) => r.format === format);
-    const frozen = existing.filter((r) => !isRewritable(r));
-    const open = existing.filter(isRewritable);
+
+    if (want.length === 0) {
+      for (const row of existing) {
+        if (row.status !== 'publie' && row.status !== 'programme') {
+          removeIds.push(row.id);
+        }
+      }
+      continue;
+    }
+
+    const frozen = existing.filter((r) => !isRewritable(r) || r.status === 'programme' || r.status === 'publie');
+    const open = existing.filter((r) => isRewritable(r) && r.status !== 'programme' && r.status !== 'publie');
     const slotsLeft = Math.max(0, want.length - frozen.length);
 
     open.forEach((row, i) => {
@@ -159,28 +176,28 @@ function planDay(ownerId, list, wanted, date, day) {
 
     const covered = frozen.length + Math.min(open.length, slotsLeft);
     for (let i = covered; i < want.length; i++) {
-      for (const net of PLATFORMS) {
-        inserts.push({
-          owner_id: ownerId,
-          post_date: date,
-          week_num: list[0].week_num,
-          day_index: day,
-          format,
-          platform: net,
-          publish_time: want[i].publish_time,
-          brief: want[i].brief || '',
-          status: 'brouillon',
-          is_adhoc: false,
-        });
-      }
+      inserts.push({
+        owner_id: ownerId,
+        post_date: date,
+        week_num: list[0]?.week_num ?? isoWeekNumber(date),
+        day_index: day,
+        format,
+        platform: 'instagram',
+        publish_time: want[i].publish_time,
+        brief: want[i].brief || '',
+        status: 'brouillon',
+        is_adhoc: false,
+      });
     }
   }
+
   return { removeIds, timeUpdates, inserts };
 }
 
 export async function syncFutureFromTemplate(db, ownerId, days, todayIso) {
   const template = await loadTemplate(db, ownerId);
   const report = { added: 0, removed: 0, updated: 0 };
+  const fromDate = startOfWeek(todayIso);
 
   for (const day of days) {
     const { data: rows, error } = await db
@@ -189,7 +206,7 @@ export async function syncFutureFromTemplate(db, ownerId, days, todayIso) {
       .eq('owner_id', ownerId)
       .eq('day_index', day)
       .eq('is_adhoc', false)
-      .gt('post_date', todayIso)
+      .gte('post_date', fromDate)
       .order('post_date', { ascending: true });
     if (error) throw new Error(error.message);
 
