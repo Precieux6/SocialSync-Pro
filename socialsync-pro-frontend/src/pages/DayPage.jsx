@@ -57,11 +57,13 @@ export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
   const network = current ? current.platform : platform;
   const netLabel = NETWORKS.find((n) => n.id === network)?.label || network;
   const theme = themes[startOfWeek(date)] || 'Thème à définir';
+  const postsForNetwork = dayPosts.filter((p) => p.platform === network);
 
   const switchNetwork = (net) => {
     setPlatform(net);
     if (!current) {
-      setFocusId(null);
+      const firstOnNet = dayPosts.find((p) => p.platform === net);
+      setFocusId(firstOnNet ? firstOnNet.id : null);
       return;
     }
     const sibling = dayPosts.find((p) => p.platform === net && sameContent(current, p));
@@ -196,6 +198,29 @@ export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
             );
           })}
         </div>
+
+        {postsForNetwork.length > 1 && (
+          <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-[#E2D5C3]">
+            <span className="text-[11px] text-stone-500 font-semibold">Publications du jour sur {netLabel} :</span>
+            {postsForNetwork.map((item, idx) => {
+              const selected = current?.id === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setFocusId(item.id)}
+                  className={`px-3 py-1.5 rounded-full text-[11px] font-bold border transition-all ${
+                    selected
+                      ? 'bg-stone-900 text-amber-200 border-stone-900'
+                      : 'bg-white text-stone-700 border-[#E2D5C3] hover:bg-[#F4EFE6]'
+                  }`}
+                >
+                  #{idx + 1} · {item.format}
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {canEdit && current && (
           <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-[#E2D5C3]">
