@@ -193,17 +193,6 @@ async function markPostsFailed(db, ownerId, ids, message) {
   if (error) console.error('markPostsFailed :', error.message);
 }
 
-// Efface l'erreur précédente d'une publication dès qu'elle est rédigée avec succès
-async function clearPostError(db, ownerId, ids) {
-  if (!ids.length) return;
-  const { error } = await db
-    .from('editorial_posts')
-    .update({ gen_error: null, gen_error_at: null })
-    .in('id', ids)
-    .eq('owner_id', ownerId);
-  if (error) console.error('clearPostError :', error.message);
-}
-
 function parseJson(text) {
   const cleaned = String(text).replace(/```json|```/g, '').trim();
   const start = cleaned.indexOf('{');
@@ -438,6 +427,7 @@ function occurrencesOf(rows) {
 }
 
 async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadline }) {
+  const startedAt = Date.now();
   const formats = kind === 'heavy' ? HEAVY_FORMATS : LIGHT_FORMATS;
 
   const { data: rows, error } = await db
@@ -458,7 +448,7 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
   const todo = (rows || []).filter(
     (p) => p.status !== 'publie' && !p.ai_generated_at && !p.caption?.trim()
   );
-  if (!todo.length) return { weekStart, kind, requested: 0, generated: 0, current: [] };
+  if (!todo.length) return { weekStart, kind, requested: 0, generated: 0, current: [], durationMs: 0 };
 
   const theme = await loadTheme(db, ownerId, weekStart);
   const dayThemes = await loadDayThemes(db, ownerId, weekStart);
@@ -505,7 +495,6 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
       deadline,
     });
   } catch (err) {
-    // Toute la publication du lot est marquée en erreur, avec le motif exact
     await markPostsFailed(db, ownerId, batchIds, err.message);
     throw err;
   }
@@ -525,6 +514,10 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
   const answered = new Set();
   let generated = 0;
 
+  // Durée de l'appel, répartie entre les publications du lot (une seule en mode heavy, jusqu'à MAX_LIGHT_PER_CALL en mode light)
+  const elapsed = Date.now() - startedAt;
+  const perPost = Math.round(elapsed / Math.max(1, batch.length));
+
   for (const row of plan.posts) {
     const original = allowed.get(row?.id);
     if (!original) continue;
@@ -536,7 +529,6 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
       continue;
     }
 
-    // Le call-to-action est ajouté après génération, texte exact, jamais rédigé par Claude
     const caption = withCta(body, pickCta(ctas, row.cta_id));
 
     const tags = Array.isArray(row.tags)
@@ -551,11 +543,9 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
       ? row.slides.map((s) => clean(s, SLIDE_MAX)).filter(Boolean).slice(0, SLIDES_MAX)
       : [];
 
-    // Un champ saisi à la main est conservé tel quel ; le reste est remplacé par la génération
     const keep = (field, value) =>
       original.manual_edited_at && String(original[field] || '').trim() ? original[field] : value;
 
-    // Un brief saisi par l'utilisateur est toujours conservé
     const briefKept = original.brief?.trim() ? original.brief : clean(row.brief, 5000);
 
     const now = new Date().toISOString();
@@ -572,6 +562,7 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
       updated_at: now,
       gen_error: null,
       gen_error_at: null,
+      gen_duration_ms: perPost,
     };
     if (!SCRIPT_FORMATS.includes(original.format)) {
       update.script = keep('script', clean(row.script, SCRIPT_MAX));
@@ -592,7 +583,6 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
     generated += 1;
   }
 
-  // Publications du lot que Claude n'a pas renvoyées : signalées pour reprise
   const missing = batchIds.filter((id) => !answered.has(id));
   await markPostsFailed(db, ownerId, missing, 'Absente de la réponse de Claude : relancer la rédaction.');
 
@@ -603,10 +593,12 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
     generated,
     current: batch.map((p) => ({ date: p.post_date, format: p.format })),
     failed: batchIds.length - generated,
+    durationMs: elapsed,
   };
 }
 
 async function scriptJob({ db, ownerId, apiKey, reference, post, deadline, maxParts = Infinity }) {
+  const startedAt = Date.now();
   const parts = LONG_SCRIPT_PARTS[post.format];
   const weekStart = startOfWeek(post.post_date);
 
@@ -658,24 +650,33 @@ async function scriptJob({ db, ownerId, apiKey, reference, post, deadline, maxPa
     }
   }
 
+  const durationMs = Date.now() - startedAt;
+
   if (texts.length < parts) {
-    return { weekStart, kind: 'script', requested: 1, generated: 1, partial: true, current: [{ date: post.post_date, format: post.format }] };
+    return { weekStart, kind: 'script', requested: 1, generated: 1, partial: true, durationMs, current: [{ date: post.post_date, format: post.format }] };
   }
 
   const script = clean(texts.join('\n\n'), SCRIPT_MAX);
   if (!script) {
     await markPostsFailed(db, ownerId, [post.id], 'Script vide après assemblage.');
-    return { weekStart, kind: 'script', requested: 1, generated: 0, current: [] };
+    return { weekStart, kind: 'script', requested: 1, generated: 0, durationMs, current: [] };
   }
 
   const { error } = await db
     .from('editorial_posts')
-    .update({ script, script_parts: [], gen_error: null, gen_error_at: null, updated_at: new Date().toISOString() })
+    .update({
+      script,
+      script_parts: [],
+      gen_error: null,
+      gen_error_at: null,
+      gen_duration_ms: durationMs,
+      updated_at: new Date().toISOString(),
+    })
     .eq('id', post.id)
     .eq('owner_id', ownerId)
     .neq('status', 'publie');
   if (error) throw new Error(`enregistrement du script : ${error.message}`);
-  return { weekStart, kind: 'script', requested: 1, generated: 1, current: [{ date: post.post_date, format: post.format }] };
+  return { weekStart, kind: 'script', requested: 1, generated: 1, durationMs, current: [{ date: post.post_date, format: post.format }] };
 }
 
 async function dueJobs(db, ownerId, today) {
@@ -742,10 +743,10 @@ export async function runWeekStep({ db, ownerId, apiKey, reference, weekStart, b
   await ensureRange(db, ownerId, weekStart, addDays(weekStart, 6));
 
   const next = await nextWeekJob(db, ownerId, weekStart);
-  if (!next) return { weekStart, done: true, requested: 0, generated: 0, current: [] };
+  if (!next) return { weekStart, done: true, requested: 0, generated: 0, current: [], durationMs: 0 };
 
   if (budgetMs < MIN_STEP_START_MS) {
-    return { weekStart, done: false, kind: next.kind, requested: 0, generated: 0, skipped: 'budget', current: [] };
+    return { weekStart, done: false, kind: next.kind, requested: 0, generated: 0, skipped: 'budget', current: [], durationMs: 0 };
   }
 
   const deadline = Date.now() + budgetMs;
@@ -768,12 +769,13 @@ export async function runWeekStep({ db, ownerId, apiKey, reference, weekStart, b
       generated: r.generated,
       failed: r.failed ?? 0,
       partial: Boolean(r.partial),
+      durationMs: r.durationMs ?? 0,
       current: r.current
         || (next.kind === 'script' ? [{ date: next.post.post_date, format: next.post.format }] : []),
     };
   } catch (err) {
     if (err instanceof BudgetExceeded) {
-      return { weekStart, done: false, kind: next.kind, requested: 1, generated: 0, partial: true, current: [] };
+      return { weekStart, done: false, kind: next.kind, requested: 1, generated: 0, partial: true, durationMs: 0, current: [] };
     }
     throw wrapStepError(next.kind, err);
   }
