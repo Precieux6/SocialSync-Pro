@@ -291,6 +291,8 @@ export const api = {
     generateNow: () => request('/ai/generate-now', { method: 'POST' }),
     generateWeek: (weekStart) =>
       request('/ai/generate-week', { method: 'POST', body: { weekStart } }),
+    status: (weekStart) => request(`/ai/status?weekStart=${encodeURIComponent(weekStart)}`),
+    checkKey: () => request('/ai/check-key', { method: 'POST' }),
   },
 
   ctas: {
