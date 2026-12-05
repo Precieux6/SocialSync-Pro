@@ -55,6 +55,15 @@ async function loadSpaceAiConfig(req) {
   return { apiKey, reference };
 }
 
+// Moyenne des durées de rédaction par publication, à partir des publications déjà rédigées de la semaine
+function averageDuration(rows) {
+  const durations = rows
+    .map((r) => r.gen_duration_ms)
+    .filter((d) => Number.isFinite(d) && d > 0);
+  if (!durations.length) return null;
+  return Math.round(durations.reduce((a, b) => a + b, 0) / durations.length);
+}
+
 // POST /api/ai/generate-caption
 router.post('/generate-caption', async (req, res) => {
   const title = clean(req.body?.title, 300);
@@ -110,8 +119,9 @@ router.post('/generate-prompt', (req, res) => {
   });
 });
 
-// GET /api/ai/status?weekStart=AAAA-MM-JJ : progression détaillée de la rédaction d'une semaine.
-// Lecture seule, aucun appel à Anthropic. Sert au suivi jour par jour dans l'interface.
+// GET /api/ai/status?weekStart=AAAA-MM-JJ : progression de la rédaction d'une semaine.
+// Lecture seule, aucun appel à Anthropic. Renvoie aussi la publication en cours, la durée moyenne
+// et une estimation du temps restant (calculée à partir des publications déjà rédigées).
 router.get('/status', requireRole(...WRITE_ROLES), async (req, res) => {
   const weekStart = String(req.query?.weekStart || '');
   if (!isWeekStart(weekStart)) {
@@ -141,18 +151,26 @@ router.get('/status', requireRole(...WRITE_ROLES), async (req, res) => {
       .rpc('ai_week_progress', { p_owner: req.ownerId, p_week: weekStart });
     if (pErr) throw new Error(pErr.message);
 
-    const { data: failed, error: fErr } = await req.db
+    // Publications de la semaine (réseau principal) : base du temps moyen et de la publication en cours
+    const { data: weekRows, error: wErr } = await req.db
       .from('editorial_posts')
-      .select('id, post_date, format, gen_error, gen_error_at')
+      .select('id, post_date, format, status, caption, ai_generated_at, gen_error, gen_error_at, gen_duration_ms, updated_at')
       .eq('owner_id', req.ownerId)
       .eq('is_adhoc', false)
       .eq('platform', 'instagram')
-      .not('gen_error', 'is', null)
+      .neq('status', 'publie')
       .gte('post_date', weekStart)
-      .lte('post_date', endOfWeek(weekStart))
-      .order('gen_error_at', { ascending: false })
-      .limit(20);
-    if (fErr) throw new Error(fErr.message);
+      .lte('post_date', endOfWeek(weekStart));
+    if (wErr) throw new Error(wErr.message);
+
+    const rows = weekRows || [];
+    const isReady = (r) => Boolean(r.ai_generated_at) || Boolean(String(r.caption || '').trim());
+    const isFailed = (r) => Boolean(r.gen_error) && !isReady(r);
+
+    const failed = rows
+      .filter(isFailed)
+      .sort((a, b) => String(b.gen_error_at).localeCompare(String(a.gen_error_at)))
+      .slice(0, 20);
 
     const days = (progress || []).map((d) => ({
       date: d.post_date,
@@ -163,9 +181,19 @@ router.get('/status', requireRole(...WRITE_ROLES), async (req, res) => {
     const total = days.reduce((acc, d) => acc + d.total, 0);
     const ready = days.reduce((acc, d) => acc + d.ready, 0);
     const failedCount = days.reduce((acc, d) => acc + d.failed, 0);
+    const remaining = Math.max(0, total - ready - failedCount);
 
     const inProgress = Boolean(theme?.gen_requested_at)
       && (!theme.gen_done_at || new Date(theme.gen_done_at) < new Date(theme.gen_requested_at));
+
+    // Temps restant estimé : moyenne des publications déjà rédigées × restant. Null tant qu'il n'y a pas de mesure.
+    const avgMs = averageDuration(rows.filter(isReady));
+    const etaMs = avgMs !== null && remaining > 0 ? avgMs * remaining : null;
+
+    // Dernière publication rédigée (contenu le plus récent) : pour l'affichage « dernier rédigé »
+    const lastDone = rows
+      .filter(isReady)
+      .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))[0];
 
     res.json({
       success: true,
@@ -180,11 +208,20 @@ router.get('/status', requireRole(...WRITE_ROLES), async (req, res) => {
       summary: {
         total,
         ready,
-        remaining: Math.max(0, total - ready - failedCount),
+        remaining,
         failed: failedCount,
+        percent: total > 0 ? Math.round((ready / total) * 1000) / 10 : 0,
       },
+      timing: {
+        averageMs: avgMs,
+        etaMs,
+        estimateReady: avgMs !== null,
+      },
+      lastDone: lastDone
+        ? { date: lastDone.post_date, format: lastDone.format, at: lastDone.updated_at }
+        : null,
       days,
-      failedPosts: (failed || []).map((f) => ({
+      failedPosts: failed.map((f) => ({
         id: f.id,
         date: f.post_date,
         format: f.format,
@@ -226,8 +263,7 @@ router.post('/check-key', requireRole(...WRITE_ROLES), async (req, res) => {
 });
 
 // POST /api/ai/generate-week : une étape de rédaction pour la semaine commençant le lundi weekStart.
-// Appelée en boucle par l'interface. Une étape = une publication ou une partie de script.
-// La réponse indique la publication traitée (current) et l'erreur éventuelle, sans la masquer.
+// Renvoie la publication traitée (current), sa durée (durationMs) et les échecs de l'étape (failed).
 router.post('/generate-week', requireRole(...WRITE_ROLES), async (req, res) => {
   const weekStart = String(req.body?.weekStart || '');
   if (!isWeekStart(weekStart)) {
