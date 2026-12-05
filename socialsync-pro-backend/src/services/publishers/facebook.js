@@ -1,12 +1,13 @@
 // socialsync-pro-backend/src/services/publishers/facebook.js
-// Publication sur une Page Facebook (Graph API). Formats : Photo, Carrousel, Vidéo courte.
+// Publication sur une Page Facebook (Graph API).
+// Formats : Photo, Carrousel (images), Vidéo courte et Vidéo long format (vidéos).
 // Les autres formats ne sont pas publiés par cette voie et renvoient une erreur explicite.
 const GRAPH_VERSION = process.env.META_GRAPH_VERSION || 'v21.0';
 const GRAPH = `https://graph.facebook.com/${GRAPH_VERSION}`;
 
 const IMAGE_FORMATS = ['Photo'];
 const CAROUSEL_FORMATS = ['Carrousel'];
-const VIDEO_FORMATS = ['Vidéo courte'];
+const VIDEO_FORMATS = ['Vidéo courte', 'Vidéo long format'];
 const CAPTION_MAX = 63_206;      // limite Facebook
 const REQUEST_TIMEOUT_MS = 30_000;
 const HTTPS_RE = /^https:\/\//;
@@ -77,6 +78,8 @@ export async function publishFacebook(post, { pageId, pageToken } = {}) {
     if (!post.video_url || !HTTPS_RE.test(post.video_url)) {
       throw new FacebookError('aucune vidéo associée (URL https requise).');
     }
+    // Facebook récupère le fichier à partir de file_url : la publication peut rester
+    // « en traitement » quelques minutes après la réponse.
     published = await graph('POST', `${pageId}/videos`, {
       token,
       params: { file_url: post.video_url, description: message },
