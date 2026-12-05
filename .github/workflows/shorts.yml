@@ -1,9 +1,15 @@
+# .github/workflows/shorts.yml
 name: shorts-from-long-video
 
 on:
   schedule:
     - cron: '0 5,6 * * 1,2'   # lundi et mardi, 5 h et 6 h UTC : le script ne garde que 7 h à Paris
   workflow_dispatch:
+    inputs:
+      target_date:
+        description: 'Lundi de la semaine à traiter (AAAA-MM-JJ). Vide = semaine courante.'
+        required: false
+        default: ''
 
 jobs:
   shorts:
@@ -16,6 +22,14 @@ jobs:
         with:
           node-version: 22
 
+      - name: Vérifier ffmpeg
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1; then
+            echo "::error::ffmpeg est absent du runner."
+            exit 1
+          fi
+          ffmpeg -version | head -n 1
+
       - name: Installer les dépendances du backend
         working-directory: socialsync-pro-backend
         run: npm ci
@@ -27,8 +41,10 @@ jobs:
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           ENCRYPTION_KEY: ${{ secrets.ENCRYPTION_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
           CLAUDE_MODEL: ${{ secrets.CLAUDE_MODEL }}
           SHORT_PUBLISH_TIME: '18:00'
+          SHORTS_TARGET_DATE: ${{ github.event.inputs.target_date }}
           R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_CLIPS_BUCKET: ${{ secrets.R2_CLIPS_BUCKET }}
