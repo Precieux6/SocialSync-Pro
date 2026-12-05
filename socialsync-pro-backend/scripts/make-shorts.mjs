@@ -47,13 +47,9 @@ for (const key of REQUIRED) {
   }
 }
 
-// Garde-fou : le domaine public ne doit pas pointer vers le bucket des sources
 if (process.env.R2_CLIPS_BUCKET === process.env.R2_BUCKET) {
   console.error('R2_CLIPS_BUCKET ne doit pas être le bucket des sources privées (R2_BUCKET).');
   process.exit(1);
-}
-if (/\/$/.test(process.env.R2_PUBLIC_BASE)) {
-  console.warn('R2_PUBLIC_BASE se termine par « / » : la barre finale sera retirée.');
 }
 
 // Le cron se déclenche à 5 h et 6 h UTC : seule l'exécution de 7 h à Paris est traitée
@@ -200,7 +196,6 @@ async function cutClip(src, seg, outPath, srtPath) {
   ]);
 }
 
-// Image au milieu du clip, pour la relecture par Claude
 async function middleFrame(clipPath, duration, outPath) {
   await run('ffmpeg', ['-y', '-ss', String(duration / 2), '-i', clipPath, '-frames:v', '1', '-q:v', '4', outPath]);
   return fs.readFileSync(outPath).toString('base64');
@@ -270,24 +265,58 @@ async function uploadClip(ownerId, localPath) {
   return `${process.env.R2_PUBLIC_BASE.replace(/\/+$/, '')}/${key}`;
 }
 
+// ---------- Étape 5 : enregistrement des shorts sans conflit ----------
+
+// Une ligne par réseau. Un créneau vide du modèle hebdomadaire est remplacé ;
+// un créneau déjà rédigé ou modifié à la main est conservé et signalé.
+async function saveShortRow(row, sourcePostId) {
+  const { data: found, error: fErr } = await db
+    .from('editorial_posts')
+    .select('id, caption, status, manual_edited_at, ai_generated_at, source_post_id')
+    .eq('owner_id', row.owner_id)
+    .eq('post_date', row.post_date)
+    .eq('format', SHORT_FORMAT)
+    .eq('platform', row.platform)
+    .eq('is_adhoc', false)
+    .limit(1);
+  if (fErr) throw new Error(`lecture des publications : ${fErr.message}`);
+  const existing = found?.[0];
+
+  // Déjà créé par une exécution précédente (reprise après échec partiel)
+  if (existing?.source_post_id === sourcePostId) return 'deja';
+
+  if (existing) {
+    const occupied = String(existing.caption || '').trim()
+      || existing.manual_edited_at
+      || existing.ai_generated_at
+      || existing.status !== 'brouillon';
+    if (occupied) return 'conflit';
+
+    const { error } = await db.from('editorial_posts').update(row).eq('id', existing.id);
+    if (error) throw new Error(`remplacement de la publication : ${error.message}`);
+    return 'remplace';
+  }
+
+  const { error } = await db.from('editorial_posts').insert([row]);
+  if (error) throw new Error(`création des publications : ${error.message}`);
+  return 'cree';
+}
+
 // ---------- Traitement d'une publication longue ----------
 
 async function processLongPost(post, apiKey, reference) {
   const weekStart = startOfWeek(post.post_date);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shorts-'));
   const src = path.join(dir, 'source.mp4');
+  const report = { cree: 0, remplace: 0, deja: 0, conflit: 0 };
 
   try {
-    // Téléchargement de la source depuis le bucket privé
     const m = /^r2:\/\/([^/]+)\/(.+)$/.exec(post.video_url || '');
     if (!m) throw new Error('vidéo non stockée sur R2 (r2:// attendu)');
     const obj = await r2.send(new GetObjectCommand({ Bucket: m[1], Key: m[2] }));
     await pipeline(obj.Body, fs.createWriteStream(src));
 
-    // Analyse Gemini
     const segments = await analyzeWithGemini(src, clip(post.script, MAX_SCRIPT_CHARS));
-
-    const rows = [];
     const now = new Date().toISOString();
 
     for (let i = 0; i < SLOTS.length; i++) {
@@ -300,7 +329,6 @@ async function processLongPost(post, apiKey, reference) {
       const frameB64 = await middleFrame(outPath, duration, path.join(dir, `${SLOTS[i].name}.jpg`));
       const transcript = (seg.subtitles || []).map((s) => s.text).join(' ');
 
-      // Claude relit l'image et rédige les légendes
       const { coverOk, note, captions } = await writeCaptions({
         apiKey, reference, hook: seg.hook, transcript, frameB64,
       });
@@ -308,14 +336,13 @@ async function processLongPost(post, apiKey, reference) {
       const url = await uploadClip(post.owner_id, outPath);
       const date = addDays(weekStart, SLOTS[i].offset);
 
-      // Mention à vérifier si Claude signale un problème d'image
       const briefBase = clip(seg.hook, 2000);
       const brief = !coverOk || note
         ? `${briefBase}\n⚠ À vérifier : ${note || "image d'aperçu à contrôler"}`
         : briefBase;
 
       for (const platform of NETWORKS) {
-        rows.push({
+        const row = {
           owner_id: post.owner_id,
           user_id: post.owner_id,
           post_date: date,
@@ -335,12 +362,14 @@ async function processLongPost(post, apiKey, reference) {
           is_adhoc: false,
           ai_generated_at: now,
           reviewed_at: null,
-        });
+        };
+        const result = await saveShortRow(row, post.id);
+        report[result] += 1;
+        if (result === 'conflit') {
+          console.warn(`  Conflit ignoré : ${platform} le ${date} contient déjà un contenu rédigé.`);
+        }
       }
     }
-
-    const { error: insErr } = await db.from('editorial_posts').insert(rows);
-    if (insErr) throw new Error(`création des publications : ${insErr.message}`);
 
     const { error: doneErr } = await db
       .from('editorial_posts')
@@ -348,7 +377,7 @@ async function processLongPost(post, apiKey, reference) {
       .eq('id', post.id);
     if (doneErr) throw new Error(`marquage de la source : ${doneErr.message}`);
 
-    return rows.length;
+    return report;
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -362,19 +391,36 @@ async function main() {
 
   const { data: posts, error } = await db
     .from('editorial_posts')
-    .select('id, owner_id, post_date, week_num, video_url, script')
+    .select('id, owner_id, post_date, video_url, script, platform')
     .eq('format', LONG_FORMAT)
     .eq('is_adhoc', false)
     .eq('post_date', monday)
     .is('shorts_done_at', null)
-    .not('video_url', 'is', null);
+    .not('video_url', 'is', null)
+    .order('platform', { ascending: true });
   if (error) throw new Error(`lecture des publications : ${error.message}`);
 
-  console.log(`Vidéos à traiter : ${posts?.length ?? 0}`);
-  const summary = { processed: 0, created: 0, errors: 0 };
+  // Une même vidéo peut figurer sur plusieurs lignes (un par réseau) : on ne la découpe qu'une fois
+  const byVideo = new Map();
+  const duplicateIds = [];
+  for (const p of posts || []) {
+    if (byVideo.has(p.video_url)) duplicateIds.push(p.id);
+    else byVideo.set(p.video_url, p);
+  }
+  if (duplicateIds.length) {
+    const { error: dErr } = await db
+      .from('editorial_posts')
+      .update({ shorts_done_at: new Date().toISOString() })
+      .in('id', duplicateIds);
+    if (dErr) console.warn(`Doublons non marqués : ${dErr.message}`);
+    console.log(`Lignes en double ignorées : ${duplicateIds.length}`);
+  }
+
+  console.log(`Vidéos à traiter : ${byVideo.size}`);
+  const summary = { processed: 0, created: 0, conflicts: 0, errors: 0 };
   const settingsByOwner = new Map();
 
-  for (const post of posts || []) {
+  for (const post of byVideo.values()) {
     try {
       if (!settingsByOwner.has(post.owner_id)) {
         const { data: s, error: sErr } = await db
@@ -393,10 +439,11 @@ async function main() {
         : null;
 
       console.log(`→ Publication ${post.id} (${post.post_date})`);
-      const created = await processLongPost(post, apiKey, reference);
+      const r = await processLongPost(post, apiKey, reference);
       summary.processed += 1;
-      summary.created += created;
-      console.log(`  ${created} publication(s) créée(s).`);
+      summary.created += r.cree + r.remplace;
+      summary.conflicts += r.conflit;
+      console.log(`  créés : ${r.cree}, remplacés : ${r.remplace}, déjà présents : ${r.deja}, conflits : ${r.conflit}`);
     } catch (err) {
       summary.errors += 1;
       console.error(`  Échec pour ${post.id} : ${err.message}`);
