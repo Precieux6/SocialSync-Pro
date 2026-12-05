@@ -17,6 +17,10 @@ const QUOTA_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 const CACHE_RETENTION_MS = 10 * 24 * 60 * 60 * 1000;     // rétention des vidéos : 10 jours
 const DEFAULT_MEDIA_BUCKET = process.env.SUPABASE_MEDIA_BUCKET || 'media';
 const DEFAULT_VIDEO_BUCKET = process.env.SUPABASE_VIDEO_BUCKET || 'videos';
+// Statuts pour lesquels un fichier ne doit plus être supprimé
+const LOCKED_STATUSES = ['programme', 'en_cours', 'publie'];
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const VIDEO_MIME_RE = /^video\/[a-z0-9.+-]+$/i;
 
 const R2_ENDPOINT = process.env.R2_ENDPOINT;
 const R2_BUCKET = process.env.R2_BUCKET;
@@ -24,6 +28,8 @@ const R2_ACCESS_KEY_ID = process.env.R2_ACCESS_KEY_ID;
 const R2_SECRET_ACCESS_KEY = process.env.R2_SECRET_ACCESS_KEY;
 
 let cachedR2Client = null;
+
+const isUuid = (v) => typeof v === 'string' && UUID_RE.test(v);
 
 function isR2Configured() {
   return Boolean(R2_ENDPOINT && R2_BUCKET && R2_ACCESS_KEY_ID && R2_SECRET_ACCESS_KEY);
@@ -51,6 +57,9 @@ function getServiceStorageClient() {
   return createClient(url, key, { auth: { persistSession: false } });
 }
 
+// Nom de fichier nettoyé, sans caractères spéciaux
+const safeFileName = (name) => String(name || 'fichier').replace(/[^\w.\-]+/g, '_').slice(0, 120);
+
 function parseR2Uri(rawUrl) {
   const str = String(rawUrl || '').trim();
   if (!str.startsWith('r2://')) return null;
@@ -64,7 +73,7 @@ function parseR2Uri(rawUrl) {
   };
 }
 
-// Références r2:// (nouvelles vidéos) et URL Supabase (anciennes vidéos, lecture seule)
+// Références r2:// (vidéos) et URL Supabase (médias, anciennes vidéos)
 function parseStorageTarget(rawUrl, fallbackBucket) {
   const r2Target = parseR2Uri(rawUrl);
   if (r2Target) return r2Target;
@@ -83,7 +92,7 @@ function parseStorageTarget(rawUrl, fallbackBucket) {
       };
     }
   } catch {
-    // Si rawUrl est déjà un chemin relatif "bucket/path" ou "path"
+    // Chemin relatif "bucket/path" ou "path" : traité ci-dessous
   }
   const clean = String(rawUrl).replace(/^\/+/, '');
   const slashIdx = clean.indexOf('/');
@@ -91,6 +100,26 @@ function parseStorageTarget(rawUrl, fallbackBucket) {
     return { provider: 'supabase', bucket: fallbackBucket, path: clean.slice(slashIdx + 1) };
   }
   return { provider: 'supabase', bucket: fallbackBucket, path: clean || null };
+}
+
+// Un fichier n'est accessible que s'il est dans le dossier de l'espace,
+// ou s'il est référencé par une ligne de cet espace (anciens fichiers).
+async function ownsTarget(req, rawUrl, target) {
+  if (!target?.path) return false;
+
+  const prefix = target.provider === 'r2' ? `spaces/${req.ownerId}/` : `${req.ownerId}/`;
+  if (target.path.startsWith(prefix)) return true;
+
+  const [posts, media, cache] = await Promise.all([
+    req.db.from('editorial_posts').select('id').eq('owner_id', req.ownerId).eq('video_url', rawUrl).limit(1),
+    req.db.from('media_library').select('id').eq('owner_id', req.ownerId).eq('url', rawUrl).limit(1),
+    req.db.from('team_media_cache').select('id')
+      .eq('owner_id', req.ownerId)
+      .eq('bucket_name', target.bucket)
+      .eq('storage_path', target.path)
+      .limit(1),
+  ]);
+  return Boolean(posts.data?.length || media.data?.length || cache.data?.length);
 }
 
 async function deleteStoredObjects(rows) {
@@ -119,22 +148,21 @@ async function deleteStoredObjects(rows) {
     }
   }
 
-  if (adminStorage) {
-    for (const [bucket, paths] of supabaseByBucket.entries()) {
-      if (paths.length > 0) {
-        const { error } = await adminStorage.storage.from(bucket).remove(paths);
-        if (error) throw new Error(error.message);
-      }
+  if (supabaseByBucket.size && !adminStorage) {
+    throw new Error('Stockage Supabase non configuré sur le serveur.');
+  }
+  for (const [bucket, paths] of supabaseByBucket.entries()) {
+    if (paths.length > 0) {
+      const { error } = await adminStorage.storage.from(bucket).remove(paths);
+      if (error) throw new Error(error.message);
     }
   }
 
-  if (r2Objects.length > 0) {
-    if (!r2) {
-      throw new Error('Cloudflare R2 non configuré sur le serveur pour supprimer la vidéo.');
-    }
-    for (const obj of r2Objects) {
-      await r2.send(new DeleteObjectCommand({ Bucket: obj.bucket, Key: obj.key }));
-    }
+  if (r2Objects.length > 0 && !r2) {
+    throw new Error('Cloudflare R2 non configuré sur le serveur pour supprimer la vidéo.');
+  }
+  for (const obj of r2Objects) {
+    await r2.send(new DeleteObjectCommand({ Bucket: obj.bucket, Key: obj.key }));
   }
 }
 
@@ -206,37 +234,28 @@ router.get('/', async (req, res) => {
     if (mediaErr) return res.status(500).json({ success: false, error: mediaErr.message });
     if (cacheErr) return res.status(500).json({ success: false, error: cacheErr.message });
 
-    res.json({
-      success: true,
-      media: media || [],
-      cache: cacheItems || [],
-      quota,
-    });
+    res.json({ success: true, media: media || [], cache: cacheItems || [], quota });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// GET /api/media/quota : vérification du quota hebdomadaire (5 Go / 7 jours)
+// GET /api/media/quota : vérification du quota hebdomadaire
 router.get('/quota', async (req, res) => {
   try {
     await purgeExpiredCache(req.db, req.ownerId);
     const incomingBytes = Math.max(0, Number(req.query?.sizeBytes || 0) || 0);
     const quota = await getWeeklyUsage(req.db, req.ownerId);
     const allowed = quota.usedBytes + incomingBytes <= quota.limitBytes;
-
-    res.json({
-      success: true,
-      allowed,
-      incomingBytes,
-      quota,
-    });
+    res.json({ success: true, allowed, incomingBytes, quota });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// POST /api/media/presign-upload : toutes les vidéos vont sur Cloudflare R2
+// POST /api/media/presign-upload : envoi vidéo vers R2.
+// Le chemin est toujours imposé par le serveur (spaces/<espace>/videos/...) :
+// le champ « path » envoyé par le client est ignoré.
 router.post('/presign-upload', async (req, res) => {
   try {
     if (!isR2Configured()) {
@@ -246,15 +265,21 @@ router.post('/presign-upload', async (req, res) => {
       });
     }
 
-    await purgeExpiredCache(req.db, req.ownerId);
-
-    const fileName = String(req.body?.fileName || 'video.mp4').trim().slice(0, 255);
+    const fileName = safeFileName(req.body?.fileName || 'video.mp4');
     const mimeType = String(req.body?.mimeType || 'video/mp4').trim().slice(0, 120);
     const sizeBytes = Math.max(0, Number(req.body?.sizeBytes || 0) || 0);
-    const customPath = String(req.body?.path || '').trim().replace(/^\/+/, '');
+
+    if (!VIDEO_MIME_RE.test(mimeType)) {
+      return res.status(400).json({ success: false, error: 'Format vidéo non accepté.' });
+    }
+    if (sizeBytes <= 0) {
+      return res.status(400).json({ success: false, error: 'Taille du fichier inconnue.' });
+    }
+
+    await purgeExpiredCache(req.db, req.ownerId);
 
     const quota = await getWeeklyUsage(req.db, req.ownerId);
-    if (sizeBytes > 0 && quota.usedBytes + sizeBytes > quota.limitBytes) {
+    if (quota.usedBytes + sizeBytes > quota.limitBytes) {
       return res.status(409).json({
         success: false,
         code: 'WEEKLY_QUOTA_EXCEEDED',
@@ -263,15 +288,13 @@ router.post('/presign-upload', async (req, res) => {
       });
     }
 
-    const safe = fileName.replace(/[^\w.\-]+/g, '_');
-    const objectKey = customPath || `spaces/${req.ownerId}/videos/${Date.now()}_${safe}`;
+    const objectKey = `spaces/${req.ownerId}/videos/${Date.now()}_${fileName}`;
 
     const command = new PutObjectCommand({
       Bucket: R2_BUCKET,
       Key: objectKey,
-      ContentType: mimeType || 'video/mp4',
+      ContentType: mimeType,
     });
-
     const uploadUrl = await getSignedUrl(getR2Client(), command, { expiresIn: 900 });
 
     res.json({
@@ -288,12 +311,11 @@ router.post('/presign-upload', async (req, res) => {
   }
 });
 
-// POST /api/media/signed-url : URL signée temporaire (R2, ou Supabase pour les anciennes vidéos)
+// POST /api/media/signed-url : URL signée temporaire, uniquement pour les fichiers de cet espace
 router.post('/signed-url', async (req, res) => {
   try {
     const rawUrl = String(req.body?.url || req.body?.storagePath || '').trim();
-    const fallbackBucket =
-      req.body?.type === 'video' ? DEFAULT_VIDEO_BUCKET : DEFAULT_MEDIA_BUCKET;
+    const fallbackBucket = req.body?.type === 'video' ? DEFAULT_VIDEO_BUCKET : DEFAULT_MEDIA_BUCKET;
     const expiresIn = Math.min(3600, Math.max(60, Number(req.body?.expiresIn || 600) || 600));
 
     if (!rawUrl) {
@@ -303,6 +325,9 @@ router.post('/signed-url', async (req, res) => {
     const target = parseStorageTarget(rawUrl, fallbackBucket);
     if (!target.path) {
       return res.status(400).json({ success: false, error: 'Chemin de stockage introuvable.' });
+    }
+    if (!(await ownsTarget(req, rawUrl, target))) {
+      return res.status(403).json({ success: false, error: 'Fichier introuvable dans cet espace.' });
     }
 
     if (target.provider === 'r2') {
@@ -315,21 +340,12 @@ router.post('/signed-url', async (req, res) => {
         new GetObjectCommand({ Bucket: target.bucket, Key: target.path }),
         { expiresIn }
       );
-      return res.json({
-        success: true,
-        provider: 'r2',
-        signedUrl,
-        expiresIn,
-        bucket: target.bucket,
-        path: target.path,
-      });
+      return res.json({ success: true, provider: 'r2', signedUrl, expiresIn, bucket: target.bucket, path: target.path });
     }
 
     const client = getServiceStorageClient() || req.db;
     const { data, error } = await client.storage.from(target.bucket).createSignedUrl(target.path, expiresIn);
-    if (error) {
-      return res.status(400).json({ success: false, error: error.message });
-    }
+    if (error) return res.status(400).json({ success: false, error: error.message });
 
     res.json({
       success: true,
@@ -344,108 +360,125 @@ router.post('/signed-url', async (req, res) => {
   }
 });
 
-// DELETE /api/media/video : supprime la vidéo de R2 (ou Supabase, ancienne), libère le quota et détache le post
+// DELETE /api/media/video : supprime le fichier, libère le quota et détache la vidéo
+// de toutes les publications de l'espace qui l'utilisent (un short est décliné sur plusieurs réseaux).
 router.delete('/video', async (req, res) => {
   try {
-    const postId = req.body?.postId || req.body?.post_id || null;
-    let videoUrl = String(req.body?.url || req.body?.videoUrl || '').trim();
+    const postId = isUuid(req.body?.postId) ? req.body.postId : null;
+    const rawVideo = String(req.body?.url || req.body?.videoUrl || '').trim();
 
-    let postRow = null;
+    if (!postId && !rawVideo) {
+      return res.status(400).json({ success: false, error: 'Référence vidéo ou identifiant de publication requis.' });
+    }
+
+    // Publication désignée
+    let designated = null;
     if (postId) {
-      const { data, error: postErr } = await req.db
+      const { data, error } = await req.db
         .from('editorial_posts')
         .select('id, video_url, status')
         .eq('id', postId)
         .eq('owner_id', req.ownerId)
         .maybeSingle();
-      if (postErr) return res.status(500).json({ success: false, error: postErr.message });
-      postRow = data;
-      if (!videoUrl && postRow?.video_url) {
-        videoUrl = String(postRow.video_url).trim();
-      }
+      if (error) return res.status(500).json({ success: false, error: error.message });
+      if (!data) return res.status(404).json({ success: false, error: 'Publication introuvable.' });
+      designated = data;
     }
 
-    if (!videoUrl && !postId) {
-      return res.status(400).json({ success: false, error: 'Référence vidéo ou identifiant de publication requis.' });
+    const videoUrl = rawVideo || designated?.video_url || '';
+    if (!videoUrl) {
+      return res.status(400).json({ success: false, error: 'Aucune vidéo associée à cette publication.' });
     }
 
     const target = parseStorageTarget(videoUrl, DEFAULT_VIDEO_BUCKET);
-    const cacheQuery = req.db
-      .from('team_media_cache')
-      .select('id, bucket_name, storage_path, post_id')
+    if (!(await ownsTarget(req, videoUrl, target))) {
+      return res.status(403).json({ success: false, error: 'Fichier introuvable dans cet espace.' });
+    }
+
+    // Toutes les publications de l'espace qui pointent sur ce fichier
+    const { data: sameVideo, error: svErr } = await req.db
+      .from('editorial_posts')
+      .select('id, video_url, status')
       .eq('owner_id', req.ownerId)
-      .neq('status', 'deleted');
+      .eq('video_url', videoUrl);
+    if (svErr) return res.status(500).json({ success: false, error: svErr.message });
 
-    const { data: cacheMatches, error: cacheErr } = postId
-      ? await cacheQuery.or(
-          target.path
-            ? `post_id.eq.${postId},storage_path.eq.${target.path}`
-            : `post_id.eq.${postId}`
-        )
-      : await cacheQuery.eq('storage_path', target.path);
+    const affected = [...new Map([designated, ...(sameVideo || [])]
+      .filter(Boolean)
+      .map((p) => [p.id, p])).values()];
 
-    if (cacheErr) return res.status(500).json({ success: false, error: cacheErr.message });
-
-    const objectsToDelete = [];
-    if (cacheMatches && cacheMatches.length > 0) {
-      for (const row of cacheMatches) {
-        objectsToDelete.push({
-          bucket_name: row.bucket_name,
-          storage_path: row.storage_path,
-          provider: row.bucket_name === R2_BUCKET ? 'r2' : target.provider,
-        });
-      }
-    } else if (target.path) {
-      objectsToDelete.push({
-        bucket_name: target.bucket,
-        storage_path: target.path,
-        provider: target.provider,
+    if (affected.some((p) => LOCKED_STATUSES.includes(p.status))) {
+      return res.status(409).json({
+        success: false,
+        error: 'Cette vidéo est programmée, en cours de publication ou publiée : annulez la programmation avant de la supprimer.',
       });
     }
 
-    await deleteStoredObjects(objectsToDelete);
+    // Fichiers de cache liés à ce fichier ou à cette publication
+    const cacheQueries = [
+      req.db.from('team_media_cache').select('id, bucket_name, storage_path')
+        .eq('owner_id', req.ownerId).neq('status', 'deleted').eq('storage_path', target.path),
+    ];
+    if (postId) {
+      cacheQueries.push(
+        req.db.from('team_media_cache').select('id, bucket_name, storage_path')
+          .eq('owner_id', req.ownerId).neq('status', 'deleted').eq('post_id', postId)
+      );
+    }
+    const cacheResults = await Promise.all(cacheQueries);
+    const cacheErr = cacheResults.find((r) => r.error)?.error;
+    if (cacheErr) return res.status(500).json({ success: false, error: cacheErr.message });
 
+    const cacheRows = [...new Map(cacheResults.flatMap((r) => r.data || []).map((r) => [r.id, r])).values()];
+
+    // 1. Fichiers d'abord : en cas d'échec, les lignes restent et l'opération peut être reprise
+    const objects = [
+      { bucket_name: target.bucket, storage_path: target.path, provider: target.provider },
+      ...cacheRows.map((r) => ({
+        bucket_name: r.bucket_name,
+        storage_path: r.storage_path,
+        provider: r.bucket_name === R2_BUCKET ? 'r2' : 'supabase',
+      })),
+    ];
+    await deleteStoredObjects(objects);
+
+    // 2. Lignes ensuite
     const nowIso = new Date().toISOString();
-    if (cacheMatches && cacheMatches.length > 0) {
-      await req.db
+    if (cacheRows.length) {
+      const { error } = await req.db
         .from('team_media_cache')
         .update({ status: 'deleted', deleted_at: nowIso })
-        .in('id', cacheMatches.map((r) => r.id));
+        .in('id', cacheRows.map((r) => r.id));
+      if (error) return res.status(500).json({ success: false, error: error.message });
     }
 
-    if (videoUrl) {
-      await req.db
-        .from('media_library')
-        .delete()
-        .eq('owner_id', req.ownerId)
-        .eq('url', videoUrl);
-    }
+    const { error: mErr } = await req.db
+      .from('media_library')
+      .delete()
+      .eq('owner_id', req.ownerId)
+      .eq('url', videoUrl);
+    if (mErr) return res.status(500).json({ success: false, error: mErr.message });
 
     let updatedPost = null;
-    if (postRow && postRow.status !== 'publie') {
-      const { data, error: updErr } = await req.db
+    if (affected.length) {
+      const { data: updated, error: uErr } = await req.db
         .from('editorial_posts')
         .update({ video_url: null, updated_at: nowIso })
-        .eq('id', postRow.id)
         .eq('owner_id', req.ownerId)
-        .select()
-        .maybeSingle();
-      if (updErr) return res.status(500).json({ success: false, error: updErr.message });
-      updatedPost = data;
+        .in('id', affected.map((p) => p.id))
+        .select();
+      if (uErr) return res.status(500).json({ success: false, error: uErr.message });
+      updatedPost = (updated || []).find((p) => p.id === postId) || null;
     }
 
     const quota = await getWeeklyUsage(req.db, req.ownerId);
-    res.json({
-      success: true,
-      post: updatedPost,
-      quota,
-    });
+    res.json({ success: true, post: updatedPost, quota });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// POST /api/media/upload : enregistrement d'un média + contrôle du quota 5 Go / 7 jours
+// POST /api/media/upload : enregistrement d'un média, après vérification de propriété et de quota
 router.post('/upload', async (req, res) => {
   try {
     await purgeExpiredCache(req.db, req.ownerId);
@@ -453,17 +486,14 @@ router.post('/upload', async (req, res) => {
     const name = String(req.body?.name || '').trim().slice(0, 255);
     const type = String(req.body?.type || '');
     const url = String(req.body?.url || '').trim();
-    const rawSize = req.body?.size;
-    const size = String(rawSize ?? '').slice(0, 30);
+    const size = String(req.body?.size ?? '').slice(0, 30);
     const sizeBytes = Number(req.body?.sizeBytes ?? req.body?.size_bytes ?? 0) || 0;
-    const postId = req.body?.postId || req.body?.post_id || null;
+    const postId = isUuid(req.body?.postId) ? req.body.postId : (isUuid(req.body?.post_id) ? req.body.post_id : null);
     const mimeType = String(req.body?.mimeType || req.body?.mime_type || '').slice(0, 120) || null;
     const requestedKind = String(req.body?.mediaKind || req.body?.media_kind || '');
     const mediaKind = ALLOWED_KINDS.includes(requestedKind)
       ? requestedKind
-      : type === 'video'
-        ? 'video'
-        : 'image';
+      : (type === 'video' ? 'video' : 'image');
 
     if (!name) return res.status(400).json({ success: false, error: 'Nom de fichier requis.' });
     if (!ALLOWED_TYPES.includes(type)) {
@@ -475,6 +505,23 @@ router.post('/upload', async (req, res) => {
       !/^[a-zA-Z0-9._/-]+$/.test(url)
     ) {
       return res.status(400).json({ success: false, error: 'URL ou chemin de fichier invalide.' });
+    }
+
+    const fallbackBucket = type === 'video' ? DEFAULT_VIDEO_BUCKET : DEFAULT_MEDIA_BUCKET;
+    const target = parseStorageTarget(url, fallbackBucket);
+    if (!(await ownsTarget(req, url, target))) {
+      return res.status(403).json({ success: false, error: 'Fichier introuvable dans cet espace.' });
+    }
+
+    if (postId) {
+      const { data: post, error: pErr } = await req.db
+        .from('editorial_posts')
+        .select('id')
+        .eq('id', postId)
+        .eq('owner_id', req.ownerId)
+        .maybeSingle();
+      if (pErr) return res.status(500).json({ success: false, error: pErr.message });
+      if (!post) return res.status(404).json({ success: false, error: 'Publication introuvable.' });
     }
 
     const quota = await getWeeklyUsage(req.db, req.ownerId);
@@ -489,67 +536,47 @@ router.post('/upload', async (req, res) => {
 
     const { data: mediaRow, error: mediaError } = await req.db
       .from('media_library')
-      .insert([
-        {
-          owner_id: req.ownerId,
-          user_id: req.user.id,
-          name,
-          type,
-          url,
-          size,
-        },
-      ])
+      .insert([{
+        owner_id: req.ownerId,
+        user_id: req.user.id,
+        name,
+        type,
+        url,
+        size,
+      }])
       .select()
       .single();
-
-    if (mediaError) {
-      return res.status(500).json({ success: false, error: mediaError.message });
-    }
+    if (mediaError) return res.status(500).json({ success: false, error: mediaError.message });
 
     let cacheRow = null;
     if (sizeBytes > 0) {
-      const fallbackBucket = type === 'video' ? DEFAULT_VIDEO_BUCKET : DEFAULT_MEDIA_BUCKET;
-      const target = parseStorageTarget(url, fallbackBucket);
-      const storagePath = target.path || `${req.ownerId}/${Date.now()}_${name}`;
+      const storagePath = target.path;
       const expiresAt = new Date(Date.now() + CACHE_RETENTION_MS).toISOString();
 
       const { data: insertedCache, error: cacheError } = await req.db
         .from('team_media_cache')
-        .upsert(
-          [
-            {
-              owner_id: req.ownerId,
-              user_id: req.user.id,
-              post_id: postId,
-              bucket_name: target.bucket,
-              storage_path: storagePath,
-              file_name: name,
-              media_kind: mediaKind,
-              mime_type: mimeType,
-              size_bytes: Math.round(sizeBytes),
-              status: 'active',
-              expires_at: expiresAt,
-              deleted_at: null,
-            },
-          ],
-          { onConflict: 'bucket_name,storage_path' }
-        )
+        .upsert([{
+          owner_id: req.ownerId,
+          user_id: req.user.id,
+          post_id: postId,
+          bucket_name: target.bucket,
+          storage_path: storagePath,
+          file_name: name,
+          media_kind: mediaKind,
+          mime_type: mimeType,
+          size_bytes: Math.round(sizeBytes),
+          status: 'active',
+          expires_at: expiresAt,
+          deleted_at: null,
+        }], { onConflict: 'bucket_name,storage_path' })
         .select()
         .single();
-
-      if (cacheError) {
-        return res.status(500).json({ success: false, error: cacheError.message });
-      }
+      if (cacheError) return res.status(500).json({ success: false, error: cacheError.message });
       cacheRow = insertedCache;
     }
 
     const updatedQuota = await getWeeklyUsage(req.db, req.ownerId);
-    res.status(201).json({
-      success: true,
-      file: mediaRow,
-      cache: cacheRow,
-      quota: updatedQuota,
-    });
+    res.status(201).json({ success: true, file: mediaRow, cache: cacheRow, quota: updatedQuota });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
