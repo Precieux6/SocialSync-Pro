@@ -6,7 +6,8 @@ import { requireRole } from '../middleware/auth.js';
 const router = express.Router();
 
 const MAX_COUNT = 20;
-const MAX_TEXT = 300;
+// Limite d'un call-to-action : 1 000 caractères (doit rester alignée avec la contrainte SQL et le formulaire)
+const MAX_TEXT = 1000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // Caractères de contrôle interdits (les sauts de ligne sont autorisés)
 const CONTROL_RE = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/;
@@ -20,12 +21,13 @@ const serverError = (res, where, err) => {
   return res.status(500).json({ success: false, error: 'Erreur serveur. Réessayez plus tard.' });
 };
 
-// Retourne { ok, value } ou { ok: false, error }
+// Retourne { ok, value } ou { ok: false, error }.
+// La longueur est comptée en caractères (et non en unités UTF-16), pour que les emojis et accents comptent comme attendu.
 function parseText(raw) {
   if (typeof raw !== 'string') return { ok: false, error: 'Texte du call-to-action requis.' };
   const value = raw.replace(/\r\n?/g, '\n').trim();
   if (!value) return { ok: false, error: 'Le call-to-action ne peut pas être vide.' };
-  if (value.length > MAX_TEXT) {
+  if (Array.from(value).length > MAX_TEXT) {
     return { ok: false, error: `Call-to-action trop long (${MAX_TEXT} caractères maximum).` };
   }
   if (CONTROL_RE.test(value)) {
@@ -44,7 +46,7 @@ router.get('/', READ, async (req, res) => {
       .order('position', { ascending: true })
       .order('created_at', { ascending: true });
     if (error) return serverError(res, 'ctas/list', error);
-    res.json({ success: true, ctas: data || [], max: MAX_COUNT });
+    res.json({ success: true, ctas: data || [], max: MAX_COUNT, maxText: MAX_TEXT });
   } catch (err) {
     serverError(res, 'ctas/list (global)', err);
   }
