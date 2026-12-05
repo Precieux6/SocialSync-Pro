@@ -1,104 +1,160 @@
 // socialsync-pro-frontend/src/components/calendar/AiStatusPanel.jsx
 import React, { useCallback, useEffect, useState } from 'react';
 import { api } from '../../services/api';
+import { addDays, startOfWeek, todayIso, shortDate } from '../../utils/calendarGrid';
 
-const shortDate = (iso) =>
-  iso ? new Date(iso).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' }) : '-';
+const POLL_MS = 4000;
 
-export default function AiStatusPanel({ notify }) {
-  const [s, setS] = useState(null);
+const DAY_NAMES = ['Lun', 'Mar', 'Mer', 'Jeu', 'Ven', 'Sam', 'Dim'];
+
+const pct = (n, d) => (d > 0 ? Math.round((n / d) * 100) : 0);
+
+export default function AiStatusPanel({ notify, autoGenerate }) {
+  const weekStart = addDays(startOfWeek(todayIso()), 7);
+  const [status, setStatus] = useState(null);
   const [error, setError] = useState(null);
   const [checking, setChecking] = useState(false);
-  const [keyCheck, setKeyCheck] = useState(null);
+  const [keyResult, setKeyResult] = useState(null);
 
   const load = useCallback(async () => {
     try {
+      const r = await api.ai.status(weekStart);
+      setStatus(r);
       setError(null);
-      setS(await api.ai.status());
     } catch (e) {
       setError(e.message);
     }
-  }, []);
+  }, [weekStart]);
 
+  // Rafraîchissement régulier tant que la semaine est en cours de rédaction, et au chargement
   useEffect(() => {
     load();
-    const id = setInterval(load, 60_000);
-    return () => clearInterval(id);
   }, [load]);
 
-  const check = async () => {
+  useEffect(() => {
+    if (!status?.inProgress) return undefined;
+    const timer = setInterval(load, POLL_MS);
+    return () => clearInterval(timer);
+  }, [status?.inProgress, load]);
+
+  const testKey = async () => {
     setChecking(true);
+    setKeyResult(null);
     try {
       const r = await api.ai.checkKey();
-      setKeyCheck({ ok: true, text: `Clé valide, réponse en ${r.latencyMs} ms.` });
+      setKeyResult({ ok: true, text: `Clé valide · réponse en ${r.latencyMs} ms` });
     } catch (e) {
-      setKeyCheck({ ok: false, text: e.message });
+      setKeyResult({ ok: false, text: e.message });
     } finally {
       setChecking(false);
     }
   };
 
-  if (error) return <p className="text-xs text-red-700">Statut IA indisponible : {error}</p>;
-  if (!s) return null;
-
-  const row = (label, value) => (
-    <div className="flex justify-between gap-4 py-1 border-b border-[#E2D5C3] last:border-0">
-      <span className="text-stone-500">{label}</span>
-      <span className="font-bold text-stone-800 text-right">{value}</span>
-    </div>
-  );
-
-  return (
-    <div className="bg-[#FAF7F2] border border-[#E2D5C3] rounded-2xl p-4 space-y-3 text-xs">
-      <div className="flex items-center justify-between">
-        <span className="font-bold text-stone-900">Statut de la rédaction</span>
-        <button
-          type="button"
-          onClick={check}
-          disabled={checking || !s.key.configured}
-          className="px-3 py-1.5 rounded-lg bg-stone-900 text-amber-200 font-bold disabled:opacity-50"
-        >
-          {checking ? 'Test...' : 'Tester la clé'}
+  if (error) {
+    return (
+      <div className="p-3 bg-red-50 border border-red-200 text-red-700 text-xs rounded-xl flex items-center justify-between gap-3">
+        <span>Statut IA indisponible : {error}</span>
+        <button onClick={load} className="px-3 py-1.5 rounded-lg bg-white border border-red-200 font-bold">
+          Réessayer
         </button>
       </div>
+    );
+  }
 
-      {keyCheck && (
-        <p className={keyCheck.ok ? 'text-emerald-700' : 'text-red-700'}>{keyCheck.text}</p>
-      )}
+  if (!status) return <p className="text-xs text-stone-500">Chargement du statut IA...</p>;
 
-      <div>
-        {row('Clé Claude', s.key.configured ? (s.key.readable ? 'Enregistrée' : 'Illisible, à ressaisir') : 'Absente')}
-        {row('Calendrier de référence', s.reference ? 'Importé' : 'Absent')}
-        {row('Modèle', s.model)}
-        {row('Rédaction automatique', s.autoGenerate ? 'Activée' : 'Désactivée')}
-        {row('Semaines en file', s.queue.length)}
-        {row('Publications à valider', s.toReview)}
-        {row('Échecs', s.failedPosts.length)}
+  const { summary, days, failedPosts, inProgress, key, reference } = status;
+  const globalPct = pct(summary.ready, summary.total);
+
+  return (
+    <div className="bg-[#FAF7F2] border border-[#E2D5C3] rounded-2xl p-4 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <p className="text-[10px] font-bold uppercase tracking-wider text-gold-700">
+            Rédaction de la semaine du {shortDate(weekStart)}
+          </p>
+          <p className="text-xs text-stone-700 mt-0.5">
+            {summary.ready} prête(s) sur {summary.total} · {summary.remaining} restante(s)
+            {summary.failed > 0 && <span className="text-red-700 font-bold"> · {summary.failed} en erreur</span>}
+            {inProgress && <span className="text-amber-700 font-bold"> · rédaction en cours</span>}
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={testKey}
+            disabled={checking}
+            className="px-3 py-1.5 rounded-xl bg-[#F4EFE6] border border-[#E2D5C3] text-stone-800 text-xs font-bold disabled:opacity-50"
+          >
+            {checking ? 'Test...' : 'Tester la clé'}
+          </button>
+          <button onClick={load} className="px-3 py-1.5 rounded-xl bg-[#F4EFE6] border border-[#E2D5C3] text-stone-800 text-xs font-bold">
+            Actualiser
+          </button>
+        </div>
       </div>
 
-      {s.queue.length > 0 && (
-        <div className="space-y-1">
-          <p className="font-bold text-stone-700">En attente de rédaction</p>
-          {s.queue.map((w) => (
-            <p key={w.weekStart} className="text-stone-600">
-              Semaine du {w.weekStart} · demandée le {shortDate(w.requestedAt)}
-            </p>
-          ))}
-        </div>
+      <div className="w-full h-2.5 bg-[#E8DFC9] rounded-full overflow-hidden">
+        <div
+          className={`h-full transition-all duration-500 ${summary.failed > 0 ? 'bg-red-600' : 'bg-stone-900'}`}
+          style={{ width: `${globalPct}%` }}
+        />
+      </div>
+      <p className="text-[10px] text-stone-500">{globalPct} % rédigé</p>
+
+      <div className="flex flex-wrap gap-2 text-[11px]">
+        <span className={`px-2 py-0.5 rounded-full border font-bold ${key.configured && key.readable ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-red-50 border-red-200 text-red-700'}`}>
+          Clé Claude : {!key.configured ? 'absente' : key.readable ? 'valide' : 'illisible'}
+        </span>
+        <span className={`px-2 py-0.5 rounded-full border font-bold ${reference ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-red-50 border-red-200 text-red-700'}`}>
+          Calendrier de référence : {reference ? 'importé' : 'absent'}
+        </span>
+        {autoGenerate !== null && (
+          <span className="px-2 py-0.5 rounded-full border bg-[#F4EFE6] border-[#E2D5C3] text-stone-700 font-bold">
+            Rédaction automatique : {autoGenerate ? 'activée' : 'désactivée'}
+          </span>
+        )}
+      </div>
+
+      {keyResult && (
+        <p className={`text-xs ${keyResult.ok ? 'text-emerald-700' : 'text-red-700'}`}>{keyResult.text}</p>
       )}
 
-      {s.failedPosts.length > 0 && (
-        <div className="space-y-1">
-          <p className="font-bold text-red-700">Dernières erreurs</p>
-          {s.failedPosts.map((p) => (
-            <p key={p.id} className="text-red-700">
-              {p.post_date} · {p.format} : {p.last_error || 'erreur inconnue'}
-            </p>
+      <div className="grid grid-cols-7 gap-1.5">
+        {days.map((d, i) => {
+          const done = d.total > 0 && d.ready === d.total;
+          return (
+            <div key={d.date} className="rounded-lg border border-[#E2D5C3] bg-white p-1.5 space-y-1">
+              <div className="flex items-center justify-between">
+                <span className="text-[9px] font-bold uppercase text-stone-500">{DAY_NAMES[i]}</span>
+                <span className={`text-[9px] font-bold ${done ? 'text-emerald-700' : 'text-stone-600'}`}>
+                  {d.ready}/{d.total}
+                </span>
+              </div>
+              <div className="w-full h-1.5 bg-[#E8DFC9] rounded-full overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-500 ${d.failed > 0 ? 'bg-red-600' : done ? 'bg-emerald-600' : 'bg-amber-500'}`}
+                  style={{ width: `${pct(d.ready, d.total)}%` }}
+                />
+              </div>
+              {d.failed > 0 && <span className="block text-[9px] font-bold text-red-700">{d.failed} erreur(s)</span>}
+            </div>
+          );
+        })}
+      </div>
+
+      {failedPosts.length > 0 && (
+        <div className="space-y-1.5">
+          <p className="text-[10px] font-bold uppercase tracking-wider text-red-700">Publications en erreur</p>
+          {failedPosts.map((f) => (
+            <div key={f.id} className="p-2 bg-red-50 border border-red-200 rounded-lg text-[11px] text-red-800">
+              <span className="font-bold">{shortDate(f.date)} · {f.format}</span> : {f.error}
+            </div>
           ))}
+          <p className="text-[10px] text-stone-500">
+            Corrigez la cause (clé, calendrier, réponse de Claude) puis relancez « Rédiger » sur la semaine.
+          </p>
         </div>
       )}
-
-      <p className="text-[10px] text-stone-400">Mis à jour à {shortDate(s.checkedAt)}</p>
     </div>
   );
 }
