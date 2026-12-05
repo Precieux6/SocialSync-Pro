@@ -137,7 +137,7 @@ export default function CalendarPage({ notify }) {
   const [draftTitle, setDraftTitle] = useState('');
   const [busyWeek, setBusyWeek] = useState(null);
   const [adding, setAdding] = useState(null);
-  // Progression de la rédaction manuelle : dernier créneau rédigé, nombre de publications
+  // Progression de la rédaction manuelle : contenu en cours (libellé complet), nombre rédigé
   const [progress, setProgress] = useState(null);
 
   useEffect(() => {
@@ -228,7 +228,6 @@ export default function CalendarPage({ notify }) {
           produced,
         });
         // Arrêt à la première erreur : sans cela, la même publication serait retentée jusqu'à 120 fois.
-        // Relancer « Rédiger » reprend ensuite les publications restantes.
         if (r.failed > 0) break;
       }
       if (failed > 0) {
@@ -375,9 +374,7 @@ export default function CalendarPage({ notify }) {
                   <div className="flex items-center gap-2">
                     {busy && (
                       <span className="text-[11px] font-bold text-gold-700">
-                        {progress?.label
-                          ? `Dernier rédigé : ${progress.label} (${progress.produced})`
-                          : 'Rédaction en cours...'}
+                        {progress?.label ? `En cours : ${progress.label}` : 'Rédaction en cours...'}
                       </span>
                     )}
                     {canEdit && editingWeek !== week.weekStart && (
@@ -408,6 +405,7 @@ export default function CalendarPage({ notify }) {
                     autoGenerate={autoGenerate}
                     busy={busy}
                     canCheckKey={userRole !== READ_ONLY_ROLE}
+                    currentLabel={busy ? progress?.label : null}
                   />
                 )}
 
