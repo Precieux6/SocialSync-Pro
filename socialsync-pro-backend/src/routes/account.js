@@ -1,10 +1,55 @@
 // socialsync-pro-backend/src/routes/account.js
 import express from 'express';
+import { S3Client, DeleteObjectCommand } from '@aws-sdk/client-s3';
 import { getSupabaseAdmin } from '../utils/supabaseAdmin.js';
 
 const router = express.Router();
 
 const GRACE_DAYS = 30;
+const MEDIA_BUCKET = process.env.SUPABASE_MEDIA_BUCKET || 'media';
+const AVATAR_BUCKET = 'avatars';
+const R2_BUCKET = process.env.R2_BUCKET;
+const SUPABASE_PUBLIC_RE = /\/storage\/v1\/object\/(?:public|sign|authenticated)\/([^/]+)\/(.+)$/;
+
+// Tables à purger, enfants avant parents (clés étrangères)
+const TABLES = [
+  ['team_media_cache', 'owner_id'],
+  ['media_library', 'owner_id'],
+  ['comments', 'owner_id'],
+  ['social_stats', 'owner_id'],
+  ['videos_to_film', 'owner_id'],
+  ['content_examples', 'owner_id'],
+  ['daily_themes', 'owner_id'],
+  ['weeks_themes', 'owner_id'],
+  ['editorial_posts', 'owner_id'],
+  ['weekly_template_slots', 'owner_id'],
+  ['weekly_template_state', 'owner_id'],
+  ['invitations', 'owner_id'],
+  ['incident_reports', 'owner_id'],
+  ['owner_settings', 'owner_id'],
+  ['memberships', 'user_id'],
+  ['memberships', 'owner_id'],
+  ['team_member', 'id'],
+];
+
+let cachedR2 = null;
+function getR2() {
+  if (!cachedR2 && process.env.R2_ENDPOINT && R2_BUCKET && process.env.R2_ACCESS_KEY_ID && process.env.R2_SECRET_ACCESS_KEY) {
+    cachedR2 = new S3Client({
+      region: 'auto',
+      endpoint: process.env.R2_ENDPOINT,
+      credentials: {
+        accessKeyId: process.env.R2_ACCESS_KEY_ID,
+        secretAccessKey: process.env.R2_SECRET_ACCESS_KEY,
+      },
+    });
+  }
+  return cachedR2;
+}
+
+const must = (error, label) => {
+  if (error) throw new Error(`${label} : ${error.message}`);
+};
 
 // Membres actifs rattachés à mon espace (propriétaire)
 async function activeMembersOf(ownerId) {
@@ -18,7 +63,7 @@ async function activeMembersOf(ownerId) {
   return data || [];
 }
 
-// GET /api/account/status : état de la désactivation éventuelle
+// GET /api/account/status
 router.get('/status', async (req, res) => {
   try {
     const { data, error } = await getSupabaseAdmin()
@@ -37,8 +82,7 @@ router.get('/status', async (req, res) => {
   }
 });
 
-// POST /api/account/deactivate : désactive le compte, suppression programmée dans 30 jours
-// Corps : { confirm: "SUPPRIMER" } ou l'e-mail exact du compte
+// POST /api/account/deactivate : suppression programmée dans 30 jours
 router.post('/deactivate', async (req, res) => {
   const confirm = String(req.body?.confirm || '').trim();
   const email = String(req.user.email || '').toLowerCase();
@@ -47,7 +91,6 @@ router.post('/deactivate', async (req, res) => {
   }
 
   try {
-    // Propriétaire avec membres actifs : bloqué
     if (req.userRole === 'Propriétaire' && req.ownerId === req.user.id) {
       const members = await activeMembersOf(req.user.id);
       if (members.length > 0) {
@@ -70,11 +113,11 @@ router.post('/deactivate', async (req, res) => {
       .eq('id', req.user.id);
     if (error) return res.status(500).json({ success: false, error: error.message });
 
-    // Retire l'accès immédiat aux espaces partagés
-    await getSupabaseAdmin()
+    const { error: mErr } = await getSupabaseAdmin()
       .from('memberships')
       .update({ status: 'suspended' })
       .eq('user_id', req.user.id);
+    if (mErr) return res.status(500).json({ success: false, error: mErr.message });
 
     res.json({ success: true, deletionScheduledFor: scheduled.toISOString() });
   } catch (err) {
@@ -82,7 +125,7 @@ router.post('/deactivate', async (req, res) => {
   }
 });
 
-// POST /api/account/reactivate : annule la désactivation pendant le délai
+// POST /api/account/reactivate
 router.post('/reactivate', async (req, res) => {
   try {
     const { error } = await getSupabaseAdmin()
@@ -91,18 +134,20 @@ router.post('/reactivate', async (req, res) => {
       .eq('id', req.user.id);
     if (error) return res.status(500).json({ success: false, error: error.message });
 
-    await getSupabaseAdmin()
+    const { error: mErr } = await getSupabaseAdmin()
       .from('memberships')
       .update({ status: 'active' })
       .eq('user_id', req.user.id)
       .eq('status', 'suspended');
+    if (mErr) return res.status(500).json({ success: false, error: mErr.message });
+
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// DELETE /api/account : suppression définitive immédiate (confirmation forte)
+// DELETE /api/account : suppression définitive immédiate
 router.delete('/', async (req, res) => {
   const confirm = String(req.body?.confirm || '').trim();
   const email = String(req.user.email || '').toLowerCase();
@@ -120,7 +165,9 @@ router.delete('/', async (req, res) => {
         });
       }
     }
+
     await purgeUserData(req.user.id);
+
     const { error } = await getSupabaseAdmin().auth.admin.deleteUser(req.user.id);
     if (error) return res.status(500).json({ success: false, error: error.message });
     res.json({ success: true });
@@ -129,25 +176,114 @@ router.delete('/', async (req, res) => {
   }
 });
 
-// Efface les données propres à l'utilisateur (ordre : dépendances d'abord)
-export async function purgeUserData(userId) {
-  const tables = [
-    ['editorial_posts', 'owner_id'],
-    ['weeks_themes', 'owner_id'],
-    ['media_library', 'owner_id'],
-    ['comments', 'owner_id'],
-    ['social_stats', 'owner_id'],
-    ['videos_to_film', 'owner_id'],
-    ['invitations', 'owner_id'],
-    ['owner_settings', 'owner_id'],
-    ['memberships', 'user_id'],
-    ['memberships', 'owner_id'],
-    ['team_member', 'id'],
+// Collecte les fichiers de stockage rattachés à l'utilisateur
+async function collectOwnedFiles(admin, userId) {
+  const supabase = new Map(); // bucket -> Set(chemins)
+  const r2Keys = new Set();
+
+  const addSupabase = (bucket, path) => {
+    if (!bucket || !path) return;
+    if (!supabase.has(bucket)) supabase.set(bucket, new Set());
+    supabase.get(bucket).add(path);
+  };
+
+  const addUrl = (raw) => {
+    const str = String(raw || '').trim();
+    if (!str) return;
+    if (str.startsWith('r2://')) {
+      const rest = str.slice(5);
+      const slash = rest.indexOf('/');
+      if (slash > 0) {
+        const bucket = rest.slice(0, slash);
+        const key = rest.slice(slash + 1);
+        if (bucket === R2_BUCKET) r2Keys.add(key);
+      }
+      return;
+    }
+    try {
+      const m = new URL(str).pathname.match(SUPABASE_PUBLIC_RE);
+      if (m) addSupabase(decodeURIComponent(m[1]), decodeURIComponent(m[2]));
+    } catch {
+      // Chemin relatif : ignoré, il n'a pas été créé par l'application
+    }
+  };
+
+  // Médiathèque et vidéos d'équipe
+  const { data: cache, error: cErr } = await admin
+    .from('team_media_cache')
+    .select('bucket_name, storage_path')
+    .eq('owner_id', userId);
+  must(cErr, 'lecture des fichiers en cache');
+  for (const row of cache || []) {
+    if (row.bucket_name === R2_BUCKET) r2Keys.add(row.storage_path);
+    else addSupabase(row.bucket_name, row.storage_path);
+  }
+
+  // Médias et vidéos référencés par les publications
+  const { data: posts, error: pErr } = await admin
+    .from('editorial_posts')
+    .select('media_urls, video_url')
+    .eq('owner_id', userId);
+  must(pErr, 'lecture des publications');
+  for (const p of posts || []) {
+    (Array.isArray(p.media_urls) ? p.media_urls : []).forEach(addUrl);
+    addUrl(p.video_url);
+  }
+
+  // Fichiers du dossier propre de l'utilisateur dans le bucket des médias
+  const { data: files, error: lErr } = await admin.storage.from(MEDIA_BUCKET).list(userId, { limit: 1000 });
+  must(lErr, 'liste des médias');
+  for (const f of files || []) addSupabase(MEDIA_BUCKET, `${userId}/${f.name}`);
+
+  // Avatar
+  addSupabase(AVATAR_BUCKET, `${userId}/avatar`);
+
+  return { supabase, r2Keys };
+}
+
+// Supprime les fichiers. Toute erreur interrompt la purge : les lignes restent pour une nouvelle tentative.
+async function deleteOwnedFiles(admin, userId) {
+  const { supabase, r2Keys } = await collectOwnedFiles(admin, userId);
+
+  for (const [bucket, paths] of supabase) {
+    const list = [...paths];
+    for (let i = 0; i < list.length; i += 100) {
+      const { error } = await admin.storage.from(bucket).remove(list.slice(i, i + 100));
+      if (error) throw new Error(`suppression des fichiers (${bucket}) : ${error.message}`);
+    }
+  }
+
+  if (r2Keys.size) {
+    const r2 = getR2();
+    if (!r2) throw new Error('Cloudflare R2 non configuré : impossible de supprimer les vidéos.');
+    for (const key of r2Keys) {
+      await r2.send(new DeleteObjectCommand({ Bucket: R2_BUCKET, Key: key }));
+    }
+  }
+}
+
+// Anonymise les traces laissées dans les espaces d'autrui (meilleur effort : un échec est journalisé)
+async function anonymizeTraces(admin, userId) {
+  const steps = [
+    ['incident_reports', { reporter_id: null, reporter_name: 'Compte supprimé' }, 'reporter_id'],
+    ['content_examples', { created_by: null }, 'created_by'],
   ];
+  for (const [table, patch, col] of steps) {
+    const { error } = await admin.from(table).update(patch).eq(col, userId);
+    if (error) console.warn(`purge : anonymisation ${table} non effectuée :`, error.message);
+  }
+}
+
+// Efface les données propres à l'utilisateur : fichiers, traces, puis lignes, dans l'ordre des dépendances
+export async function purgeUserData(userId) {
   const admin = getSupabaseAdmin();
-  for (const [table, col] of tables) {
+
+  await deleteOwnedFiles(admin, userId);
+  await anonymizeTraces(admin, userId);
+
+  for (const [table, col] of TABLES) {
     const { error } = await admin.from(table).delete().eq(col, userId);
-    if (error) throw new Error(`Purge ${table} : ${error.message}`);
+    must(error, `purge ${table}`);
   }
 }
 
