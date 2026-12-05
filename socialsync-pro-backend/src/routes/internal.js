@@ -219,26 +219,35 @@ async function purgeExpiredMediaCache(admin, nowIso) {
 
   const r2 = getR2Client();
   const byBucket = new Map();
+  const failedIds = new Set();
 
   for (const row of expiredRows) {
     if (!row.bucket_name || !row.storage_path) continue;
     if (r2 && R2_BUCKET && row.bucket_name === R2_BUCKET) {
-      await r2
-        .send(new DeleteObjectCommand({ Bucket: row.bucket_name, Key: row.storage_path }))
-        .catch(() => {});
+      try {
+        await r2.send(new DeleteObjectCommand({ Bucket: row.bucket_name, Key: row.storage_path }));
+      } catch (err) {
+        // Objet non supprimé : la ligne reste « active » pour une nouvelle tentative
+        failedIds.add(row.id);
+        console.error('purge-media-cache : R2 non supprimé :', row.storage_path, err.message);
+      }
     } else {
       if (!byBucket.has(row.bucket_name)) byBucket.set(row.bucket_name, []);
-      byBucket.get(row.bucket_name).push(row.storage_path);
+      byBucket.get(row.bucket_name).push({ id: row.id, path: row.storage_path });
     }
   }
 
-  for (const [bucket, paths] of byBucket.entries()) {
-    if (paths.length > 0) {
-      await admin.storage.from(bucket).remove(paths).catch(() => {});
+  for (const [bucket, items] of byBucket.entries()) {
+    const { error: rErr } = await admin.storage.from(bucket).remove(items.map((i) => i.path));
+    if (rErr) {
+      console.error(`purge-media-cache : suppression ${bucket} impossible :`, rErr.message);
+      items.forEach((i) => failedIds.add(i.id));
     }
   }
 
-  const ids = expiredRows.map((r) => r.id);
+  const ids = expiredRows.map((r) => r.id).filter((id) => !failedIds.has(id));
+  if (ids.length === 0) return { purged: 0 };
+
   const { error: uErr } = await admin
     .from('team_media_cache')
     .update({ status: 'expired', deleted_at: nowIso })
@@ -250,6 +259,18 @@ async function purgeExpiredMediaCache(admin, nowIso) {
   }
 
   return { purged: ids.length };
+}
+
+// Vérifie qu'une publication est toujours prête à partir : validée et non modifiée depuis.
+// Retourne null si tout est bon, sinon le motif du blocage.
+function blockingReason(post) {
+  if (post.ai_generated_at && !post.reviewed_at) {
+    return 'contenu généré non validé : publication bloquée';
+  }
+  if (!String(post.caption || '').trim()) {
+    return 'légende vide : publication bloquée';
+  }
+  return null;
 }
 
 // GET|POST /api/internal/publish-due
@@ -264,7 +285,7 @@ async function publishDue(req, res) {
 
     const { data: due, error: dErr } = await admin
       .from('editorial_posts')
-      .select('id, owner_id, platform, format, caption, tags, first_comment, media_urls, video_url, publish_attempts')
+      .select('id, owner_id, platform, format, caption, tags, first_comment, media_urls, video_url, publish_attempts, ai_generated_at, reviewed_at')
       .eq('status', 'programme')
       .lte('scheduled_at', nowIso)
       .order('scheduled_at', { ascending: true })
@@ -272,9 +293,22 @@ async function publishDue(req, res) {
     if (dErr) throw new Error(dErr.message);
 
     const credsByOwner = new Map();
-    const results = { claimed: 0, published: 0, failed: 0, skipped: 0, unconfirmed: 0 };
+    const results = { claimed: 0, published: 0, failed: 0, skipped: 0, unconfirmed: 0, blocked: 0 };
 
     for (const post of due || []) {
+      // Contrôle avant tout verrou : une publication non validée ou vide ne part jamais
+      const blocked = blockingReason(post);
+      if (blocked) {
+        const { error: bErr } = await admin
+          .from('editorial_posts')
+          .update({ status: 'brouillon', scheduled_at: null, last_error: blocked, updated_at: nowIso })
+          .eq('id', post.id)
+          .eq('status', 'programme');
+        if (bErr) console.error('publish-due : blocage non enregistré', post.id, bErr.message);
+        results.blocked += 1;
+        continue;
+      }
+
       // Verrou atomique : une seule exécution peut passer le post à « en_cours »
       const { data: claimed, error: cErr } = await admin
         .from('editorial_posts')
