@@ -8,6 +8,8 @@ const AuthContext = createContext(null);
 
 const OWNER_ROLE = 'Propriétaire';
 const RELOAD_EVENTS = ['SIGNED_IN', 'SIGNED_OUT', 'USER_UPDATED'];
+// Message renvoyé quand les CGU ne sont pas encore acceptées : géré par l'écran TermsGate, pas une erreur d'invitation
+const TERMS_MESSAGE = /Acceptez les Conditions/;
 
 // Clés de stockage local utilisées par l'onboarding et les anciennes versions
 const LEGACY_KEYS = ['onboarding_current_step', 'social_accounts_draft', 'claude_key_draft'];
@@ -20,6 +22,7 @@ export function AuthProvider({ children }) {
   const [ownerProfile, setOwnerProfile] = useState(null);
   const [myProfile, setMyProfile] = useState(null);
   const [invitationError, setInvitationError] = useState(null);
+  const [spacesError, setSpacesError] = useState(null);
 
   const currentUserId = useRef(null);
 
@@ -55,8 +58,11 @@ export function AuthProvider({ children }) {
       await api.team.acceptInvitations();
       setInvitationError(null);
     } catch (err) {
-      console.warn('Acceptation des invitations :', err.message);
-      setInvitationError(err.message);
+      // Les CGU non acceptées sont traitées par l'écran d'acceptation, pas comme une erreur d'invitation
+      if (!TERMS_MESSAGE.test(err.message)) {
+        console.warn('Acceptation des invitations :', err.message);
+        setInvitationError(err.message);
+      }
     }
 
     try {
@@ -66,16 +72,17 @@ export function AuthProvider({ children }) {
         .select('owner_id, role')
         .eq('user_id', user.id)
         .eq('status', 'active');
-      if (linksErr) throw linksErr;
+      if (linksErr) throw new Error(linksErr.message);
 
       // Un rattachement à son propre espace est ignoré : l'espace propre est toujours ajouté ci-dessous
       const sharedLinks = (links || []).filter((l) => l.owner_id !== user.id);
 
       // 3. Noms des propriétaires des espaces partagés
       const ownerIds = sharedLinks.map((l) => l.owner_id);
-      const { data: owners } = ownerIds.length
+      const { data: owners, error: ownersErr } = ownerIds.length
         ? await supabase.from('team_member').select('id, name').in('id', ownerIds)
-        : { data: [] };
+        : { data: [], error: null };
+      if (ownersErr) throw new Error(ownersErr.message);
       const names = Object.fromEntries((owners || []).map((o) => [o.id, o.name]));
 
       const ownSpace = {
@@ -107,10 +114,13 @@ export function AuthProvider({ children }) {
       setSpaces(list);
       setActiveSpace(chosen);
       setActiveSpaceId(chosen.ownerId);
+      setSpacesError(null);
 
       await Promise.all([loadOwnerProfile(chosen.ownerId), loadMyProfile(user.id)]);
     } catch (err) {
+      // Erreur visible : l'application affiche un message et un bouton « Réessayer » au lieu de tourner indéfiniment
       console.error('Chargement des espaces :', err);
+      setSpacesError(err.message || 'Impossible de charger vos espaces.');
     }
   }, [loadOwnerProfile, loadMyProfile]);
 
@@ -151,6 +161,7 @@ export function AuthProvider({ children }) {
         setOwnerProfile(null);
         setMyProfile(null);
         setInvitationError(null);
+        setSpacesError(null);
         setActiveSpaceId(null);
       }
     });
@@ -160,6 +171,11 @@ export function AuthProvider({ children }) {
       subscription.unsubscribe();
     };
   }, [loadSpaces]);
+
+  // Nouvelle tentative de chargement des espaces (bouton « Réessayer » de l'application)
+  const retrySpaces = useCallback(async () => {
+    if (session?.user) await loadSpaces(session.user);
+  }, [session, loadSpaces]);
 
   const switchSpace = useCallback(
     async (ownerId) => {
@@ -215,6 +231,8 @@ export function AuthProvider({ children }) {
         isOwner,
         isOwnSpace,
         invitationError,
+        spacesError,
+        retrySpaces,
         ownerProfile,
         ownerName,
         ownerAvatar: ownerProfile?.avatar || '',
