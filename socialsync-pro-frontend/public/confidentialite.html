@@ -15,7 +15,7 @@
 </head>
 <body>
   <h1>Politique de confidentialité</h1>
-  <p>Dernière mise à jour : 1er novembre 2026 · Version 2026-11-01</p>
+  <p>Dernière mise à jour : 5 décembre 2026 · Version 2026-12-05</p>
 
   <h2>1. Responsable du traitement</h2>
   <p>
@@ -27,11 +27,12 @@
   <h2>2. Données collectées</h2>
   <ul>
     <li>Identité et contact : nom, adresse e-mail, fuseau horaire, photo et bio facultatives.</li>
-    <li>Contenus : briefs, légendes, scripts, thèmes, thématiques, médias téléversés.</li>
+    <li>Contenus : briefs, légendes, scripts, thèmes, thématiques, calendrier de référence importé.</li>
+    <li>Médias : images et vidéos que vous téléversez, ainsi que les clips courts générés à partir de vos vidéos longues.</li>
     <li>Acceptation des CGU : date et version acceptées.</li>
     <li>Journaux techniques : erreurs et événements nécessaires au fonctionnement et à la sécurité.</li>
     <li>Clés et identifiants de réseaux sociaux : chiffrés côté serveur, jamais réaffichés après enregistrement.</li>
-    <li>Signalements : type, description, page et date.</li>
+    <li>Signalements : type, description, page, date, et nom du membre qui a signalé le problème.</li>
   </ul>
 
   <h2>3. Finalités et bases légales</h2>
@@ -39,6 +40,8 @@
     <tr><th>Finalité</th><th>Base légale</th></tr>
     <tr><td>Fourniture du service</td><td>Exécution du contrat</td></tr>
     <tr><td>Rédaction assistée par intelligence artificielle</td><td>Exécution du contrat (à votre demande)</td></tr>
+    <tr><td>Création de shorts à partir d'une vidéo longue (analyse de la vidéo, découpe, sous-titres)</td><td>Exécution du contrat (à votre demande)</td></tr>
+    <tr><td>Stockage des vidéos et des médias</td><td>Exécution du contrat</td></tr>
     <tr><td>Publication sur vos comptes</td><td>Exécution du contrat (à votre demande)</td></tr>
     <tr><td>Signalements et sécurité</td><td>Intérêt légitime</td></tr>
     <tr><td>Conservation des preuves d'acceptation des CGU</td><td>Intérêt légitime (preuve du consentement)</td></tr>
@@ -48,36 +51,41 @@
   <ul>
     <li>Supabase : base de données et stockage des médias.</li>
     <li>Vercel : hébergement de l'interface et de l'API.</li>
+    <li>Cloudflare : stockage des vidéos téléversées et des clips générés.</li>
+    <li>Google (API Gemini) : analyse des vidéos longues pour la création de shorts (passages retenus et sous-titres). Ce traitement utilise l'offre payante de l'API, dont les conditions interdisent à Google de réutiliser ces contenus pour améliorer ses produits.</li>
     <li>Resend : envoi des e-mails transactionnels (invitations, alertes, rappels).</li>
-    <li>Anthropic : génération de contenus, avec la clé d'API du propriétaire de l'espace.</li>
+    <li>Anthropic : génération de contenus avec la clé d'API du propriétaire de l'espace, et relecture des images d'aperçu des shorts.</li>
     <li>GitHub : exécution des tâches automatiques planifiées.</li>
     <li>Meta (Facebook, Instagram), Google (YouTube), TikTok : publication et statistiques, uniquement pour les comptes que vous reliez.</li>
   </ul>
 
   <h2>5. Transferts hors Union européenne</h2>
   <p>
-    Certains prestataires sont établis aux États-Unis. Les transferts sont encadrés par les clauses contractuelles types
-    ou le cadre applicable à chaque prestataire.
+    Plusieurs de ces prestataires sont établis aux États-Unis, notamment Cloudflare, Google, Anthropic, Vercel et GitHub.
+    Les transferts sont encadrés par les clauses contractuelles types ou par le cadre applicable à chaque prestataire.
   </p>
 
   <h2>6. Durées de conservation</h2>
   <ul>
     <li>Compte actif : pendant toute la durée d'utilisation.</li>
-    <li>Compte désactivé : suppression définitive 30 jours après la désactivation.</li>
+    <li>Compte désactivé : suppression définitive 30 jours après la désactivation, sauf réactivation.</li>
+    <li>Vidéos téléversées dans l'espace d'équipe : 10 jours après leur dépôt, puis suppression automatique.</li>
+    <li>Clips générés : 14 jours après leur création, puis suppression automatique.</li>
+    <li>Médiathèque (images et fichiers) : jusqu'à votre suppression ou la suppression du compte.</li>
     <li>Signalements : 12 mois après leur traitement.</li>
-    <li>Médias publics : supprimés avec le compte, dans la limite des délais techniques du stockage.</li>
   </ul>
 
   <h2>7. Vos droits</h2>
   <p>
     Vous disposez des droits d'accès, de rectification, d'effacement, de limitation, d'opposition et de portabilité.
     Pour les exercer : <a href="mailto:tossouprecieux29@gmail.com">tossouprecieux29@gmail.com</a>.
-    Vous pouvez également saisir l'autorité de contrôle compétente, en Bénin ou dans votre pays de résidence.
+    Vous pouvez également saisir l'autorité de protection des données de votre pays de résidence.
   </p>
 
   <h2>8. Sécurité</h2>
   <p>
-    Chiffrement des secrets, contrôle d'accès par espace et par rôle, limitation des débits.
+    Chiffrement des secrets, contrôle d'accès par espace et par rôle, limitation des débits, et stockage privé des vidéos
+    accessibles uniquement par des liens temporaires.
     Aucun système n'est totalement exempt de risque.
   </p>
 
