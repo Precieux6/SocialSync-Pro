@@ -2,8 +2,8 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../../services/api';
 
-const MAX_TEXT = 300;
-const MAX_COUNT = 20;
+const DEFAULT_MAX_TEXT = 1000;
+const DEFAULT_MAX_COUNT = 20;
 
 const input =
   'w-full bg-[#F4EFE6] border border-[#E2D5C3] rounded-xl p-3 text-xs text-stone-900 focus:outline-none focus:border-gold-500';
@@ -15,8 +15,13 @@ const btnSecondary =
 const btnDanger =
   'px-3 py-1.5 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-bold hover:bg-red-100 disabled:opacity-50';
 
+// Longueur en caractères (les emojis et accents comptent pour un caractère, comme côté serveur)
+const lengthOf = (s) => Array.from(s || '').length;
+
 export default function CallToActionsManager({ notify, canWrite = true }) {
   const [items, setItems] = useState(null);
+  const [maxText, setMaxText] = useState(DEFAULT_MAX_TEXT);
+  const [maxCount, setMaxCount] = useState(DEFAULT_MAX_COUNT);
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
   const [editingId, setEditingId] = useState(null);
@@ -26,6 +31,8 @@ export default function CallToActionsManager({ notify, canWrite = true }) {
     try {
       const r = await api.ctas.list();
       setItems(r.ctas || []);
+      if (r.maxText) setMaxText(r.maxText);
+      if (r.max) setMaxCount(r.max);
     } catch (e) {
       notify(e.message);
       setItems([]);
@@ -54,9 +61,14 @@ export default function CallToActionsManager({ notify, canWrite = true }) {
     }
   };
 
+  const draftLength = lengthOf(draft);
+  const draftTooLong = draftLength > maxText;
+  const editLength = lengthOf(editText);
+  const editTooLong = editLength > maxText;
+
   const add = async () => {
     const text = draft.trim();
-    if (!text) return;
+    if (!text || lengthOf(text) > maxText) return;
     const ok = await run(() => api.ctas.create({ text }), 'Call-to-action ajouté.');
     if (ok) setDraft('');
   };
@@ -83,6 +95,10 @@ export default function CallToActionsManager({ notify, canWrite = true }) {
       notify('Le call-to-action ne peut pas être vide.');
       return;
     }
+    if (lengthOf(text) > maxText) {
+      notify(`Call-to-action trop long : ${lengthOf(text)} / ${maxText} caractères.`);
+      return;
+    }
     const ok = await run(() => api.ctas.update(item.id, { text }), 'Call-to-action modifié.');
     if (ok) cancelEdit();
   };
@@ -97,14 +113,14 @@ export default function CallToActionsManager({ notify, canWrite = true }) {
   }
 
   const activeCount = items.filter((i) => i.enabled).length;
-  const full = items.length >= MAX_COUNT;
+  const full = items.length >= maxCount;
 
   return (
     <div className="space-y-4">
       <p className="text-xs text-stone-600">
         Cochez les call-to-action à utiliser. Pour chaque légende, Claude choisit celui qui convient le mieux au sujet,
         et son texte exact est ajouté en fin de légende. Modifier ou supprimer un call-to-action n'affecte que les prochaines rédactions.
-        {' '}Actifs : <strong>{activeCount}</strong> · Total : <strong>{items.length} / {MAX_COUNT}</strong>
+        {' '}Actifs : <strong>{activeCount}</strong> · Total : <strong>{items.length} / {maxCount}</strong>
       </p>
 
       {canWrite && (
@@ -113,23 +129,23 @@ export default function CallToActionsManager({ notify, canWrite = true }) {
             Nouveau call-to-action
           </label>
           <textarea
-            rows={2}
-            maxLength={MAX_TEXT}
+            rows={6}
             value={draft}
             disabled={busy || full}
             onChange={(e) => setDraft(e.target.value)}
-            placeholder="Ex. : Écrivez-moi en message privé pour réserver votre séance 💬"
+            placeholder="Ex. : Abonne-toi à ma lettre du jeudi : https://..."
             className={input}
           />
           <div className="flex items-center justify-between gap-3">
-            <span className="text-[10px] text-stone-500">
-              {draft.length} / {MAX_TEXT}
-              {full && ' · limite atteinte'}
+            <span className={`text-[10px] tabular-nums ${draftTooLong ? 'text-red-700 font-bold' : 'text-stone-500'}`}>
+              {draftLength} / {maxText}
+              {draftTooLong && ` · ${draftLength - maxText} caractère(s) en trop : raccourcissez le texte`}
+              {full && ' · limite de call-to-action atteinte'}
             </span>
             <button
               type="button"
               onClick={add}
-              disabled={busy || full || !draft.trim()}
+              disabled={busy || full || !draft.trim() || draftTooLong}
               className={btnPrimary}
             >
               {busy ? 'Enregistrement...' : 'Ajouter le call-to-action'}
@@ -168,16 +184,21 @@ export default function CallToActionsManager({ notify, canWrite = true }) {
 
                 <div className="flex-1 min-w-0">
                   {editing ? (
-                    <textarea
-                      rows={2}
-                      maxLength={MAX_TEXT}
-                      value={editText}
-                      disabled={busy}
-                      onChange={(e) => setEditText(e.target.value)}
-                      className={input}
-                    />
+                    <>
+                      <textarea
+                        rows={6}
+                        value={editText}
+                        disabled={busy}
+                        onChange={(e) => setEditText(e.target.value)}
+                        className={input}
+                      />
+                      <span className={`block mt-1 text-[10px] tabular-nums ${editTooLong ? 'text-red-700 font-bold' : 'text-stone-500'}`}>
+                        {editLength} / {maxText}
+                        {editTooLong && ` · ${editLength - maxText} caractère(s) en trop`}
+                      </span>
+                    </>
                   ) : (
-                    <p className="text-xs text-stone-800 whitespace-pre-line leading-relaxed">{item.text}</p>
+                    <p className="text-xs text-stone-800 whitespace-pre-line leading-relaxed break-words">{item.text}</p>
                   )}
                 </div>
               </div>
@@ -189,7 +210,12 @@ export default function CallToActionsManager({ notify, canWrite = true }) {
                       <button type="button" onClick={cancelEdit} disabled={busy} className={btnSecondary}>
                         Annuler
                       </button>
-                      <button type="button" onClick={() => saveEdit(item)} disabled={busy} className={btnPrimary}>
+                      <button
+                        type="button"
+                        onClick={() => saveEdit(item)}
+                        disabled={busy || editTooLong}
+                        className={btnPrimary}
+                      >
                         Enregistrer
                       </button>
                     </>
