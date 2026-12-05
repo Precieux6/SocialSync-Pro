@@ -4,6 +4,7 @@ import { api, uploadFile } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { supabase } from '../supabaseClient';
 import { ClaudeKeyForm, ReferenceCalendarForm } from '../components/setup/SetupForms';
+import CallToActionsManager from '../components/setup/CallToActionsManager';
 import WeeklyTemplate from '../components/template/WeeklyTemplate';
 
 export const TIMEZONES = [
@@ -283,6 +284,14 @@ export default function ProfilePage({ notify }) {
                 className="w-5 h-5 accent-stone-900 shrink-0"
               />
             </label>
+          </div>
+        )}
+
+        {/* Call-to-action : ajoutés en fin de légende lors de la rédaction. Non visible pour le relecteur. */}
+        {!isReadOnly && (
+          <div className="pt-6 border-t border-[#E2D5C3] space-y-3">
+            <h4 className="font-serif font-bold text-sm text-stone-900">Call-to-action des légendes</h4>
+            <CallToActionsManager notify={notify} canWrite={!isReadOnly} />
           </div>
         )}
 
