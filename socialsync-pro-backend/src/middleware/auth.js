@@ -7,13 +7,13 @@ dotenv.config();
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-// Routes accessibles même si le compte est désactivé : réactivation, suppression, export
+// Routes accessibles même si le compte est désactivé : réactivation, suppression
 const DEACTIVATION_EXEMPT_PREFIXES = ['/api/account'];
-// Routes accessibles sans acceptation des CGU : compte, acceptation, et acceptation des CGU elle-même
+// Routes accessibles sans acceptation des CGU : compte et acceptation elle-même
 const TERMS_EXEMPT_PREFIXES = ['/api/account', '/api/profile/terms'];
 
-// GET /api/profile doit rester lisible sans acceptation : il indique au front d'afficher l'écran CGU.
-// Seule la lecture (GET) est exemptée, pas les autres méthodes sur ce chemin.
+// GET /api/profile reste lisible sans acceptation : il indique au front d'afficher l'écran CGU
+// et crée la fiche si elle n'existe pas encore.
 const isProfileRead = (method, path) => method === 'GET' && path === '/api/profile';
 
 export const requireAuth = async (req, res, next) => {
@@ -61,9 +61,10 @@ export const requireAuth = async (req, res, next) => {
         });
       }
 
-      // Le profil n'existe pas encore (première connexion) : il est créé par GET /api/profile
+      // Pas de fiche, ou CGU d'une ancienne version : accès refusé tant que les CGU ne sont pas acceptées.
+      // Aucune contournement possible par l'absence de fiche.
       const accepted = profile?.terms_version === TERMS_VERSION;
-      if (!termsExempt && profile && !accepted) {
+      if (!termsExempt && !accepted) {
         return res.status(451).json({
           success: false,
           code: 'TERMS_REQUIRED',
