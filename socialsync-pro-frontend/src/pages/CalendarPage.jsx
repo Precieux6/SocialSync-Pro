@@ -5,7 +5,7 @@ import { useAuth } from '../context/AuthContext';
 import DayPage from './DayPage';
 import AiStatusPanel from '../components/calendar/AiStatusPanel';
 import {
-  MONTH_NAMES, addDays, buildMonthWeeks, buildWeek, dayMonth, shortDate, todayIso, startOfWeek,
+  MONTH_NAMES, addDays, buildMonthWeeks, buildWeek, dayMonth, shortDate, todayIso,
 } from '../utils/calendarGrid';
 import { FORMATS } from '../constants/formats';
 
@@ -28,7 +28,13 @@ const STATUS_LABEL = {
   echec: 'Échec',
 };
 
+// Une publication en erreur de rédaction est signalée tant qu'elle n'a pas été rédigée
+const isGenError = (post) => Boolean(post.gen_error) && !post.ai_generated_at;
+
 const badgeOf = (post) => {
+  if (isGenError(post)) {
+    return { label: 'Erreur', style: 'bg-red-100 text-red-700 border-red-200' };
+  }
   if (post.ai_generated_at && !post.reviewed_at && post.status === 'brouillon') {
     return { label: 'À valider', style: 'bg-amber-100 text-amber-800 border-amber-200' };
   }
@@ -134,9 +140,6 @@ export default function CalendarPage({ notify }) {
   // Progression de la rédaction manuelle : dernier créneau rédigé, nombre de publications
   const [progress, setProgress] = useState(null);
 
-  // La semaine suivante : c'est là qu'on affiche le panneau de statut
-  const nextWeekStart = addDays(startOfWeek(today), 7);
-
   useEffect(() => {
     const onHash = () => setRoute(routeFromHash());
     window.addEventListener('hashchange', onHash);
@@ -210,11 +213,13 @@ export default function CalendarPage({ notify }) {
     setBusyWeek(weekStart);
     setProgress({ weekStart, date: null, label: null, produced: 0 });
     let produced = 0;
+    let failed = 0;
     try {
       for (let step = 0; step < 120; step++) {
         const r = await api.ai.generateWeek(weekStart);
         if (r.done) break;
         produced += r.generated || 0;
+        failed += r.failed || 0;
         const cur = Array.isArray(r.current) && r.current.length ? r.current[0] : null;
         setProgress({
           weekStart,
@@ -222,10 +227,17 @@ export default function CalendarPage({ notify }) {
           label: cur ? libelleOf(cur) : null,
           produced,
         });
+        // Arrêt à la première erreur : sans cela, la même publication serait retentée jusqu'à 120 fois.
+        // Relancer « Rédiger » reprend ensuite les publications restantes.
+        if (r.failed > 0) break;
       }
-      notify(produced
-        ? `${produced} élément(s) rédigé(s) pour la semaine du ${shortDate(weekStart)}.`
-        : 'Rien à rédiger : cette semaine est déjà prête.');
+      if (failed > 0) {
+        notify(`${failed} publication(s) en erreur. Voir le panneau de la semaine, corrigez la cause puis relancez « Rédiger ».`);
+      } else {
+        notify(produced
+          ? `${produced} élément(s) rédigé(s) pour la semaine du ${shortDate(weekStart)}.`
+          : 'Rien à rédiger : cette semaine est déjà prête.');
+      }
     } catch (e) {
       notify(e.message);
     } finally {
@@ -389,8 +401,14 @@ export default function CalendarPage({ notify }) {
                   </div>
                 </div>
 
-                {canEdit && week.weekStart === nextWeekStart && (
-                  <AiStatusPanel notify={notify} autoGenerate={autoGenerate} />
+                {canEdit && (
+                  <AiStatusPanel
+                    weekStart={week.weekStart}
+                    notify={notify}
+                    autoGenerate={autoGenerate}
+                    busy={busy}
+                    canCheckKey={userRole !== READ_ONLY_ROLE}
+                  />
                 )}
 
                 <div className="grid grid-cols-7 gap-2">
@@ -424,11 +442,17 @@ export default function CalendarPage({ notify }) {
 
                         {dayPosts.map((post) => {
                           const badge = badgeOf(post);
+                          const failed = isGenError(post);
                           return (
                             <button
                               key={post.id}
                               onClick={() => openPost(post)}
-                              className="w-full text-left rounded-lg border border-[#E2D5C3] bg-[#FAF7F2] hover:border-gold-500 p-1.5 transition-all"
+                              title={failed ? `Erreur de rédaction : ${post.gen_error}` : undefined}
+                              className={`w-full text-left rounded-lg border p-1.5 transition-all ${
+                                failed
+                                  ? 'border-red-300 bg-red-50 hover:border-red-500'
+                                  : 'border-[#E2D5C3] bg-[#FAF7F2] hover:border-gold-500'
+                              }`}
                             >
                               <span className="text-[10px] font-bold text-stone-800 block leading-tight">
                                 {post.format}{post.is_adhoc ? ' · hors plan' : ''}
