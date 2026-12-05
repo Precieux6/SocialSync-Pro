@@ -110,8 +110,14 @@ router.post('/generate-prompt', (req, res) => {
   });
 });
 
-// GET /api/ai/status : état informatif de la rédaction (lecture seule, aucun appel à Anthropic)
+// GET /api/ai/status?weekStart=AAAA-MM-JJ : progression détaillée de la rédaction d'une semaine.
+// Lecture seule, aucun appel à Anthropic. Sert au suivi jour par jour dans l'interface.
 router.get('/status', requireRole(...WRITE_ROLES), async (req, res) => {
+  const weekStart = String(req.query?.weekStart || '');
+  if (!isWeekStart(weekStart)) {
+    return res.status(400).json({ success: false, error: 'Semaine invalide (un lundi au format AAAA-MM-JJ).' });
+  }
+
   try {
     const [keyRes, refRes] = await Promise.all([
       req.db.rpc('get_space_ai_key', { p_owner: req.ownerId }),
@@ -120,57 +126,66 @@ router.get('/status', requireRole(...WRITE_ROLES), async (req, res) => {
     if (keyRes.error) throw new Error('lecture de la clé impossible');
     if (refRes.error) throw new Error('lecture du calendrier impossible');
 
-    const keyStored = Boolean(keyRes.data);
     const keyReadable = Boolean(decryptSecret(keyRes.data));
     const hasReference = Boolean(refRes.data?.content);
 
-    const { data: weeks, error: wErr } = await req.db
+    const { data: theme, error: tErr } = await req.db
       .from('weeks_themes')
-      .select('week_start, title, gen_requested_at, gen_done_at')
+      .select('title, gen_requested_at, gen_done_at')
       .eq('owner_id', req.ownerId)
-      .not('gen_requested_at', 'is', null)
-      .order('gen_requested_at', { ascending: false })
-      .limit(10);
-    if (wErr) throw new Error(wErr.message);
+      .eq('week_start', weekStart)
+      .maybeSingle();
+    if (tErr) throw new Error(tErr.message);
 
-    const pending = (weeks || []).filter(
-      (w) => !w.gen_done_at || new Date(w.gen_done_at) < new Date(w.gen_requested_at)
-    );
+    const { data: progress, error: pErr } = await req.db
+      .rpc('ai_week_progress', { p_owner: req.ownerId, p_week: weekStart });
+    if (pErr) throw new Error(pErr.message);
 
     const { data: failed, error: fErr } = await req.db
       .from('editorial_posts')
-      .select('id, post_date, format, last_error')
+      .select('id, post_date, format, gen_error, gen_error_at')
       .eq('owner_id', req.ownerId)
       .eq('is_adhoc', false)
-      .eq('status', 'echec')
-      .order('updated_at', { ascending: false })
-      .limit(5);
+      .eq('platform', 'instagram')
+      .not('gen_error', 'is', null)
+      .gte('post_date', weekStart)
+      .lte('post_date', weekStart.slice(0, 8) + String(Number(weekStart.slice(8)) + 6).padStart(2, '0'))
+      .order('gen_error_at', { ascending: false })
+      .limit(20);
     if (fErr) throw new Error(fErr.message);
 
-    const { count: toReview, error: rErr } = await req.db
-      .from('editorial_posts')
-      .select('id', { count: 'exact', head: true })
-      .eq('owner_id', req.ownerId)
-      .eq('is_adhoc', false)
-      .eq('status', 'brouillon')
-      .not('ai_generated_at', 'is', null)
-      .is('reviewed_at', null);
-    if (rErr) throw new Error(rErr.message);
+    const days = (progress || []).map((d) => ({
+      date: d.post_date,
+      total: d.total,
+      ready: d.ready,
+      failed: d.failed,
+    }));
+    const total = days.reduce((acc, d) => acc + d.total, 0);
+    const ready = days.reduce((acc, d) => acc + d.ready, 0);
+    const failedCount = days.reduce((acc, d) => acc + d.failed, 0);
+
+    const inProgress = Boolean(theme?.gen_requested_at)
+      && (!theme.gen_done_at || new Date(theme.gen_done_at) < new Date(theme.gen_requested_at));
 
     res.json({
       success: true,
-      key: { configured: keyStored, readable: keyReadable },
+      weekStart,
+      key: { configured: Boolean(keyRes.data), readable: keyReadable },
       reference: hasReference,
-      autoGenerate: null, // lu par GET /api/profile (automation.autoGenerate)
       model: CLAUDE_MODEL,
-      queue: pending.map((w) => ({
-        weekStart: w.week_start,
-        title: w.title,
-        requestedAt: w.gen_requested_at,
+      theme: theme?.title ?? null,
+      inProgress,
+      requestedAt: theme?.gen_requested_at ?? null,
+      doneAt: theme?.gen_done_at ?? null,
+      summary: { total, ready, remaining: total - ready - failedCount, failed: failedCount },
+      days,
+      failedPosts: (failed || []).map((f) => ({
+        id: f.id,
+        date: f.post_date,
+        format: f.format,
+        error: f.gen_error,
+        at: f.gen_error_at,
       })),
-      recentWeeks: (weeks || []).slice(0, 5),
-      failedPosts: failed || [],
-      toReview: toReview ?? 0,
       checkedAt: new Date().toISOString(),
     });
   } catch (err) {
@@ -207,6 +222,7 @@ router.post('/check-key', requireRole(...WRITE_ROLES), async (req, res) => {
 
 // POST /api/ai/generate-week : une étape de rédaction pour la semaine commençant le lundi weekStart.
 // Appelée en boucle par l'interface. Une étape = une publication ou une partie de script.
+// La réponse indique la publication traitée (current) et l'erreur éventuelle, sans la masquer.
 router.post('/generate-week', requireRole(...WRITE_ROLES), async (req, res) => {
   const weekStart = String(req.body?.weekStart || '');
   if (!isWeekStart(weekStart)) {
