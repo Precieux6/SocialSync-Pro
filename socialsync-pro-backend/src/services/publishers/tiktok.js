@@ -3,6 +3,7 @@
 // Seul le format « Vidéo courte » est pris en charge. L'application doit être validée par TikTok,
 // sinon les publications restent en mode privé.
 const API = 'https://open.tiktokapis.com/v2';
+const SUPPORTED_FORMATS = ['Vidéo courte'];
 const CAPTION_MAX = 2200;
 const POLL_MS = 5_000;
 const POLL_MAX = 8;              // environ 40 s de suivi, puis on rend la main
@@ -35,6 +36,9 @@ async function api(path, token, body) {
 
 // Retourne { externalId, warning }. externalId = identifiant de publication TikTok.
 export async function publishTikTok(post, { userToken } = {}) {
+  if (!SUPPORTED_FORMATS.includes(post.format)) {
+    throw new TikTokError(`le format « ${post.format} » n'est pas pris en charge par cette voie.`);
+  }
   if (!userToken) throw new TikTokError('jeton utilisateur absent.');
   if (!post.video_url || !HTTPS_RE.test(post.video_url)) {
     throw new TikTokError('aucune vidéo associée (URL https requise).');
@@ -59,6 +63,6 @@ export async function publishTikTok(post, { userToken } = {}) {
       throw new TikTokError(`publication refusée (${status.fail_reason || 'raison inconnue'}).`);
     }
   }
-  // Toujours en cours : on considère la publication lancée, le statut sera vérifiable côté TikTok
+  // Toujours en cours : la publication est lancée, le statut reste à vérifier côté TikTok
   return { externalId: publishId, warning: 'Publication lancée, statut final non confirmé.' };
 }
