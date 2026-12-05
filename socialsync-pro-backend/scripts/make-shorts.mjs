@@ -3,6 +3,7 @@
 // chacun publié sur Instagram, Facebook, TikTok et YouTube, en brouillons à valider.
 // Gemini analyse la vidéo (passages, sous-titres). Claude relit l'image et rédige les légendes.
 // Sources : bucket privé R2_BUCKET. Clips publics : bucket dédié R2_CLIPS_BUCKET.
+// Variable optionnelle SHORTS_TARGET_DATE (lundi AAAA-MM-JJ) pour tester une autre semaine.
 import 'dotenv/config';
 import fs from 'fs';
 import os from 'os';
@@ -16,7 +17,14 @@ import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3
 import { GoogleGenAI, Type, createPartFromUri, createUserContent } from '@google/genai';
 import Anthropic from '@anthropic-ai/sdk';
 import { decryptSecret } from '../src/utils/crypto.js';
-import { addDays, dayIndexOf, isoWeekNumber, parisToday, startOfWeek } from '../src/services/calendarBlocks.js';
+import {
+  addDays,
+  dayIndexOf,
+  isoWeekNumber,
+  isValidIsoDate,
+  parisToday,
+  startOfWeek,
+} from '../src/services/calendarBlocks.js';
 
 const run = promisify(execFile);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -31,6 +39,7 @@ const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
 const MAX_REF_CHARS = 20000;
 const MAX_SCRIPT_CHARS = 30000;
+const TARGET_DATE = (process.env.SHORTS_TARGET_DATE || '').trim();
 
 const CAPTION_LIMITS = { instagram: 2200, facebook: 2200, tiktok: 2200, youtube: 5000 };
 
@@ -52,7 +61,14 @@ if (process.env.R2_CLIPS_BUCKET === process.env.R2_BUCKET) {
   process.exit(1);
 }
 
-// Le cron se déclenche à 5 h et 6 h UTC : seule l'exécution de 7 h à Paris est traitée
+// Date cible : doit être un lundi au format AAAA-MM-JJ
+if (TARGET_DATE && (!isValidIsoDate(TARGET_DATE) || dayIndexOf(TARGET_DATE) !== 0)) {
+  console.error(`SHORTS_TARGET_DATE invalide : « ${TARGET_DATE} » (attendu : un lundi au format AAAA-MM-JJ).`);
+  process.exit(1);
+}
+
+// Le cron se déclenche à 5 h et 6 h UTC : seule l'exécution de 7 h à Paris est traitée.
+// Une exécution manuelle (workflow_dispatch) n'est jamais filtrée par l'heure.
 const isManual = process.env.GITHUB_EVENT_NAME === 'workflow_dispatch';
 const parisHour = Number(
   new Intl.DateTimeFormat('fr-FR', { timeZone: 'Europe/Paris', hour: '2-digit', hourCycle: 'h23' }).format(new Date())
@@ -78,6 +94,9 @@ const r2 = new S3Client({
 });
 
 const gemini = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+
+// Compteurs de coût, remis à zéro pour chaque vidéo et cumulés dans le résumé
+const costs = { geminiCalls: 0, claudeCalls: 0 };
 
 // ---------- Utilitaires ----------
 
@@ -158,6 +177,7 @@ Réponds uniquement en JSON conforme au schéma.`;
 
 async function analyzeWithGemini(localPath, scriptHint) {
   let file = await gemini.files.upload({ file: localPath, config: { mimeType: 'video/mp4' } });
+  costs.geminiCalls += 1;
   try {
     while (file.state === 'PROCESSING') {
       await sleep(5000);
@@ -165,6 +185,7 @@ async function analyzeWithGemini(localPath, scriptHint) {
     }
     if (file.state !== 'ACTIVE') throw new Error(`fichier Gemini ${file.state}`);
 
+    costs.geminiCalls += 1;
     const res = await gemini.models.generateContent({
       model: GEMINI_MODEL,
       contents: createUserContent([createPartFromUri(file.uri, file.mimeType), gemPrompt(scriptHint)]),
@@ -226,6 +247,7 @@ async function writeCaptions({ apiKey, reference, hook, transcript, frameB64 }) 
   const system = [{ type: 'text', text: CAPTION_SYSTEM }];
   if (reference) system.push({ type: 'text', text: `CALENDRIER DE RÉFÉRENCE :\n${reference}` });
 
+  costs.claudeCalls += 1;
   const response = await client.messages.create({
     model: CLAUDE_MODEL,
     max_tokens: 2000,
@@ -305,6 +327,10 @@ async function saveShortRow(row, sourcePostId) {
 // ---------- Traitement d'une publication longue ----------
 
 async function processLongPost(post, apiKey, reference) {
+  const started = Date.now();
+  costs.geminiCalls = 0;
+  costs.claudeCalls = 0;
+
   const weekStart = startOfWeek(post.post_date);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shorts-'));
   const src = path.join(dir, 'source.mp4');
@@ -312,7 +338,11 @@ async function processLongPost(post, apiKey, reference) {
 
   try {
     const m = /^r2:\/\/([^/]+)\/(.+)$/.exec(post.video_url || '');
-    if (!m) throw new Error('vidéo non stockée sur R2 (r2:// attendu)');
+    if (!m) {
+      throw new Error(
+        "vidéo non stockée sur R2 (référence r2:// attendue) : redéposez la vidéo depuis « À tourner » ou le calendrier"
+      );
+    }
     const obj = await r2.send(new GetObjectCommand({ Bucket: m[1], Key: m[2] }));
     await pipeline(obj.Body, fs.createWriteStream(src));
 
@@ -377,7 +407,12 @@ async function processLongPost(post, apiKey, reference) {
       .eq('id', post.id);
     if (doneErr) throw new Error(`marquage de la source : ${doneErr.message}`);
 
-    return report;
+    return {
+      ...report,
+      durationSec: Math.round((Date.now() - started) / 1000),
+      geminiCalls: costs.geminiCalls,
+      claudeCalls: costs.claudeCalls,
+    };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -386,8 +421,8 @@ async function processLongPost(post, apiKey, reference) {
 // ---------- Point d'entrée ----------
 
 async function main() {
-  const monday = startOfWeek(parisToday());
-  console.log(`Semaine du lundi ${monday} : recherche des vidéos longues.`);
+  const monday = TARGET_DATE || startOfWeek(parisToday());
+  console.log(`Semaine du lundi ${monday}${TARGET_DATE ? ' (date forcée par SHORTS_TARGET_DATE)' : ''} : recherche des vidéos longues.`);
 
   const { data: posts, error } = await db
     .from('editorial_posts')
@@ -417,7 +452,18 @@ async function main() {
   }
 
   console.log(`Vidéos à traiter : ${byVideo.size}`);
-  const summary = { processed: 0, created: 0, conflicts: 0, errors: 0 };
+  const summary = {
+    monday,
+    processed: 0,
+    created: 0,
+    replaced: 0,
+    alreadyDone: 0,
+    conflicts: 0,
+    errors: 0,
+    geminiCalls: 0,
+    claudeCalls: 0,
+    videos: [],
+  };
   const settingsByOwner = new Map();
 
   for (const post of byVideo.values()) {
@@ -440,10 +486,25 @@ async function main() {
 
       console.log(`→ Publication ${post.id} (${post.post_date})`);
       const r = await processLongPost(post, apiKey, reference);
+
       summary.processed += 1;
-      summary.created += r.cree + r.remplace;
+      summary.created += r.cree;
+      summary.replaced += r.remplace;
+      summary.alreadyDone += r.deja;
       summary.conflicts += r.conflit;
-      console.log(`  créés : ${r.cree}, remplacés : ${r.remplace}, déjà présents : ${r.deja}, conflits : ${r.conflit}`);
+      summary.geminiCalls += r.geminiCalls;
+      summary.claudeCalls += r.claudeCalls;
+      summary.videos.push({
+        id: post.id,
+        durationSec: r.durationSec,
+        geminiCalls: r.geminiCalls,
+        claudeCalls: r.claudeCalls,
+      });
+
+      console.log(
+        `  créés : ${r.cree}, remplacés : ${r.remplace}, déjà présents : ${r.deja}, conflits : ${r.conflit}`
+        + ` · ${r.durationSec} s · Gemini : ${r.geminiCalls} · Claude : ${r.claudeCalls}`
+      );
     } catch (err) {
       summary.errors += 1;
       console.error(`  Échec pour ${post.id} : ${err.message}`);
