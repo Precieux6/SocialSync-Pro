@@ -31,6 +31,7 @@ const SLIDES_MAX = 8;
 const TITLE_MAX = 200;
 const CTA_MAX_TEXT = 300;
 const CTA_MAX_COUNT = 20;
+const GEN_ERROR_MAX = 500;
 const TAG_RE = /^[@#]?[\p{L}\p{N}_.\-]{1,50}$/u;
 
 const LIGHT_LEAD_DAYS = 1;
@@ -174,6 +175,33 @@ function wrapStepError(kind, err) {
   if (err?.status) wrapped.status = err.status;
   if (err?.error) wrapped.error = err.error;
   return wrapped;
+}
+
+// Enregistre l'erreur de rédaction sur chaque publication concernée, pour que l'interface la montre.
+// Un échec d'écriture ici ne masque jamais l'erreur d'origine.
+async function markPostsFailed(db, ownerId, ids, message) {
+  if (!ids.length) return;
+  const { error } = await db
+    .from('editorial_posts')
+    .update({
+      gen_error: String(message).slice(0, GEN_ERROR_MAX),
+      gen_error_at: new Date().toISOString(),
+    })
+    .in('id', ids)
+    .eq('owner_id', ownerId)
+    .neq('status', 'publie');
+  if (error) console.error('markPostsFailed :', error.message);
+}
+
+// Efface l'erreur précédente d'une publication dès qu'elle est rédigée avec succès
+async function clearPostError(db, ownerId, ids) {
+  if (!ids.length) return;
+  const { error } = await db
+    .from('editorial_posts')
+    .update({ gen_error: null, gen_error_at: null })
+    .in('id', ids)
+    .eq('owner_id', ownerId);
+  if (error) console.error('clearPostError :', error.message);
 }
 
 function parseJson(text) {
@@ -464,15 +492,23 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
     };
   });
 
-  const plan = await generateWeek({
-    apiKey,
-    reference,
-    theme,
-    examples,
-    ctas,
-    posts: payloadPosts,
-    deadline,
-  });
+  const batchIds = batch.map((p) => p.id);
+  let plan;
+  try {
+    plan = await generateWeek({
+      apiKey,
+      reference,
+      theme,
+      examples,
+      ctas,
+      posts: payloadPosts,
+      deadline,
+    });
+  } catch (err) {
+    // Toute la publication du lot est marquée en erreur, avec le motif exact
+    await markPostsFailed(db, ownerId, batchIds, err.message);
+    throw err;
+  }
 
   if (!theme) {
     const title = clean(plan.theme_title, TITLE_MAX);
@@ -486,14 +522,19 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
   }
 
   const allowed = new Map(batch.map((p) => [p.id, p]));
+  const answered = new Set();
   let generated = 0;
 
   for (const row of plan.posts) {
     const original = allowed.get(row?.id);
     if (!original) continue;
+    answered.add(original.id);
 
     const body = clean(row.caption, CAPTION_MAX);
-    if (!body) continue;
+    if (!body) {
+      await markPostsFailed(db, ownerId, [original.id], 'Légende vide renvoyée par Claude.');
+      continue;
+    }
 
     // Le call-to-action est ajouté après génération, texte exact, jamais rédigé par Claude
     const caption = withCta(body, pickCta(ctas, row.cta_id));
@@ -529,6 +570,8 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
       ai_generated_at: now,
       reviewed_at: null,
       updated_at: now,
+      gen_error: null,
+      gen_error_at: null,
     };
     if (!SCRIPT_FORMATS.includes(original.format)) {
       update.script = keep('script', clean(row.script, SCRIPT_MAX));
@@ -542,11 +585,16 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
       .neq('status', 'publie');
     if (uErr) {
       console.error('planJob : publication non mise à jour', row.id, uErr.message);
+      await markPostsFailed(db, ownerId, [original.id], `Enregistrement impossible : ${uErr.message}`);
       continue;
     }
 
     generated += 1;
   }
+
+  // Publications du lot que Claude n'a pas renvoyées : signalées pour reprise
+  const missing = batchIds.filter((id) => !answered.has(id));
+  await markPostsFailed(db, ownerId, missing, 'Absente de la réponse de Claude : relancer la rédaction.');
 
   return {
     weekStart,
@@ -554,6 +602,7 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
     requested: batch.length,
     generated,
     current: batch.map((p) => ({ date: p.post_date, format: p.format })),
+    failed: batchIds.length - generated,
   };
 }
 
@@ -587,10 +636,16 @@ async function scriptJob({ db, ownerId, apiKey, reference, post, deadline, maxPa
     for (let i = texts.length + 1; i <= limit; i++) {
       if (deadline && Date.now() > deadline) throw new BudgetExceeded();
       const previous = texts.length ? texts[texts.length - 1].slice(-1200) : '';
-      const text = await generatePart({
-        apiKey, reference, examples, post, subject, theme,
-        part: i, total: parts, previous, references, deadline,
-      });
+      let text;
+      try {
+        text = await generatePart({
+          apiKey, reference, examples, post, subject, theme,
+          part: i, total: parts, previous, references, deadline,
+        });
+      } catch (err) {
+        await markPostsFailed(db, ownerId, [post.id], `Script partie ${i}/${parts} : ${err.message}`);
+        throw err;
+      }
       texts.push(text);
 
       const { error: sErr } = await db
@@ -608,11 +663,14 @@ async function scriptJob({ db, ownerId, apiKey, reference, post, deadline, maxPa
   }
 
   const script = clean(texts.join('\n\n'), SCRIPT_MAX);
-  if (!script) return { weekStart, kind: 'script', requested: 1, generated: 0, current: [] };
+  if (!script) {
+    await markPostsFailed(db, ownerId, [post.id], 'Script vide après assemblage.');
+    return { weekStart, kind: 'script', requested: 1, generated: 0, current: [] };
+  }
 
   const { error } = await db
     .from('editorial_posts')
-    .update({ script, script_parts: [], updated_at: new Date().toISOString() })
+    .update({ script, script_parts: [], gen_error: null, gen_error_at: null, updated_at: new Date().toISOString() })
     .eq('id', post.id)
     .eq('owner_id', ownerId)
     .neq('status', 'publie');
@@ -708,6 +766,7 @@ export async function runWeekStep({ db, ownerId, apiKey, reference, weekStart, b
       kind: next.kind,
       requested: r.requested,
       generated: r.generated,
+      failed: r.failed ?? 0,
       partial: Boolean(r.partial),
       current: r.current
         || (next.kind === 'script' ? [{ date: next.post.post_date, format: next.post.format }] : []),
