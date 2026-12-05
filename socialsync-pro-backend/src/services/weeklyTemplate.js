@@ -127,10 +127,16 @@ export function referencesFor(template, dayIndex, format, occurrence = 0) {
   return referencesOf(matches[occurrence] || matches[0] || null);
 }
 
-// Ligne figée : publiée, programmée, en cours, ou saisie à la main.
-// Elle occupe son créneau et n'est jamais supprimée ni réécrite par le modèle.
+// Ligne protégée : elle occupe son créneau et n'est jamais supprimée par le modèle.
+// Est protégée toute ligne publiée, programmée, en cours, modifiée à la main,
+// validée, ou qui contient déjà une légende rédigée.
 const isProtected = (row) =>
-  row.status === 'publie' || row.status === 'programme' || row.status === 'en_cours' || Boolean(row.manual_edited_at);
+  row.status === 'publie'
+  || row.status === 'programme'
+  || row.status === 'en_cours'
+  || Boolean(row.manual_edited_at)
+  || Boolean(row.reviewed_at)
+  || Boolean(String(row.caption || '').trim());
 
 // Le modèle ne décide que de l'heure et du nombre de créneaux, jamais du contenu ni du sujet.
 function planDay(ownerId, list, wanted, date, day) {
@@ -203,7 +209,7 @@ export async function syncFutureFromTemplate(db, ownerId, days, todayIso) {
   for (const day of days) {
     const { data: rows, error } = await db
       .from('editorial_posts')
-      .select('id, post_date, format, platform, week_num, publish_time, brief, status, manual_edited_at, created_at')
+      .select('id, post_date, format, platform, week_num, publish_time, status, caption, reviewed_at, manual_edited_at, created_at')
       .eq('owner_id', ownerId)
       .eq('day_index', day)
       .eq('is_adhoc', false)
