@@ -4,7 +4,7 @@ import Anthropic from '@anthropic-ai/sdk';
 import rateLimit from 'express-rate-limit';
 import { decryptSecret } from '../utils/crypto.js';
 import { requireRole } from '../middleware/auth.js';
-import { isWeekStart } from '../services/calendarBlocks.js';
+import { endOfWeek, isWeekStart } from '../services/calendarBlocks.js';
 import { runContentAutomation, runWeekStep } from '../services/contentPlanner.js';
 
 const router = express.Router();
@@ -149,7 +149,7 @@ router.get('/status', requireRole(...WRITE_ROLES), async (req, res) => {
       .eq('platform', 'instagram')
       .not('gen_error', 'is', null)
       .gte('post_date', weekStart)
-      .lte('post_date', weekStart.slice(0, 8) + String(Number(weekStart.slice(8)) + 6).padStart(2, '0'))
+      .lte('post_date', endOfWeek(weekStart))
       .order('gen_error_at', { ascending: false })
       .limit(20);
     if (fErr) throw new Error(fErr.message);
@@ -177,7 +177,12 @@ router.get('/status', requireRole(...WRITE_ROLES), async (req, res) => {
       inProgress,
       requestedAt: theme?.gen_requested_at ?? null,
       doneAt: theme?.gen_done_at ?? null,
-      summary: { total, ready, remaining: total - ready - failedCount, failed: failedCount },
+      summary: {
+        total,
+        ready,
+        remaining: Math.max(0, total - ready - failedCount),
+        failed: failedCount,
+      },
       days,
       failedPosts: (failed || []).map((f) => ({
         id: f.id,
