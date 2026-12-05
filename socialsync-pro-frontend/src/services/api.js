@@ -291,8 +291,13 @@ export const api = {
     generateNow: () => request('/ai/generate-now', { method: 'POST' }),
     generateWeek: (weekStart) =>
       request('/ai/generate-week', { method: 'POST', body: { weekStart } }),
-    status: () => request('/ai/status'),
-    checkKey: () => request('/ai/check-key', { method: 'POST' }),
+  },
+
+  ctas: {
+    list: () => request('/ctas'),
+    create: (data) => request('/ctas', { method: 'POST', body: data }),
+    update: (id, data) => request(`/ctas/${id}`, { method: 'PUT', body: data }),
+    remove: (id) => request(`/ctas/${id}`, { method: 'DELETE' }),
   },
 
   examples: {
