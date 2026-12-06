@@ -1,10 +1,8 @@
 // socialsync-pro-backend/scripts/make-shorts.mjs
-// Transforme les vidéos « Vidéo long format » du lundi en deux shorts (mercredi et samedi),
-// chacun publié sur Instagram, Facebook, TikTok et YouTube, en brouillons à valider.
-// Gemini analyse la vidéo (passages, sous-titres). Claude relit l'image et rédige les légendes.
+// Traite UN job de découpe (table shorts_jobs), déclenché à la demande depuis l'interface.
+// Gemini choisit deux temps forts, ffmpeg les découpe, Claude relit l'image et rédige les légendes.
 // Le call-to-action actif choisi par Claude est ajouté en fin de chaque légende, texte exact.
-// Sources : bucket privé R2_BUCKET. Clips publics : bucket dédié R2_CLIPS_BUCKET.
-// Variable optionnelle SHORTS_TARGET_DATE (lundi AAAA-MM-JJ) pour tester une autre semaine.
+// Les shorts sont créés en brouillon à valider, sur la semaine de la vidéo (ou la semaine en cours si elle est passée).
 import 'dotenv/config';
 import fs from 'fs';
 import os from 'os';
@@ -22,7 +20,6 @@ import {
   addDays,
   dayIndexOf,
   isoWeekNumber,
-  isValidIsoDate,
   parisToday,
   startOfWeek,
 } from '../src/services/calendarBlocks.js';
@@ -30,10 +27,13 @@ import {
 const run = promisify(execFile);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+const JOB_ID = (process.env.JOB_ID || '').trim();
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 const LONG_FORMAT = 'Vidéo long format';
 const SHORT_FORMAT = 'Vidéo courte';
 const NETWORKS = ['instagram', 'facebook', 'tiktok', 'youtube'];
-// Temps forts : mercredi (décalage 2) et samedi (décalage 5), à partir du lundi
+// Temps forts : mercredi (décalage 2) et samedi (décalage 5), à partir du lundi de la semaine retenue
 const SLOTS = [{ name: 'temps_fort_1', offset: 2 }, { name: 'temps_fort_2', offset: 5 }];
 const SHORT_PUBLISH_TIME = process.env.SHORT_PUBLISH_TIME || '18:00';
 const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
@@ -41,12 +41,16 @@ const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
 const MAX_REF_CHARS = 20000;
 const MAX_SCRIPT_CHARS = 30000;
 const CTA_MAX_COUNT = 20;
-const TARGET_DATE = (process.env.SHORTS_TARGET_DATE || '').trim();
 
 // Limites de légende par réseau (le call-to-action compte dans la limite)
 const CAPTION_LIMITS = { instagram: 2200, facebook: 2200, tiktok: 2200, youtube: 5000 };
 
 // ---------- Contrôles de démarrage ----------
+
+if (!UUID_RE.test(JOB_ID)) {
+  console.error('JOB_ID absent ou invalide : ce script ne traite qu\'un job de shorts_jobs.');
+  process.exit(1);
+}
 
 const REQUIRED = [
   'SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY', 'ENCRYPTION_KEY', 'GEMINI_API_KEY',
@@ -62,23 +66,6 @@ for (const key of REQUIRED) {
 if (process.env.R2_CLIPS_BUCKET === process.env.R2_BUCKET) {
   console.error('R2_CLIPS_BUCKET ne doit pas être le bucket des sources privées (R2_BUCKET).');
   process.exit(1);
-}
-
-// Date cible : doit être un lundi au format AAAA-MM-JJ
-if (TARGET_DATE && (!isValidIsoDate(TARGET_DATE) || dayIndexOf(TARGET_DATE) !== 0)) {
-  console.error(`SHORTS_TARGET_DATE invalide : « ${TARGET_DATE} » (attendu : un lundi au format AAAA-MM-JJ).`);
-  process.exit(1);
-}
-
-// Le cron se déclenche à 5 h et 6 h UTC : seule l'exécution de 7 h à Paris est traitée.
-// Une exécution manuelle (workflow_dispatch) n'est jamais filtrée par l'heure.
-const isManual = process.env.GITHUB_EVENT_NAME === 'workflow_dispatch';
-const parisHour = Number(
-  new Intl.DateTimeFormat('fr-FR', { timeZone: 'Europe/Paris', hour: '2-digit', hourCycle: 'h23' }).format(new Date())
-);
-if (!isManual && parisHour !== 7) {
-  console.log(`Il est ${parisHour} h à Paris : exécution ignorée (traitement à 7 h).`);
-  process.exit(0);
 }
 
 // ---------- Clients ----------
@@ -98,14 +85,14 @@ const r2 = new S3Client({
 
 const gemini = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
-// Compteurs de coût, remis à zéro pour chaque vidéo et cumulés dans le résumé
+// Compteurs de coût, remis à zéro pour chaque job
 const costs = { geminiCalls: 0, claudeCalls: 0 };
 
 // ---------- Utilitaires ----------
 
 const clip = (value, max) => Array.from(String(value ?? '').trim()).slice(0, max).join('');
 
-// Tronque le corps en gardant des mots entiers quand c'est possible
+// Tronque en gardant des mots entiers quand c'est possible
 function clipWords(value, max) {
   const chars = Array.from(String(value ?? '').trim());
   if (chars.length <= max) return chars.join('');
@@ -141,10 +128,43 @@ function toSrt(seg) {
     .join('\n');
 }
 
+// ---------- Job : claim, avancement, fin ----------
+
+// Passe le job de « queued » à « running », une seule fois. Retourne null si déjà pris ou terminé.
+async function claimJob() {
+  const { data: job, error } = await db
+    .from('shorts_jobs')
+    .select('id, owner_id, post_id, status')
+    .eq('id', JOB_ID)
+    .maybeSingle();
+  if (error) throw new Error(`lecture du job : ${error.message}`);
+  if (!job) throw new Error('job introuvable');
+  if (job.status !== 'queued') {
+    console.log(`Job ${JOB_ID} déjà traité (statut : ${job.status}).`);
+    return null;
+  }
+
+  const { data: claimed, error: cErr } = await db
+    .from('shorts_jobs')
+    .update({ status: 'running', started_at: new Date().toISOString() })
+    .eq('id', JOB_ID)
+    .eq('status', 'queued')
+    .select('id')
+    .maybeSingle();
+  if (cErr) throw new Error(`prise en charge du job : ${cErr.message}`);
+  return claimed ? job : null;
+}
+
+async function finishJob(status, patch) {
+  const { error } = await db
+    .from('shorts_jobs')
+    .update({ status, finished_at: new Date().toISOString(), ...patch })
+    .eq('id', JOB_ID);
+  if (error) console.error('mise à jour du job :', error.message);
+}
+
 // ---------- Call-to-action ----------
 
-// Call-to-action actifs de l'espace. Une erreur de lecture arrête le traitement de la vidéo :
-// un short ne doit pas partir sans CTA alors que le propriétaire en a activé.
 async function loadCallToActions(ownerId) {
   const { data, error } = await db
     .from('call_to_actions')
@@ -160,13 +180,12 @@ async function loadCallToActions(ownerId) {
     .filter((c) => c.texte);
 }
 
-// CTA proposé par Claude s'il existe dans la liste active, sinon le premier actif
 function pickCta(ctas, ctaId) {
   if (!ctas.length) return null;
   return ctas.find((c) => c.id === ctaId) || ctas[0];
 }
 
-// Ajoute le CTA en fin de légende, texte exact. Le corps est tronqué pour que l'ensemble tienne dans la limite.
+// CTA en fin de légende, texte exact. Le corps est raccourci si nécessaire, le CTA n'est jamais coupé.
 function withCta(body, cta, max) {
   if (!cta) return clip(body, max);
   const separator = '\n\n';
@@ -342,10 +361,9 @@ async function uploadClip(ownerId, localPath) {
   return `${process.env.R2_PUBLIC_BASE.replace(/\/+$/, '')}/${key}`;
 }
 
-// ---------- Étape 5 : enregistrement des shorts sans conflit ----------
+// ---------- Étape 5 : enregistrement sans écraser un contenu rédigé ----------
 
-// Une ligne par réseau. Un créneau vide du modèle hebdomadaire est remplacé ;
-// un créneau déjà rédigé ou modifié à la main est conservé et signalé.
+// Une ligne par réseau. Un créneau vide est remplacé ; un créneau rédigé ou modifié à la main est conservé.
 async function saveShortRow(row, sourcePostId) {
   const { data: found, error: fErr } = await db
     .from('editorial_posts')
@@ -359,7 +377,7 @@ async function saveShortRow(row, sourcePostId) {
   if (fErr) throw new Error(`lecture des publications : ${fErr.message}`);
   const existing = found?.[0];
 
-  // Déjà créé par une exécution précédente (reprise après échec partiel)
+  // Déjà créé par cette même vidéo (relance du job, ou découpe déjà faite)
   if (existing?.source_post_id === sourcePostId) return 'deja';
 
   if (existing) {
@@ -379,25 +397,29 @@ async function saveShortRow(row, sourcePostId) {
   return 'cree';
 }
 
-// ---------- Traitement d'une publication longue ----------
+// Semaine de destination : celle de la vidéo, ou la semaine en cours si elle est déjà passée
+function targetWeekStart(postDate) {
+  const thisWeek = startOfWeek(parisToday());
+  const postWeek = startOfWeek(postDate);
+  return postWeek < thisWeek ? thisWeek : postWeek;
+}
+
+// ---------- Traitement d'une vidéo longue ----------
 
 async function processLongPost(post, apiKey, reference, ctas) {
   const started = Date.now();
   costs.geminiCalls = 0;
   costs.claudeCalls = 0;
 
-  const weekStart = startOfWeek(post.post_date);
+  const weekStart = targetWeekStart(post.post_date);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shorts-'));
   const src = path.join(dir, 'source.mp4');
-  const report = { cree: 0, remplace: 0, deja: 0, conflit: 0 };
+  const counts = { cree: 0, remplace: 0, deja: 0, conflit: 0 };
 
   try {
     const m = /^r2:\/\/([^/]+)\/(.+)$/.exec(post.video_url || '');
-    if (!m) {
-      throw new Error(
-        "vidéo non stockée sur R2 (référence r2:// attendue) : redéposez la vidéo depuis « À tourner » ou le calendrier"
-      );
-    }
+    if (!m) throw new Error('vidéo non stockée sur R2 (référence r2:// attendue)');
+
     const obj = await r2.send(new GetObjectCommand({ Bucket: m[1], Key: m[2] }));
     await pipeline(obj.Body, fs.createWriteStream(src));
 
@@ -450,21 +472,22 @@ async function processLongPost(post, apiKey, reference, ctas) {
           reviewed_at: null,
         };
         const result = await saveShortRow(row, post.id);
-        report[result] += 1;
+        counts[result] += 1;
         if (result === 'conflit') {
-          console.warn(`  Conflit ignoré : ${platform} le ${date} contient déjà un contenu rédigé.`);
+          console.warn(`Conflit ignoré : ${platform} le ${date} contient déjà un contenu rédigé.`);
         }
       }
     }
 
-    const { error: doneErr } = await db
+    // Information seulement : la découpe n'est plus conditionnée par ce marqueur
+    await db
       .from('editorial_posts')
       .update({ shorts_done_at: new Date().toISOString() })
       .eq('id', post.id);
-    if (doneErr) throw new Error(`marquage de la source : ${doneErr.message}`);
 
     return {
-      ...report,
+      ...counts,
+      weekStart,
       durationSec: Math.round((Date.now() - started) / 1000),
       geminiCalls: costs.geminiCalls,
       claudeCalls: costs.claudeCalls,
@@ -474,106 +497,64 @@ async function processLongPost(post, apiKey, reference, ctas) {
   }
 }
 
-// ---------- Point d'entrée ----------
+// ---------- Point d'entrée : un job ----------
 
 async function main() {
-  const monday = TARGET_DATE || startOfWeek(parisToday());
-  console.log(`Semaine du lundi ${monday}${TARGET_DATE ? ' (date forcée par SHORTS_TARGET_DATE)' : ''} : recherche des vidéos longues.`);
+  let claimedHere = false;
+  try {
+    const job = await claimJob();
+    if (!job) return;
+    claimedHere = true;
 
-  const { data: posts, error } = await db
-    .from('editorial_posts')
-    .select('id, owner_id, post_date, video_url, script, platform')
-    .eq('format', LONG_FORMAT)
-    .eq('is_adhoc', false)
-    .eq('post_date', monday)
-    .is('shorts_done_at', null)
-    .not('video_url', 'is', null)
-    .order('platform', { ascending: true });
-  if (error) throw new Error(`lecture des publications : ${error.message}`);
-
-  // Une même vidéo peut figurer sur plusieurs lignes (un par réseau) : on ne la découpe qu'une fois
-  const byVideo = new Map();
-  const duplicateIds = [];
-  for (const p of posts || []) {
-    if (byVideo.has(p.video_url)) duplicateIds.push(p.id);
-    else byVideo.set(p.video_url, p);
-  }
-  if (duplicateIds.length) {
-    const { error: dErr } = await db
+    const { data: post, error: pErr } = await db
       .from('editorial_posts')
-      .update({ shorts_done_at: new Date().toISOString() })
-      .in('id', duplicateIds);
-    if (dErr) console.warn(`Doublons non marqués : ${dErr.message}`);
-    console.log(`Lignes en double ignorées : ${duplicateIds.length}`);
-  }
+      .select('id, owner_id, post_date, format, video_url, script')
+      .eq('id', job.post_id)
+      .eq('owner_id', job.owner_id)
+      .maybeSingle();
+    if (pErr) throw new Error(`lecture de la publication : ${pErr.message}`);
+    if (!post) throw new Error('publication introuvable');
+    if (post.format !== LONG_FORMAT) throw new Error('la publication n\'est pas une « Vidéo long format »');
 
-  console.log(`Vidéos à traiter : ${byVideo.size}`);
-  const summary = {
-    monday,
-    processed: 0,
-    created: 0,
-    replaced: 0,
-    alreadyDone: 0,
-    conflicts: 0,
-    errors: 0,
-    geminiCalls: 0,
-    claudeCalls: 0,
-    videos: [],
-  };
-  const settingsByOwner = new Map();
-  const ctasByOwner = new Map();
+    const { data: settings, error: sErr } = await db
+      .from('owner_settings')
+      .select('claude_key_encrypted, reference_calendar')
+      .eq('owner_id', job.owner_id)
+      .maybeSingle();
+    if (sErr) throw new Error(`lecture des réglages : ${sErr.message}`);
 
-  for (const post of byVideo.values()) {
-    try {
-      if (!settingsByOwner.has(post.owner_id)) {
-        const { data: s, error: sErr } = await db
-          .from('owner_settings')
-          .select('claude_key_encrypted, reference_calendar')
-          .eq('owner_id', post.owner_id)
-          .maybeSingle();
-        if (sErr) throw new Error(sErr.message);
-        settingsByOwner.set(post.owner_id, s || {});
-      }
-      if (!ctasByOwner.has(post.owner_id)) {
-        ctasByOwner.set(post.owner_id, await loadCallToActions(post.owner_id));
-      }
+    const apiKey = decryptSecret(settings?.claude_key_encrypted);
+    if (!apiKey) throw new Error('clé Claude absente ou illisible (ENCRYPTION_KEY ?)');
+    const reference = settings?.reference_calendar?.content
+      ? String(settings.reference_calendar.content).slice(0, MAX_REF_CHARS)
+      : null;
 
-      const s = settingsByOwner.get(post.owner_id);
-      const apiKey = decryptSecret(s.claude_key_encrypted);
-      if (!apiKey) throw new Error('clé Claude absente ou illisible (ENCRYPTION_KEY ?)');
-      const reference = s.reference_calendar?.content
-        ? String(s.reference_calendar.content).slice(0, MAX_REF_CHARS)
-        : null;
+    const ctas = await loadCallToActions(job.owner_id);
+    console.log(`Job ${JOB_ID} : vidéo ${post.id}, ${ctas.length} call-to-action actif(s).`);
 
-      console.log(`→ Publication ${post.id} (${post.post_date}) · call-to-action actifs : ${ctasByOwner.get(post.owner_id).length}`);
-      const r = await processLongPost(post, apiKey, reference, ctasByOwner.get(post.owner_id));
+    const r = await processLongPost(post, apiKey, reference, ctas);
 
-      summary.processed += 1;
-      summary.created += r.cree;
-      summary.replaced += r.remplace;
-      summary.alreadyDone += r.deja;
-      summary.conflicts += r.conflit;
-      summary.geminiCalls += r.geminiCalls;
-      summary.claudeCalls += r.claudeCalls;
-      summary.videos.push({
-        id: post.id,
+    await finishJob('done', {
+      error: null,
+      result: {
+        created: r.cree,
+        replaced: r.remplace,
+        alreadyDone: r.deja,
+        conflicts: r.conflit,
+        weekStart: r.weekStart,
         durationSec: r.durationSec,
         geminiCalls: r.geminiCalls,
         claudeCalls: r.claudeCalls,
-      });
-
-      console.log(
-        `  créés : ${r.cree}, remplacés : ${r.remplace}, déjà présents : ${r.deja}, conflits : ${r.conflit}`
-        + ` · ${r.durationSec} s · Gemini : ${r.geminiCalls} · Claude : ${r.claudeCalls}`
-      );
-    } catch (err) {
-      summary.errors += 1;
-      console.error(`  Échec pour ${post.id} : ${err.message}`);
+      },
+    });
+    console.log(JSON.stringify({ jobId: JOB_ID, ...r }));
+  } catch (err) {
+    console.error(`Échec du job ${JOB_ID} : ${err.message}`);
+    if (claimedHere) {
+      await finishJob('failed', { error: String(err.message).slice(0, 500) });
     }
+    process.exitCode = 1;
   }
-
-  console.log(JSON.stringify(summary));
-  if (summary.errors > 0) process.exitCode = 1;
 }
 
 main().catch((err) => {
