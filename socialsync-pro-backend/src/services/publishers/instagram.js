@@ -7,7 +7,8 @@ const IMAGE_FORMATS = ['Photo'];
 const CAROUSEL_FORMATS = ['Carrousel'];
 
 const CAPTION_MAX = 2200;        // limite Instagram, légende et tags compris
-const TAGS_MAX = 500;            // part maximale de la légende réservée aux tags
+const COMMENT_MAX = 2200;        // limite Instagram pour un commentaire
+const TAGS_SEPARATOR = '\n\n';
 const CAROUSEL_MIN_ITEMS = 2;
 const CAROUSEL_MAX_ITEMS = 10;
 const REQUEST_TIMEOUT_MS = 30_000;
@@ -20,19 +21,22 @@ const HTTPS_RE = /^https:\/\//;
 // Erreur Instagram. Champs utiles à l'appelant :
 // - retryable : l'erreur est transitoire, une nouvelle tentative peut réussir ;
 // - ambiguous : la publication a peut-être abouti côté Meta, ne pas relancer sans vérification ;
+// - permanent : l'erreur vient du contenu, une nouvelle tentative ne servirait à rien ;
 // - creationId : identifiant du conteneur, pour retrouver le média sur Meta si besoin.
 export class InstagramError extends Error {
-  constructor(message, { retryable = false, ambiguous = false, creationId = null } = {}) {
+  constructor(message, { retryable = false, ambiguous = false, permanent = false, creationId = null } = {}) {
     super(`Instagram : ${message}`);
     this.name = 'InstagramError';
     this.retryable = retryable;
     this.ambiguous = ambiguous;
+    this.permanent = permanent;
     this.creationId = creationId;
   }
 }
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const backoff = (attempt) => 1_000 * 2 ** (attempt - 1);
+const charLength = (text) => Array.from(text).length;
 
 async function graph(method, path, { token, params = {}, retries = 0 } = {}) {
   let attempt = 0;
@@ -83,8 +87,7 @@ async function graph(method, path, { token, params = {}, retries = 0 } = {}) {
   }
 }
 
-// Tags : sans @ ni #, sans espaces, dédoublonnés, dans la limite TAGS_MAX.
-// Les « @ » sont convertis en hashtags, comme dans les versions précédentes.
+// Tags : sans @ ni #, sans espaces, dédoublonnés. Les « @ » deviennent des hashtags.
 function buildTagLine(tags) {
   const list = [];
   for (const raw of Array.isArray(tags) ? tags : []) {
@@ -93,28 +96,36 @@ function buildTagLine(tags) {
     const tag = `#${word}`;
     if (!list.includes(tag)) list.push(tag);
   }
-
-  const kept = [];
-  let used = 0;
-  for (const tag of list) {
-    const len = Array.from(tag).length + (kept.length ? 1 : 0);
-    if (used + len > TAGS_MAX) break;
-    used += len;
-    kept.push(tag);
-  }
-  return kept.join(' ');
+  return list.join(' ');
 }
 
-// Légende complète, toujours dans la limite de 2 200 caractères
-function buildCaption(post) {
+// Légende d'envoi. Jamais tronquée :
+// - corps vide ou plus long que la limite : erreur permanente, rien n'est envoyé ;
+// - corps + tags trop long : les tags sont retirés (ils sont facultatifs), avec un avertissement.
+function composeCaption(post) {
+  const body = String(post.caption ?? '').trim();
+  if (!body) {
+    throw new InstagramError('légende vide.', { permanent: true });
+  }
+
+  const bodyLength = charLength(body);
+  if (bodyLength > CAPTION_MAX) {
+    throw new InstagramError(
+      `légende trop longue (${bodyLength} caractères, ${CAPTION_MAX} maximum) : publication refusée, rien n'a été envoyé. Raccourcir la légende puis reprogrammer.`,
+      { permanent: true }
+    );
+  }
+
   const tagLine = buildTagLine(post.tags);
-  const separator = tagLine ? '\n\n' : '';
-  const room = CAPTION_MAX - Array.from(separator + tagLine).length;
-  const body = Array.from(String(post.caption ?? '').trim())
-    .slice(0, Math.max(0, room))
-    .join('')
-    .trimEnd();
-  return [body, tagLine].filter(Boolean).join('\n\n');
+  if (!tagLine) return { caption: body, warning: null };
+
+  const full = `${body}${TAGS_SEPARATOR}${tagLine}`;
+  if (charLength(full) <= CAPTION_MAX) return { caption: full, warning: null };
+
+  return {
+    caption: body,
+    warning: 'Tags non ajoutés : la légende avec les tags dépassait 2 200 caractères.',
+  };
 }
 
 // Meta doit avoir fini de traiter la vidéo avant publication
@@ -138,22 +149,23 @@ async function waitUntilReady(containerId, token) {
 
 // Retourne { externalId, warning }. Un échec du premier commentaire n'annule jamais une publication réussie.
 export async function publishInstagram(post, { accountId, accessToken } = {}) {
-  if (!accountId || !accessToken) throw new InstagramError('identifiants incomplets.');
+  if (!accountId || !accessToken) {
+    throw new InstagramError('identifiants incomplets.', { permanent: true });
+  }
 
   const token = accessToken;
   const format = post.format;
-  const caption = buildCaption(post);
+  // Contrôle de la légende avant tout appel réseau
+  const { caption, warning: captionWarning } = composeCaption(post);
   const media = (Array.isArray(post.media_urls) ? post.media_urls : [])
     .map((u) => String(u))
     .filter((u) => HTTPS_RE.test(u));
-
-  if (!caption) throw new InstagramError('légende vide.');
 
   let creation;
 
   if (VIDEO_FORMATS.includes(format)) {
     if (!post.video_url || !HTTPS_RE.test(post.video_url)) {
-      throw new InstagramError('aucune vidéo associée (URL https requise).');
+      throw new InstagramError('aucune vidéo associée (URL https requise).', { permanent: true });
     }
     creation = await graph('POST', `${accountId}/media`, {
       token,
@@ -163,7 +175,10 @@ export async function publishInstagram(post, { accountId, accessToken } = {}) {
     await waitUntilReady(creation.id, token);
   } else if (CAROUSEL_FORMATS.includes(format)) {
     if (media.length < CAROUSEL_MIN_ITEMS) {
-      throw new InstagramError(`un carrousel demande au moins ${CAROUSEL_MIN_ITEMS} images (https).`);
+      throw new InstagramError(
+        `un carrousel demande au moins ${CAROUSEL_MIN_ITEMS} images (https).`,
+        { permanent: true }
+      );
     }
     const children = [];
     for (const url of media.slice(0, CAROUSEL_MAX_ITEMS)) {
@@ -180,14 +195,19 @@ export async function publishInstagram(post, { accountId, accessToken } = {}) {
       params: { media_type: 'CAROUSEL', children: children.join(','), caption },
     });
   } else if (IMAGE_FORMATS.includes(format)) {
-    if (!media.length) throw new InstagramError('aucune image associée (URL https requise).');
+    if (!media.length) {
+      throw new InstagramError('aucune image associée (URL https requise).', { permanent: true });
+    }
     creation = await graph('POST', `${accountId}/media`, {
       token,
       retries: READ_RETRIES,
       params: { image_url: media[0], caption },
     });
   } else {
-    throw new InstagramError(`le format « ${format} » n'est pas pris en charge par l'API.`);
+    throw new InstagramError(
+      `le format « ${format} » n'est pas pris en charge par l'API.`,
+      { permanent: true }
+    );
   }
 
   // Aucune relance automatique ici : une seconde publication créerait un doublon.
@@ -211,18 +231,27 @@ export async function publishInstagram(post, { accountId, accessToken } = {}) {
     });
   }
 
-  let warning = null;
-  const firstComment = Array.from(String(post.first_comment ?? '').trim()).slice(0, 2200).join('');
+  const warnings = [captionWarning].filter(Boolean);
+
+  // Premier commentaire : jamais tronqué. S'il est trop long, il n'est pas publié.
+  const firstComment = String(post.first_comment ?? '').trim();
   if (firstComment) {
-    try {
-      await graph('POST', `${published.id}/comments`, {
-        token,
-        params: { message: firstComment },
-      });
-    } catch (err) {
-      warning = `Post publié, premier commentaire non ajouté : ${err.message}`;
+    if (charLength(firstComment) > COMMENT_MAX) {
+      warnings.push(`Premier commentaire non ajouté : plus de ${COMMENT_MAX} caractères.`);
+    } else {
+      try {
+        await graph('POST', `${published.id}/comments`, {
+          token,
+          params: { message: firstComment },
+        });
+      } catch (err) {
+        warnings.push(`Premier commentaire non ajouté : ${err.message}`);
+      }
     }
   }
 
-  return { externalId: published.id, warning };
+  return {
+    externalId: published.id,
+    warning: warnings.length ? `Post publié. ${warnings.join(' ')}` : null,
+  };
 }
