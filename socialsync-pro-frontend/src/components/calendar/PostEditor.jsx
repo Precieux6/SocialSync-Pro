@@ -1100,6 +1100,7 @@ export default function PostEditor({
           hasVideo={Boolean(form.video_url)}
           canEdit={canEditDay && !readOnly}
           notify={notify}
+          onFinished={onRefresh}
         />
       )}
 
