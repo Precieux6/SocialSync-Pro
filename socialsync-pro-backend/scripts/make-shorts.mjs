@@ -2,6 +2,7 @@
 // Traite UN job de découpe (table shorts_jobs), déclenché à la demande depuis l'interface.
 // Gemini choisit deux temps forts, ffmpeg les découpe, Claude relit l'image et rédige les légendes.
 // Le call-to-action actif choisi par Claude est ajouté en fin de chaque légende, texte exact.
+// Une légende n'est jamais tronquée : si elle dépasse la limite de son réseau, la ligne n'est pas créée.
 // Les shorts sont créés en brouillon à valider, sur la semaine de la vidéo (ou la semaine en cours si elle est passée).
 import 'dotenv/config';
 import fs from 'fs';
@@ -92,15 +93,6 @@ const costs = { geminiCalls: 0, claudeCalls: 0 };
 
 const clip = (value, max) => Array.from(String(value ?? '').trim()).slice(0, max).join('');
 
-// Tronque en gardant des mots entiers quand c'est possible
-function clipWords(value, max) {
-  const chars = Array.from(String(value ?? '').trim());
-  if (chars.length <= max) return chars.join('');
-  const cut = chars.slice(0, max).join('');
-  const space = cut.lastIndexOf(' ');
-  return (space > max * 0.7 ? cut.slice(0, space) : cut).trimEnd();
-}
-
 function parseJson(text) {
   const cleaned = String(text).replace(/```json|```/g, '').trim();
   const start = cleaned.indexOf('{');
@@ -109,11 +101,15 @@ function parseJson(text) {
   return JSON.parse(cleaned.slice(start, end + 1));
 }
 
+// Horodatage SRT calculé en millisecondes entières (évite les « 60,000 » dus à l'arrondi)
 const ts = (seconds) => {
-  const h = Math.floor(seconds / 3600);
-  const m = Math.floor((seconds % 3600) / 60);
-  const s = (seconds % 60).toFixed(3).padStart(6, '0').replace('.', ',');
-  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${s}`;
+  const total = Math.max(0, Math.round(seconds * 1000));
+  const h = Math.floor(total / 3600000);
+  const m = Math.floor((total % 3600000) / 60000);
+  const s = Math.floor((total % 60000) / 1000);
+  const ms = total % 1000;
+  const pad = (n, w = 2) => String(n).padStart(w, '0');
+  return `${pad(h)}:${pad(m)}:${pad(s)},${pad(ms, 3)}`;
 };
 
 // Sous-titres du passage, recalés sur son début
@@ -185,13 +181,15 @@ function pickCta(ctas, ctaId) {
   return ctas.find((c) => c.id === ctaId) || ctas[0];
 }
 
-// CTA en fin de légende, texte exact. Le corps est raccourci si nécessaire, le CTA n'est jamais coupé.
-function withCta(body, cta, max) {
-  if (!cta) return clip(body, max);
-  const separator = '\n\n';
-  const room = max - Array.from(separator + cta.texte).length;
-  const main = clipWords(body, Math.max(0, room));
-  return main ? `${main}${separator}${cta.texte}` : clip(cta.texte, max);
+// Légende finale : corps + call-to-action, texte exact. Jamais tronquée.
+// Retourne { error } si elle dépasse la limite du réseau, pour que la ligne ne soit pas créée.
+function composeShortCaption(body, cta, max) {
+  const text = String(body ?? '').trim();
+  if (!text) return { error: 'légende vide' };
+  const full = cta ? `${text}\n\n${cta.texte}` : text;
+  const length = Array.from(full).length;
+  if (length > max) return { error: `légende trop longue (${length} caractères, ${max} maximum)` };
+  return { caption: full };
 }
 
 // ---------- Étape 1 : Gemini analyse la vidéo ----------
@@ -330,7 +328,10 @@ async function writeCaptions({ apiKey, reference, hook, transcript, frameB64, ct
     }],
   });
 
-  if (response.stop_reason === 'max_tokens') throw new Error('réponse de Claude tronquée');
+  // Seule une réponse terminée est acceptée : une réponse coupée ne doit jamais être enregistrée
+  if (response.stop_reason !== 'end_turn') {
+    throw new Error(`réponse de Claude incomplète (stop_reason=${response.stop_reason})`);
+  }
   const text = response.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
   const data = parseJson(text);
 
@@ -414,7 +415,7 @@ async function processLongPost(post, apiKey, reference, ctas) {
   const weekStart = targetWeekStart(post.post_date);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shorts-'));
   const src = path.join(dir, 'source.mp4');
-  const counts = { cree: 0, remplace: 0, deja: 0, conflit: 0 };
+  const counts = { cree: 0, remplace: 0, deja: 0, conflit: 0, tropLong: 0 };
 
   try {
     const m = /^r2:\/\/([^/]+)\/(.+)$/.exec(post.video_url || '');
@@ -450,6 +451,13 @@ async function processLongPost(post, apiKey, reference, ctas) {
         : briefBase;
 
       for (const platform of NETWORKS) {
+        const composed = composeShortCaption(captions[platform], cta, CAPTION_LIMITS[platform]);
+        if (composed.error) {
+          counts.tropLong += 1;
+          console.warn(`Ligne non créée : ${platform} le ${date} — ${composed.error}.`);
+          continue;
+        }
+
         const row = {
           owner_id: post.owner_id,
           user_id: post.owner_id,
@@ -460,7 +468,7 @@ async function processLongPost(post, apiKey, reference, ctas) {
           platform,
           publish_time: SHORT_PUBLISH_TIME,
           brief,
-          caption: withCta(captions[platform], cta, CAPTION_LIMITS[platform]),
+          caption: composed.caption,
           first_comment: '',
           tags: [],
           media_urls: [],
@@ -534,13 +542,15 @@ async function main() {
 
     const r = await processLongPost(post, apiKey, reference, ctas);
 
+    // Les lignes non créées (légende trop longue) sont comptées avec les conflits,
+    // car elles aussi n'ont pas été ajoutées au calendrier.
     await finishJob('done', {
       error: null,
       result: {
         created: r.cree,
         replaced: r.remplace,
         alreadyDone: r.deja,
-        conflicts: r.conflit,
+        conflicts: r.conflit + r.tropLong,
         weekStart: r.weekStart,
         durationSec: r.durationSec,
         geminiCalls: r.geminiCalls,
