@@ -302,6 +302,11 @@ export const api = {
     remove: (id) => request(`/ctas/${id}`, { method: 'DELETE' }),
   },
 
+  shorts: {
+    list: (postId) => request(`/shorts/post/${postId}`),
+    start: (postId) => request(`/shorts/post/${postId}`, { method: 'POST' }),
+  },
+
   examples: {
     list: () => request('/examples'),
     create: (data) => request('/examples', { method: 'POST', body: data }),
