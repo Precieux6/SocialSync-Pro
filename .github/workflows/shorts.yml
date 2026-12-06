@@ -33,10 +33,11 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           CLAUDE_MODEL: ${{ secrets.CLAUDE_MODEL }}
           SHORT_PUBLISH_TIME: '18:00'
-          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          # Identifiants R2 dédiés aux shorts (secrets CF_R2_*), passés sous les noms attendus par le script
+          R2_ENDPOINT: ${{ secrets.CF_R2_ENDPOINT }}
+          R2_ACCESS_KEY_ID: ${{ secrets.CF_R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.CF_R2_SECRET_ACCESS_KEY }}
           R2_BUCKET: ${{ secrets.R2_BUCKET }}
           R2_CLIPS_BUCKET: ${{ secrets.R2_CLIPS_BUCKET }}
-          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
-          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           R2_PUBLIC_BASE: ${{ secrets.R2_PUBLIC_BASE }}
         run: node scripts/make-shorts.mjs
