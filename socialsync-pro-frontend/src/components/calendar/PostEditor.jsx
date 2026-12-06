@@ -12,6 +12,7 @@ import {
 import { jsPDF } from 'jspdf';
 import { api, uploadFile, uploadFileWithProgress } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
+import ShortsPanel from './ShortsPanel';
 
 const PLATFORMS = [
   { id: 'instagram', label: 'Instagram' },
@@ -1090,6 +1091,16 @@ export default function PostEditor({
             </div>
           ))}
         </section>
+      )}
+
+      {/* Découpe en shorts : disponible pour toute « Vidéo long format » de l'espace */}
+      {post.format === 'Vidéo long format' && (
+        <ShortsPanel
+          postId={post.id}
+          hasVideo={Boolean(form.video_url)}
+          canEdit={canEditDay && !readOnly}
+          notify={notify}
+        />
       )}
 
       {/* Script de vidéo */}
