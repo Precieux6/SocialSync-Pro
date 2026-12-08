@@ -1,6 +1,5 @@
 // socialsync-pro-backend/src/routes/media.js
 import express from 'express';
-import { createClient } from '@supabase/supabase-js';
 import {
   S3Client,
   PutObjectCommand,
@@ -8,13 +7,19 @@ import {
   DeleteObjectCommand,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+import { requireRole } from '../middleware/auth.js';
+import { getSupabaseAdmin } from '../utils/supabaseAdmin.js';
 
 const router = express.Router();
+
+// Écriture réservée aux rôles d'édition. La lecture reste ouverte à tous les membres de l'espace.
+const WRITE = requireRole('Propriétaire', 'Éditeur', 'Community Manager');
+
 const ALLOWED_TYPES = ['image', 'video'];
 const ALLOWED_KINDS = ['short', 'long', 'image', 'video'];
 const WEEKLY_QUOTA_BYTES = 5 * 1024 * 1024 * 1024;       // 5 Go par fenêtre glissante de 7 jours
 const QUOTA_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
-const CACHE_RETENTION_MS = 10 * 24 * 60 * 60 * 1000;     // rétention des vidéos : 10 jours
+const CACHE_RETENTION_MS = 10 * 24 * 60 * 60 * 1000;     // rétention des vidéos d'équipe : 10 jours
 const DEFAULT_MEDIA_BUCKET = process.env.SUPABASE_MEDIA_BUCKET || 'media';
 const DEFAULT_VIDEO_BUCKET = process.env.SUPABASE_VIDEO_BUCKET || 'videos';
 // Seuls ces buckets Supabase sont accessibles par cette route
@@ -54,13 +59,6 @@ function getR2Client() {
     });
   }
   return cachedR2Client;
-}
-
-function getServiceStorageClient() {
-  const url = process.env.SUPABASE_URL;
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!url || !key) return null;
-  return createClient(url, key, { auth: { persistSession: false } });
 }
 
 // Nom de fichier nettoyé, sans caractères spéciaux
@@ -151,8 +149,6 @@ async function ownsTarget(req, rawUrl, target) {
 // Supprime les objets. Chaque ligne indique son bucket ; le bucket détermine le stockage utilisé.
 async function deleteStoredObjects(rows) {
   if (!Array.isArray(rows) || rows.length === 0) return;
-  const adminStorage = getServiceStorageClient();
-  const r2 = getR2Client();
 
   const supabaseByBucket = new Map();
   const r2Objects = [];
@@ -177,42 +173,55 @@ async function deleteStoredObjects(rows) {
     }
   }
 
-  if (supabaseByBucket.size && !adminStorage) {
-    throw new Error('Stockage Supabase non configuré sur le serveur.');
-  }
-  for (const [bucket, paths] of supabaseByBucket.entries()) {
-    if (paths.length > 0) {
-      const { error } = await adminStorage.storage.from(bucket).remove(paths);
+  if (supabaseByBucket.size) {
+    const adminClient = getSupabaseAdmin();
+    for (const [bucket, paths] of supabaseByBucket.entries()) {
+      const { error } = await adminClient.storage.from(bucket).remove(paths);
       if (error) throw new Error(error.message);
     }
   }
 
-  if (r2Objects.length > 0 && !r2) {
-    throw new Error('Cloudflare R2 non configuré sur le serveur pour supprimer la vidéo.');
-  }
-  for (const obj of r2Objects) {
-    await r2.send(new DeleteObjectCommand({ Bucket: obj.bucket, Key: obj.key }));
+  if (r2Objects.length > 0) {
+    const r2 = getR2Client();
+    if (!r2) throw new Error('Cloudflare R2 non configuré sur le serveur pour supprimer la vidéo.');
+    for (const obj of r2Objects) {
+      await r2.send(new DeleteObjectCommand({ Bucket: obj.bucket, Key: obj.key }));
+    }
   }
 }
 
-async function purgeExpiredCache(db, ownerId) {
+// Purge des vidéos d'équipe expirées. Utilise le client service role : la purge n'est pas
+// une action de l'utilisateur, et la RLS ne doit pas l'empêcher de marquer les lignes.
+async function purgeExpiredCache(ownerId) {
+  const db = getSupabaseAdmin();
   const nowIso = new Date().toISOString();
-  const { data: expiredRows } = await db
+
+  const { data: expiredRows, error } = await db
     .from('team_media_cache')
     .select('id, bucket_name, storage_path')
     .eq('owner_id', ownerId)
     .eq('status', 'active')
     .lte('expires_at', nowIso);
-
+  if (error) throw new Error(`lecture du cache : ${error.message}`);
   if (!expiredRows || expiredRows.length === 0) return;
 
   await deleteStoredObjects(expiredRows);
 
   const ids = expiredRows.map((r) => r.id);
-  await db
+  const { error: uErr } = await db
     .from('team_media_cache')
     .update({ status: 'expired', deleted_at: nowIso })
     .in('id', ids);
+  if (uErr) throw new Error(`mise à jour du cache : ${uErr.message}`);
+}
+
+// Une purge qui échoue ne doit jamais bloquer la médiathèque : l'erreur est journalisée
+async function safePurge(ownerId) {
+  try {
+    await purgeExpiredCache(ownerId);
+  } catch (err) {
+    console.error('media : purge du cache impossible :', err.message);
+  }
 }
 
 async function getWeeklyUsage(db, ownerId) {
@@ -239,10 +248,10 @@ async function getWeeklyUsage(db, ownerId) {
   };
 }
 
-// GET /api/media : médiathèque de l'espace actif + quota 5 Go / 7 jours
+// GET /api/media : médiathèque de l'espace actif + quota vidéo 5 Go / 7 jours
 router.get('/', async (req, res) => {
   try {
-    await purgeExpiredCache(req.db, req.ownerId);
+    await safePurge(req.ownerId);
 
     const [{ data: media, error: mediaErr }, { data: cacheItems, error: cacheErr }, quota] =
       await Promise.all([
@@ -272,7 +281,7 @@ router.get('/', async (req, res) => {
 // GET /api/media/quota : vérification du quota hebdomadaire
 router.get('/quota', async (req, res) => {
   try {
-    await purgeExpiredCache(req.db, req.ownerId);
+    await safePurge(req.ownerId);
     const incomingBytes = Math.max(0, Number(req.query?.sizeBytes || 0) || 0);
     const quota = await getWeeklyUsage(req.db, req.ownerId);
     const allowed = quota.usedBytes + incomingBytes <= quota.limitBytes;
@@ -285,7 +294,7 @@ router.get('/quota', async (req, res) => {
 // POST /api/media/presign-upload : envoi vidéo vers R2.
 // Le chemin est toujours imposé par le serveur (spaces/<espace>/videos/...) :
 // le champ « path » envoyé par le client est ignoré.
-router.post('/presign-upload', async (req, res) => {
+router.post('/presign-upload', WRITE, async (req, res) => {
   try {
     if (!isR2Configured()) {
       return res.status(503).json({
@@ -305,7 +314,7 @@ router.post('/presign-upload', async (req, res) => {
       return res.status(400).json({ success: false, error: 'Taille du fichier inconnue.' });
     }
 
-    await purgeExpiredCache(req.db, req.ownerId);
+    await safePurge(req.ownerId);
 
     const quota = await getWeeklyUsage(req.db, req.ownerId);
     if (quota.usedBytes + sizeBytes > quota.limitBytes) {
@@ -377,8 +386,9 @@ router.post('/signed-url', async (req, res) => {
       return res.json({ success: true, provider: 'r2', signedUrl, expiresIn, bucket: target.bucket, path: target.path });
     }
 
-    const client = getServiceStorageClient() || req.db;
-    const { data, error } = await client.storage.from(target.bucket).createSignedUrl(target.path, expiresIn);
+    const { data, error } = await getSupabaseAdmin()
+      .storage.from(target.bucket)
+      .createSignedUrl(target.path, expiresIn);
     if (error) return res.status(400).json({ success: false, error: error.message });
 
     res.json({
@@ -396,7 +406,7 @@ router.post('/signed-url', async (req, res) => {
 
 // DELETE /api/media/video : supprime le fichier, libère le quota et détache la vidéo
 // de toutes les publications de l'espace qui l'utilisent (un short est décliné sur plusieurs réseaux).
-router.delete('/video', async (req, res) => {
+router.delete('/video', WRITE, async (req, res) => {
   try {
     const postId = isUuid(req.body?.postId) ? req.body.postId : null;
     const rawVideo = String(req.body?.url || req.body?.videoUrl || '').trim();
@@ -508,10 +518,13 @@ router.delete('/video', async (req, res) => {
   }
 });
 
-// POST /api/media/upload : enregistrement d'un média, après vérification de propriété et de quota
-router.post('/upload', async (req, res) => {
+// POST /api/media/upload : enregistrement d'un média, après vérification de propriété.
+// Seules les VIDÉOS sont suivies dans team_media_cache (quota et expiration à 10 jours).
+// Les images restent dans la médiathèque jusqu'à leur suppression par l'utilisateur :
+// elles servent à la publication, une purge les rendrait introuvables.
+router.post('/upload', WRITE, async (req, res) => {
   try {
-    await purgeExpiredCache(req.db, req.ownerId);
+    await safePurge(req.ownerId);
 
     const name = String(req.body?.name || '').trim().slice(0, 255);
     const type = String(req.body?.type || '');
@@ -537,7 +550,8 @@ router.post('/upload', async (req, res) => {
       return res.status(400).json({ success: false, error: 'URL ou chemin de fichier invalide.' });
     }
 
-    const fallbackBucket = type === 'video' ? DEFAULT_VIDEO_BUCKET : DEFAULT_MEDIA_BUCKET;
+    const isVideo = type === 'video';
+    const fallbackBucket = isVideo ? DEFAULT_VIDEO_BUCKET : DEFAULT_MEDIA_BUCKET;
     const target = parseStorageTarget(url, fallbackBucket);
     if (!(await ownsTarget(req, url, target))) {
       return res.status(403).json({ success: false, error: 'Fichier introuvable dans cet espace.' });
@@ -554,14 +568,16 @@ router.post('/upload', async (req, res) => {
       if (!post) return res.status(404).json({ success: false, error: 'Publication introuvable.' });
     }
 
-    const quota = await getWeeklyUsage(req.db, req.ownerId);
-    if (sizeBytes > 0 && quota.usedBytes + sizeBytes > quota.limitBytes) {
-      return res.status(409).json({
-        success: false,
-        code: 'WEEKLY_QUOTA_EXCEEDED',
-        error: 'Quota hebdomadaire dépassé (5 Go maximum par semaine et par équipe). Attendez l’expiration de fichiers anciens ou réduisez la taille du fichier.',
-        quota,
-      });
+    if (isVideo && sizeBytes > 0) {
+      const quota = await getWeeklyUsage(req.db, req.ownerId);
+      if (quota.usedBytes + sizeBytes > quota.limitBytes) {
+        return res.status(409).json({
+          success: false,
+          code: 'WEEKLY_QUOTA_EXCEEDED',
+          error: 'Quota hebdomadaire dépassé (5 Go maximum par semaine et par équipe). Attendez l’expiration de fichiers anciens ou réduisez la taille du fichier.',
+          quota,
+        });
+      }
     }
 
     const { data: mediaRow, error: mediaError } = await req.db
@@ -579,8 +595,7 @@ router.post('/upload', async (req, res) => {
     if (mediaError) return res.status(500).json({ success: false, error: mediaError.message });
 
     let cacheRow = null;
-    if (sizeBytes > 0) {
-      const storagePath = target.path;
+    if (isVideo && sizeBytes > 0) {
       const expiresAt = new Date(Date.now() + CACHE_RETENTION_MS).toISOString();
 
       const { data: insertedCache, error: cacheError } = await req.db
@@ -590,7 +605,7 @@ router.post('/upload', async (req, res) => {
           user_id: req.user.id,
           post_id: postId,
           bucket_name: target.bucket,
-          storage_path: storagePath,
+          storage_path: target.path,
           file_name: name,
           media_kind: mediaKind,
           mime_type: mimeType,
