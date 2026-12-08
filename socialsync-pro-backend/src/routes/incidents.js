@@ -2,9 +2,9 @@
 // Signalements de problème ouverts à tous les membres de l'espace.
 // Chaque signalement est enregistré puis envoyé par e-mail au propriétaire.
 import express from 'express';
-import rateLimit from 'express-rate-limit';
 import dotenv from 'dotenv';
 import { resend } from '../config/resend.js';
+import { createLimiter } from '../config/rateLimit.js';
 import { requireOwner } from '../middleware/auth.js';
 import { getSupabaseAdmin } from '../utils/supabaseAdmin.js';
 
@@ -31,13 +31,12 @@ const serverError = (res, where, err) => {
 };
 
 // 10 signalements par heure et par utilisateur : évite le spam sans gêner un usage normal
-const reportLimiter = rateLimit({
-  windowMs: 60 * 60 * 1000,
+const reportLimiter = createLimiter({
+  name: 'incidents',
   limit: 10,
-  standardHeaders: true,
-  legacyHeaders: false,
+  windowMs: 60 * 60 * 1000,
   keyGenerator: (req) => req.user?.id ?? req.ip,
-  message: { success: false, error: 'Trop de signalements envoyés. Réessayez plus tard.' },
+  message: 'Trop de signalements envoyés. Réessayez plus tard.',
 });
 
 // Envoi de l'alerte au propriétaire. Un échec n'annule pas le signalement déjà enregistré.
