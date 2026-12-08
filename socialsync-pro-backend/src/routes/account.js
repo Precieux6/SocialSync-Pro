@@ -9,16 +9,27 @@ const GRACE_DAYS = 30;
 const MEDIA_BUCKET = process.env.SUPABASE_MEDIA_BUCKET || 'media';
 const AVATAR_BUCKET = 'avatars';
 const R2_BUCKET = process.env.R2_BUCKET;
+const R2_CLIPS_BUCKET = process.env.R2_CLIPS_BUCKET;
+const R2_PUBLIC_BASE = String(process.env.R2_PUBLIC_BASE || '').replace(/\/+$/, '');
 const SUPABASE_PUBLIC_RE = /\/storage\/v1\/object\/(?:public|sign|authenticated)\/([^/]+)\/(.+)$/;
 
-// Tables à purger, enfants avant parents (clés étrangères)
+// Tables à purger, enfants avant parents (clés étrangères).
+// Ordre validé à partir du schéma réel :
+//   shorts_jobs -> editorial_posts, team_member
+//   call_to_actions, content_examples -> team_member
+//   editorial_posts -> editorial_posts (source_post_id) : traité en une seule requête par espace
+// Non purgées volontairement : editorial_posts_backup_20261205 (sauvegarde à traiter à part),
+// et les tables inutilisées par le code (calendar_themes, posts, profiles, teams, videos_to_film),
+// à supprimer seulement après confirmation.
 const TABLES = [
+  ['shorts_jobs', 'owner_id'],
+  ['shorts_jobs', 'requested_by'],
   ['team_media_cache', 'owner_id'],
   ['media_library', 'owner_id'],
   ['comments', 'owner_id'],
   ['social_stats', 'owner_id'],
-  ['videos_to_film', 'owner_id'],
   ['content_examples', 'owner_id'],
+  ['call_to_actions', 'owner_id'],
   ['daily_themes', 'owner_id'],
   ['weeks_themes', 'owner_id'],
   ['editorial_posts', 'owner_id'],
@@ -179,7 +190,8 @@ router.delete('/', async (req, res) => {
 // Collecte les fichiers de stockage rattachés à l'utilisateur
 async function collectOwnedFiles(admin, userId) {
   const supabase = new Map(); // bucket -> Set(chemins)
-  const r2Keys = new Set();
+  const r2Keys = new Set();   // clés du bucket privé R2_BUCKET
+  const clipKeys = new Set(); // clés du bucket public R2_CLIPS_BUCKET (clips de shorts)
 
   const addSupabase = (bucket, path) => {
     if (!bucket || !path) return;
@@ -190,6 +202,7 @@ async function collectOwnedFiles(admin, userId) {
   const addUrl = (raw) => {
     const str = String(raw || '').trim();
     if (!str) return;
+
     if (str.startsWith('r2://')) {
       const rest = str.slice(5);
       const slash = rest.indexOf('/');
@@ -200,6 +213,13 @@ async function collectOwnedFiles(admin, userId) {
       }
       return;
     }
+
+    // Clip de short : URL publique du bucket R2_CLIPS_BUCKET
+    if (R2_PUBLIC_BASE && str.startsWith(`${R2_PUBLIC_BASE}/`)) {
+      clipKeys.add(str.slice(R2_PUBLIC_BASE.length + 1).split('?')[0]);
+      return;
+    }
+
     try {
       const m = new URL(str).pathname.match(SUPABASE_PUBLIC_RE);
       if (m) addSupabase(decodeURIComponent(m[1]), decodeURIComponent(m[2]));
@@ -219,7 +239,7 @@ async function collectOwnedFiles(admin, userId) {
     else addSupabase(row.bucket_name, row.storage_path);
   }
 
-  // Médias et vidéos référencés par les publications
+  // Médias et vidéos référencés par les publications (y compris les clips de shorts)
   const { data: posts, error: pErr } = await admin
     .from('editorial_posts')
     .select('media_urls, video_url')
@@ -238,12 +258,12 @@ async function collectOwnedFiles(admin, userId) {
   // Avatar
   addSupabase(AVATAR_BUCKET, `${userId}/avatar`);
 
-  return { supabase, r2Keys };
+  return { supabase, r2Keys, clipKeys };
 }
 
 // Supprime les fichiers. Toute erreur interrompt la purge : les lignes restent pour une nouvelle tentative.
 async function deleteOwnedFiles(admin, userId) {
-  const { supabase, r2Keys } = await collectOwnedFiles(admin, userId);
+  const { supabase, r2Keys, clipKeys } = await collectOwnedFiles(admin, userId);
 
   for (const [bucket, paths] of supabase) {
     const list = [...paths];
@@ -253,11 +273,19 @@ async function deleteOwnedFiles(admin, userId) {
     }
   }
 
-  if (r2Keys.size) {
+  const needsR2 = r2Keys.size > 0 || clipKeys.size > 0;
+  if (needsR2) {
     const r2 = getR2();
     if (!r2) throw new Error('Cloudflare R2 non configuré : impossible de supprimer les vidéos.');
+
     for (const key of r2Keys) {
       await r2.send(new DeleteObjectCommand({ Bucket: R2_BUCKET, Key: key }));
+    }
+    if (clipKeys.size > 0) {
+      if (!R2_CLIPS_BUCKET) throw new Error('R2_CLIPS_BUCKET non configuré : impossible de supprimer les clips.');
+      for (const key of clipKeys) {
+        await r2.send(new DeleteObjectCommand({ Bucket: R2_CLIPS_BUCKET, Key: key }));
+      }
     }
   }
 }
@@ -267,6 +295,8 @@ async function anonymizeTraces(admin, userId) {
   const steps = [
     ['incident_reports', { reporter_id: null, reporter_name: 'Compte supprimé' }, 'reporter_id'],
     ['content_examples', { created_by: null }, 'created_by'],
+    ['call_to_actions', { created_by: null }, 'created_by'],
+    ['shorts_jobs', { requested_by: null }, 'requested_by'],
   ];
   for (const [table, patch, col] of steps) {
     const { error } = await admin.from(table).update(patch).eq(col, userId);
