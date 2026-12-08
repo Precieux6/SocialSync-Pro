@@ -5,7 +5,8 @@ on:
     - cron: '*/10 * * * *'   # publication et rédaction des semaines
     - cron: '5 * * * *'      # rappels de tournage, purge du cache média (> 10 j) et des clips (> 14 j)
     - cron: '0 4 * * *'      # agent stratégique
-    - cron: '30 4 * * *'     # statistiques Instagram et renouvellement des jetons Meta
+    - cron: '30 3 * * *'     # renouvellement des jetons Meta (indépendant des statistiques)
+    - cron: '30 4 * * *'     # statistiques Instagram
     - cron: '30 5 * * *'     # rédaction automatique quotidienne
   workflow_dispatch:
     inputs:
@@ -37,7 +38,8 @@ jobs:
               "*/10 * * * *") echo "paths=publish-due week-jobs" >> "$GITHUB_OUTPUT" ;;
               "5 * * * *")    echo "paths=reminders" >> "$GITHUB_OUTPUT" ;;
               "0 4 * * *")    echo "paths=strategy-job" >> "$GITHUB_OUTPUT" ;;
-              "30 4 * * *")   echo "paths=stats-job oauth-refresh" >> "$GITHUB_OUTPUT" ;;
+              "30 3 * * *")   echo "paths=oauth-refresh" >> "$GITHUB_OUTPUT" ;;
+              "30 4 * * *")   echo "paths=stats-job" >> "$GITHUB_OUTPUT" ;;
               "30 5 * * *")   echo "paths=content-job scripts-job" >> "$GITHUB_OUTPUT" ;;
               *)              echo "paths=publish-due week-jobs reminders" >> "$GITHUB_OUTPUT" ;;
             esac
