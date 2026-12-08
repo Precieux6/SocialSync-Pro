@@ -17,15 +17,21 @@ const QUOTA_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 const CACHE_RETENTION_MS = 10 * 24 * 60 * 60 * 1000;     // rétention des vidéos : 10 jours
 const DEFAULT_MEDIA_BUCKET = process.env.SUPABASE_MEDIA_BUCKET || 'media';
 const DEFAULT_VIDEO_BUCKET = process.env.SUPABASE_VIDEO_BUCKET || 'videos';
+// Seuls ces buckets Supabase sont accessibles par cette route
+const ALLOWED_SUPABASE_BUCKETS = [DEFAULT_MEDIA_BUCKET, DEFAULT_VIDEO_BUCKET];
 // Statuts pour lesquels un fichier ne doit plus être supprimé
 const LOCKED_STATUSES = ['programme', 'en_cours', 'publie'];
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VIDEO_MIME_RE = /^video\/[a-z0-9.+-]+$/i;
+const SUPABASE_PUBLIC_RE = /\/storage\/v1\/object\/(?:public|sign|authenticated)\/([^/]+)\/(.+)$/;
 
 const R2_ENDPOINT = process.env.R2_ENDPOINT;
 const R2_BUCKET = process.env.R2_BUCKET;
 const R2_ACCESS_KEY_ID = process.env.R2_ACCESS_KEY_ID;
 const R2_SECRET_ACCESS_KEY = process.env.R2_SECRET_ACCESS_KEY;
+// Bucket public des clips de shorts et son URL publique (sans slash final)
+const R2_CLIPS_BUCKET = process.env.R2_CLIPS_BUCKET || '';
+const R2_PUBLIC_BASE = String(process.env.R2_PUBLIC_BASE || '').trim().replace(/\/+$/, '');
 
 let cachedR2Client = null;
 
@@ -67,47 +73,67 @@ function parseR2Uri(rawUrl) {
   const slashIdx = withoutScheme.indexOf('/');
   if (slashIdx <= 0) return null;
   return {
-    provider: 'r2',
     bucket: withoutScheme.slice(0, slashIdx),
     path: withoutScheme.slice(slashIdx + 1),
   };
 }
 
-// Références r2:// (vidéos) et URL Supabase (médias, anciennes vidéos)
+// Interprète une référence de stockage. Retourne { provider, bucket, path }.
+// provider : 'r2' (privé), 'r2-public' (clips de shorts), 'supabase', ou 'external' (URL inconnue, refusée).
 function parseStorageTarget(rawUrl, fallbackBucket) {
-  const r2Target = parseR2Uri(rawUrl);
-  if (r2Target) return r2Target;
+  const str = String(rawUrl || '').trim();
 
-  if (!rawUrl) return { provider: 'supabase', bucket: fallbackBucket, path: null };
-  try {
-    const parsed = new URL(rawUrl);
-    const match = parsed.pathname.match(
-      /\/storage\/v1\/object\/(?:public|sign|authenticated)\/([^/]+)\/(.+)$/
-    );
-    if (match) {
-      return {
-        provider: 'supabase',
-        bucket: decodeURIComponent(match[1]),
-        path: decodeURIComponent(match[2]),
-      };
-    }
-  } catch {
-    // Chemin relatif "bucket/path" ou "path" : traité ci-dessous
+  const r2Target = parseR2Uri(str);
+  if (r2Target) return { provider: 'r2', bucket: r2Target.bucket, path: r2Target.path };
+
+  if (R2_PUBLIC_BASE && R2_CLIPS_BUCKET && str.startsWith(`${R2_PUBLIC_BASE}/`)) {
+    const key = str.slice(R2_PUBLIC_BASE.length + 1).split('?')[0];
+    return { provider: 'r2-public', bucket: R2_CLIPS_BUCKET, path: key || null };
   }
-  const clean = String(rawUrl).replace(/^\/+/, '');
+
+  if (/^https?:\/\//i.test(str)) {
+    try {
+      const match = new URL(str).pathname.match(SUPABASE_PUBLIC_RE);
+      if (match) {
+        return {
+          provider: 'supabase',
+          bucket: decodeURIComponent(match[1]),
+          path: decodeURIComponent(match[2]),
+        };
+      }
+    } catch {
+      // URL mal formée : traitée comme externe ci-dessous
+    }
+    return { provider: 'external', bucket: null, path: null };
+  }
+
+  if (!str) return { provider: 'supabase', bucket: fallbackBucket, path: null };
+
+  // Chemin relatif « bucket/chemin » ou « chemin »
+  const clean = str.replace(/^\/+/, '');
   const slashIdx = clean.indexOf('/');
   if (slashIdx > 0 && clean.slice(0, slashIdx) === fallbackBucket) {
-    return { provider: 'supabase', bucket: fallbackBucket, path: clean.slice(slashIdx + 1) };
+    return { provider: 'supabase', bucket: fallbackBucket, path: clean.slice(slashIdx + 1) || null };
   }
   return { provider: 'supabase', bucket: fallbackBucket, path: clean || null };
 }
 
-// Un fichier n'est accessible que s'il est dans le dossier de l'espace,
-// ou s'il est référencé par une ligne de cet espace (anciens fichiers).
+// Un fichier n'est accessible que s'il est :
+// - dans le dossier de l'espace, dans un bucket autorisé, ou
+// - référencé par une ligne de cet espace (anciens fichiers, ou clips de shorts).
 async function ownsTarget(req, rawUrl, target) {
-  if (!target?.path) return false;
+  if (!target || !target.path || !target.bucket) return false;
 
-  const prefix = target.provider === 'r2' ? `spaces/${req.ownerId}/` : `${req.ownerId}/`;
+  if (target.provider === 'supabase' && !ALLOWED_SUPABASE_BUCKETS.includes(target.bucket)) return false;
+  if (target.provider === 'r2' && target.bucket !== R2_BUCKET) return false;
+  if (target.provider === 'r2-public' && target.bucket !== R2_CLIPS_BUCKET) return false;
+  if (target.provider === 'external') return false;
+
+  const prefix = target.provider === 'r2'
+    ? `spaces/${req.ownerId}/`
+    : target.provider === 'r2-public'
+      ? `shorts/${req.ownerId}/`
+      : `${req.ownerId}/`;
   if (target.path.startsWith(prefix)) return true;
 
   const [posts, media, cache] = await Promise.all([
@@ -122,6 +148,7 @@ async function ownsTarget(req, rawUrl, target) {
   return Boolean(posts.data?.length || media.data?.length || cache.data?.length);
 }
 
+// Supprime les objets. Chaque ligne indique son bucket ; le bucket détermine le stockage utilisé.
 async function deleteStoredObjects(rows) {
   if (!Array.isArray(rows) || rows.length === 0) return;
   const adminStorage = getServiceStorageClient();
@@ -132,19 +159,21 @@ async function deleteStoredObjects(rows) {
 
   for (const row of rows) {
     if (!row?.bucket_name || !row?.storage_path) continue;
-    const cleanPath = String(row.storage_path).startsWith('r2://')
-      ? (parseR2Uri(row.storage_path)?.path || row.storage_path)
-      : row.storage_path;
-    const isR2Row =
-      row.provider === 'r2' ||
-      String(row.storage_path).startsWith('r2://') ||
-      (R2_BUCKET && row.bucket_name === R2_BUCKET);
+
+    const rawPath = String(row.storage_path);
+    const parsed = rawPath.startsWith('r2://') ? parseR2Uri(rawPath) : null;
+    const isR2Row = Boolean(parsed)
+      || row.bucket_name === R2_BUCKET
+      || (R2_CLIPS_BUCKET && row.bucket_name === R2_CLIPS_BUCKET);
 
     if (isR2Row) {
-      r2Objects.push({ bucket: row.bucket_name, key: cleanPath });
+      r2Objects.push({
+        bucket: parsed?.bucket || row.bucket_name,
+        key: parsed?.path || rawPath,
+      });
     } else {
       if (!supabaseByBucket.has(row.bucket_name)) supabaseByBucket.set(row.bucket_name, []);
-      supabaseByBucket.get(row.bucket_name).push(cleanPath);
+      supabaseByBucket.get(row.bucket_name).push(rawPath);
     }
   }
 
@@ -330,6 +359,11 @@ router.post('/signed-url', async (req, res) => {
       return res.status(403).json({ success: false, error: 'Fichier introuvable dans cet espace.' });
     }
 
+    // Clip de short : bucket public, l'URL d'origine est déjà utilisable
+    if (target.provider === 'r2-public') {
+      return res.json({ success: true, provider: 'r2-public', signedUrl: rawUrl, expiresIn, bucket: target.bucket, path: target.path });
+    }
+
     if (target.provider === 'r2') {
       const r2 = getR2Client();
       if (!r2) {
@@ -433,12 +467,8 @@ router.delete('/video', async (req, res) => {
 
     // 1. Fichiers d'abord : en cas d'échec, les lignes restent et l'opération peut être reprise
     const objects = [
-      { bucket_name: target.bucket, storage_path: target.path, provider: target.provider },
-      ...cacheRows.map((r) => ({
-        bucket_name: r.bucket_name,
-        storage_path: r.storage_path,
-        provider: r.bucket_name === R2_BUCKET ? 'r2' : 'supabase',
-      })),
+      { bucket_name: target.bucket, storage_path: target.path },
+      ...cacheRows.map((r) => ({ bucket_name: r.bucket_name, storage_path: r.storage_path })),
     ];
     await deleteStoredObjects(objects);
 
