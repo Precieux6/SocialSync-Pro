@@ -17,13 +17,12 @@ const SUPABASE_PUBLIC_RE = /\/storage\/v1\/object\/(?:public|sign|authenticated)
 // Ordre validé à partir du schéma réel :
 //   shorts_jobs -> editorial_posts, team_member
 //   call_to_actions, content_examples -> team_member
-//   editorial_posts -> editorial_posts (source_post_id) : traité en une seule requête par espace
+//   editorial_posts -> editorial_posts (source_post_id) : une seule requête par espace
 // Non purgées volontairement : editorial_posts_backup_20261205 (sauvegarde à traiter à part),
 // et les tables inutilisées par le code (calendar_themes, posts, profiles, teams, videos_to_film),
 // à supprimer seulement après confirmation.
 const TABLES = [
   ['shorts_jobs', 'owner_id'],
-  ['shorts_jobs', 'requested_by'],
   ['team_media_cache', 'owner_id'],
   ['media_library', 'owner_id'],
   ['comments', 'owner_id'],
@@ -296,6 +295,7 @@ async function anonymizeTraces(admin, userId) {
     ['incident_reports', { reporter_id: null, reporter_name: 'Compte supprimé' }, 'reporter_id'],
     ['content_examples', { created_by: null }, 'created_by'],
     ['call_to_actions', { created_by: null }, 'created_by'],
+    ['weekly_template_slots', { created_by: null }, 'created_by'],
     ['shorts_jobs', { requested_by: null }, 'requested_by'],
   ];
   for (const [table, patch, col] of steps) {
