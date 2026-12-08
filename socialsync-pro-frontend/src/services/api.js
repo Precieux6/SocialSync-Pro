@@ -323,4 +323,8 @@ export const api = {
     forgotPassword: (email) =>
       request('/auth/forgot-password', { method: 'POST', body: { email }, space: false }),
   },
+
+  oauth: {
+    metaStart: () => request('/oauth/meta/start', { method: 'POST' }),
+  },
 };
