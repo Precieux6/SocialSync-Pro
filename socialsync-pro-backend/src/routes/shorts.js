@@ -3,7 +3,7 @@
 // depuis une « Vidéo long format ». Le backend valide la demande, crée un job puis déclenche
 // le workflow GitHub shorts.yml. Le traitement lourd (Gemini, ffmpeg, Claude) n'est pas exécuté ici.
 import express from 'express';
-import rateLimit from 'express-rate-limit';
+import { createLimiter } from '../config/rateLimit.js';
 import { requireRole } from '../middleware/auth.js';
 import { decryptSecret } from '../utils/crypto.js';
 import { getSupabaseAdmin } from '../utils/supabaseAdmin.js';
@@ -22,13 +22,13 @@ const STALE_RUNNING_MS = 45 * 60_000;
 const GH_API = 'https://api.github.com';
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const startLimiter = rateLimit({
-  windowMs: 60 * 60_000,
+// 20 demandes de découpe par heure et par utilisateur. Partagé entre instances via Upstash.
+const startLimiter = createLimiter({
+  name: 'shorts-start',
   limit: 20,
-  standardHeaders: true,
-  legacyHeaders: false,
+  windowMs: 60 * 60_000,
   keyGenerator: (req) => req.user?.id ?? req.ip,
-  message: { success: false, error: 'Trop de demandes de découpe. Réessayez plus tard.' },
+  message: 'Trop de demandes de découpe. Réessayez plus tard.',
 });
 
 const serverError = (res, where, err) => {
