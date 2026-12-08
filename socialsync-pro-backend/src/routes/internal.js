@@ -22,6 +22,7 @@ import {
 import { runStrategyStep } from '../services/strategyAgent.js';
 import { syncInstagramStats } from '../services/instagramInsights.js';
 import { sendVideoReminders } from '../services/reminders.js';
+import { purgeExpiredClips } from '../services/clipPurge.js';
 
 const router = express.Router();
 
@@ -200,7 +201,7 @@ async function recoverStuckPosts(admin, nowIso) {
   if (error) console.error('publish-due : récupération des posts bloqués :', error.message);
 }
 
-// Purge les entrées expirées (> 7 jours) de team_media_cache et supprime les objets associés
+// Purge les entrées expirées (> 10 jours) de team_media_cache et supprime les objets associés
 async function purgeExpiredMediaCache(admin, nowIso) {
   const { data: expiredRows, error } = await admin
     .from('team_media_cache')
@@ -696,7 +697,8 @@ async function statsJob(req, res) {
   }
 }
 
-// GET|POST /api/internal/reminders : rappels de tournage + purge du cache média expiré (> 7j)
+// GET|POST /api/internal/reminders : rappels de tournage, purge du cache média expiré (> 10 j),
+// purge des clips de shorts expirés (> 14 j)
 async function remindersJob(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
 
@@ -707,13 +709,32 @@ async function remindersJob(req, res) {
 
     const purge = await purgeExpiredMediaCache(admin, nowIso);
 
+    // La purge des clips ne doit jamais bloquer les rappels : son erreur est seulement signalée
+    let clips = { deleted: 0 };
+    let clipsError = null;
+    try {
+      clips = await purgeExpiredClips({ admin, r2: getR2Client() });
+    } catch (err) {
+      clipsError = describeError(err);
+      console.error('reminders : purge des clips :', clipsError);
+    }
+
     const { data: owners, error } = await admin
       .from('owner_settings')
       .select('owner_id')
       .range(0, 4999);
     if (error) throw new Error(error.message);
 
-    const summary = { spaces: 0, sent: 0, errors: 0, purgedMedia: purge.purged };
+    const summary = {
+      spaces: 0,
+      sent: 0,
+      errors: 0,
+      purgedMedia: purge.purged,
+      purgedClips: clips.deleted ?? 0,
+      clipsKept: clips.kept ?? 0,
+      clipsUnlinked: clips.unlinked ?? 0,
+      clipsError,
+    };
 
     for (const o of owners || []) {
       summary.spaces += 1;
