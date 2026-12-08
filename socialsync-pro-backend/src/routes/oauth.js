@@ -82,6 +82,18 @@ async function writePlatforms(admin, ownerId, platforms) {
   if (error) throw new Error(error.message);
 }
 
+// Construit les connexions Meta à enregistrer, marquées comme établies par OAuth.
+// Si la nouvelle recherche ne trouve pas de compte Instagram, l'ancienne connexion est conservée.
+function metaPlatforms(current, creds) {
+  return {
+    ...current,
+    facebook: { ...creds.facebook, connectedVia: 'oauth' },
+    instagram: creds.instagram
+      ? { ...creds.instagram, connectedVia: 'oauth' }
+      : (current.instagram ?? null),
+  };
+}
+
 // POST /api/oauth/meta/start : renvoie l'URL vers laquelle l'interface envoie l'utilisateur
 router.post('/meta/start', requireAuth, WRITE, startLimiter, (req, res) => {
   if (!isMetaConfigured()) {
@@ -121,12 +133,8 @@ router.get('/meta/callback', async (req, res) => {
     const longToken = await toLongLived(shortToken);
     const creds = await buildMetaCredentials(longToken.access_token, longToken.expires_in);
 
-    const platforms = await readPlatforms(admin, st.owner);
-    await writePlatforms(admin, st.owner, {
-      ...platforms,
-      facebook: creds.facebook,
-      instagram: creds.instagram ?? platforms.instagram ?? null,
-    });
+    const current = await readPlatforms(admin, st.owner);
+    await writePlatforms(admin, st.owner, metaPlatforms(current, creds));
 
     return res.redirect(backTo({ oauth: 'ok', platform: 'meta' }));
   } catch (err) {
@@ -174,18 +182,15 @@ async function refreshHandler(req, res) {
       }
 
       const fb = platforms?.facebook;
-      if (!fb?.userToken || !fb?.userTokenExpiresAt) continue;
+      // Seules les connexions établies par OAuth sont renouvelées automatiquement
+      if (!fb?.userToken || !fb?.userTokenExpiresAt || fb.connectedVia !== 'oauth') continue;
       summary.checked += 1;
 
       if (fb.userTokenExpiresAt - Date.now() > REFRESH_BEFORE_MS) continue;
 
       try {
         const creds = await refreshMetaCredentials(fb);
-        await writePlatforms(admin, row.owner_id, {
-          ...platforms,
-          facebook: creds.facebook,
-          instagram: creds.instagram ?? platforms.instagram ?? null,
-        });
+        await writePlatforms(admin, row.owner_id, metaPlatforms(platforms, creds));
         summary.refreshed += 1;
       } catch (err) {
         summary.errors += 1;
