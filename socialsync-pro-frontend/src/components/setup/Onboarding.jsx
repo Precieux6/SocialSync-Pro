@@ -7,6 +7,7 @@ import {
   ReferenceCalendarForm,
   clearSecretDrafts,
 } from './SetupForms';
+import MetaConnectButtons from './MetaConnectButtons';
 
 const STEP_KEY = 'onboarding_current_step';
 
@@ -15,7 +16,7 @@ const STEPS = [
     key: 'socialAccounts',
     required: true,
     title: '1. Connecter vos comptes réseaux',
-    text: "Renseignez les identifiants d'au moins un compte (Instagram, Facebook, YouTube ou TikTok). Obligatoire.",
+    text: "Connectez Facebook et Instagram en un clic, ou saisissez les identifiants manuellement. Au moins un compte est obligatoire.",
   },
   {
     key: 'referenceCalendar',
@@ -41,8 +42,8 @@ const BTN_SECONDARY = 'px-5 py-2.5 rounded-xl bg-[#F4EFE6] border border-[#E2D5C
 
 export default function Onboarding({ onComplete, onLogout, notify }) {
   const [status, setStatus] = useState({ socialAccounts: false, claudeKey: false, referenceCalendar: false });
-  // Secrets illisibles (clé ENCRYPTION_KEY modifiée, donnée corrompue) : à ressaisir
   const [unreadable, setUnreadable] = useState({});
+  const [metaInfo, setMetaInfo] = useState({ metaConfigured: false, facebookConnected: false, instagramConnected: false });
 
   // Mémorisé avant tout effet : sans cela, l'écriture de l'étape empêcherait la première étape automatique
   const [hadSavedStep] = useState(() => localStorage.getItem(STEP_KEY) !== null);
@@ -59,6 +60,20 @@ export default function Onboarding({ onComplete, onLogout, notify }) {
     localStorage.setItem(STEP_KEY, String(step));
   }, [step]);
 
+  // Lecture de l'état Meta : ce que le serveur a réellement enregistré
+  const loadMeta = useCallback(async () => {
+    try {
+      const r = await api.setup.getSocialAccounts();
+      setMetaInfo({
+        metaConfigured: Boolean(r.metaConfigured),
+        facebookConnected: Boolean(r.platforms?.facebook?.configured),
+        instagramConnected: Boolean(r.platforms?.instagram?.configured),
+      });
+    } catch {
+      // Lecture facultative : l'onboarding reste utilisable en saisie manuelle
+    }
+  }, []);
+
   // Chargement de l'état : au montage et via « Réessayer » (sans recharger la page)
   const loadStatus = useCallback(async () => {
     setLoading(true);
@@ -73,7 +88,8 @@ export default function Onboarding({ onComplete, onLogout, notify }) {
     } finally {
       setLoading(false);
     }
-  }, [hadSavedStep]);
+    loadMeta();
+  }, [hadSavedStep, loadMeta]);
 
   useEffect(() => {
     loadStatus();
@@ -89,7 +105,8 @@ export default function Onboarding({ onComplete, onLogout, notify }) {
     } catch (e) {
       notify(e.message);
     }
-  }, [notify]);
+    loadMeta();
+  }, [notify, loadMeta]);
 
   const finish = () => {
     localStorage.removeItem(STEP_KEY);
@@ -166,7 +183,7 @@ export default function Onboarding({ onComplete, onLogout, notify }) {
 
           {(unreadable.socialAccounts || unreadable.claudeKey) && (
             <div className="p-3 bg-red-50 border border-red-200 text-red-700 text-xs rounded-xl">
-              {unreadable.socialAccounts && 'Les comptes réseaux enregistrés sont illisibles : ressaisissez-les. '}
+              {unreadable.socialAccounts && 'Les comptes réseaux enregistrés sont illisibles : reconnectez Facebook et Instagram, ou ressaisissez-les. '}
               {unreadable.claudeKey && 'La clé Claude enregistrée est illisible : ressaisissez-la.'}
             </div>
           )}
@@ -178,7 +195,26 @@ export default function Onboarding({ onComplete, onLogout, notify }) {
             <p className="text-xs text-stone-600 mt-1">{current.text}</p>
           </div>
 
-          {current.key === 'socialAccounts' && <SocialAccountsForm onSaved={refresh} notify={notify} />}
+          {current.key === 'socialAccounts' && (
+            <>
+              <MetaConnectButtons
+                notify={notify}
+                userRole="Propriétaire"
+                metaConfigured={metaInfo.metaConfigured}
+                facebookConnected={metaInfo.facebookConnected}
+                instagramConnected={metaInfo.instagramConnected}
+                onConnected={refresh}
+              />
+              <details className="bg-[#FAF7F2] border border-[#E2D5C3] rounded-2xl p-4">
+                <summary className="text-xs font-bold text-stone-800 cursor-pointer">
+                  Saisie manuelle (secours et autres réseaux)
+                </summary>
+                <div className="pt-4">
+                  <SocialAccountsForm onSaved={refresh} notify={notify} />
+                </div>
+              </details>
+            </>
+          )}
           {current.key === 'claudeKey' && <ClaudeKeyForm configured={status.claudeKey} onSaved={refresh} notify={notify} />}
           {current.key === 'referenceCalendar' && (
             <ReferenceCalendarForm configured={status.referenceCalendar} onSaved={refresh} notify={notify} />
