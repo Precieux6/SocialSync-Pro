@@ -1,7 +1,9 @@
 // socialsync-pro-frontend/src/pages/AdminPages.jsx
 import React, { useCallback, useEffect, useState } from 'react';
 import { api } from '../services/api';
+import { useAuth } from '../context/AuthContext';
 import { SocialAccountsForm } from '../components/setup/SetupForms';
+import MetaConnectButtons from '../components/setup/MetaConnectButtons';
 
 const ROLES = ['Community Manager', 'Éditeur', 'Relecteur / Client'];
 
@@ -183,6 +185,28 @@ export function TeamPage({ notify }) {
 }
 
 export function ApisPage({ notify }) {
+  const { userRole } = useAuth();
+  const [status, setStatus] = useState({
+    metaConfigured: false,
+    facebookConnected: false,
+    instagramConnected: false,
+  });
+
+  // Lecture de l'état : ce que le serveur a réellement enregistré
+  const loadStatus = useCallback(() => {
+    api.setup.getSocialAccounts()
+      .then((r) => setStatus({
+        metaConfigured: Boolean(r.metaConfigured),
+        facebookConnected: Boolean(r.platforms?.facebook?.configured),
+        instagramConnected: Boolean(r.platforms?.instagram?.configured),
+      }))
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    loadStatus();
+  }, [loadStatus]);
+
   return (
     <div className="space-y-6 max-w-4xl">
       <div className="bg-[#FAF7F2] p-6 rounded-3xl border border-[#E2D5C3]">
@@ -191,7 +215,30 @@ export function ApisPage({ notify }) {
           Identifiants d'accès aux plateformes sociales. Ils sont chiffrés côté serveur et ne sont jamais réaffichés.
         </p>
       </div>
-      <SocialAccountsForm notify={notify} />
+
+      <div className="bg-[#FAF7F2] p-6 rounded-3xl border border-[#E2D5C3] space-y-4">
+        <div>
+          <h3 className="text-sm font-bold text-stone-900">Connexion Meta (Facebook et Instagram)</h3>
+          <p className="text-[11px] text-stone-500">Méthode recommandée : aucun identifiant à copier.</p>
+        </div>
+        <MetaConnectButtons
+          notify={notify}
+          userRole={userRole}
+          metaConfigured={status.metaConfigured}
+          facebookConnected={status.facebookConnected}
+          instagramConnected={status.instagramConnected}
+          onConnected={loadStatus}
+        />
+      </div>
+
+      <details className="bg-[#FAF7F2] p-6 rounded-3xl border border-[#E2D5C3]">
+        <summary className="text-sm font-bold text-stone-900 cursor-pointer">
+          Saisie manuelle (secours et autres réseaux)
+        </summary>
+        <div className="pt-4">
+          <SocialAccountsForm notify={notify} onSaved={loadStatus} />
+        </div>
+      </details>
     </div>
   );
 }
