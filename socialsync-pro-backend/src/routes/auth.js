@@ -1,8 +1,8 @@
 // socialsync-pro-backend/src/routes/auth.js
 import express from 'express';
-import rateLimit from 'express-rate-limit';
 import dotenv from 'dotenv';
 import { resend } from '../config/resend.js';
+import { createLimiter } from '../config/rateLimit.js';
 import { getSupabaseAdmin } from '../utils/supabaseAdmin.js';
 
 dotenv.config();
@@ -20,12 +20,12 @@ const GENERIC_REPLY = {
   message: "Si un compte existe pour cette adresse, un e-mail avec un lien de réinitialisation vient d'être envoyé.",
 };
 
-const forgotLimiter = rateLimit({
-  windowMs: 60 * 60 * 1000,
+// 5 demandes par heure et par adresse IP. Partagé entre instances via Upstash.
+const forgotLimiter = createLimiter({
+  name: 'forgot-password',
   limit: 5,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { success: false, error: 'Trop de demandes. Réessayez dans une heure.' },
+  windowMs: 60 * 60 * 1000,
+  message: 'Trop de demandes. Réessayez dans une heure.',
 });
 
 // POST /api/auth/forgot-password : route publique, sans jeton
