@@ -22,6 +22,7 @@ import authRoutes from './routes/auth.js';
 import incidentsRoutes from './routes/incidents.js';
 import templateRoutes from './routes/template.js';
 import ctasRoutes from './routes/ctas.js';
+import oauthRoutes, { internalRouter as oauthInternalRoutes } from './routes/oauth.js';
 
 import { requireAuth } from './middleware/auth.js';
 import { createLimiter } from './config/rateLimit.js';
@@ -111,7 +112,11 @@ app.get('/api/health', (req, res) => {
 app.use('/api/auth', authRoutes);
 app.use('/api/reminders', remindersRoutes);
 
-// Route interne : protégée par CRON_SECRET, sans authentification utilisateur
+// OAuth : le démarrage applique requireAuth lui-même, le retour de Meta est protégé par le « state » signé
+app.use('/api/oauth', oauthRoutes);
+
+// Routes internes : protégées par CRON_SECRET, sans authentification utilisateur
+app.use('/api/internal', oauthInternalRoutes);
 app.use('/api/internal', internalRoutes);
 
 // Les limites IA sont appliquées par utilisateur, à l'intérieur de aiRoutes
