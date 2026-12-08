@@ -1,7 +1,7 @@
 // socialsync-pro-backend/src/routes/ai.js
 import express from 'express';
 import Anthropic from '@anthropic-ai/sdk';
-import rateLimit from 'express-rate-limit';
+import { createLimiter } from '../config/rateLimit.js';
 import { decryptSecret } from '../utils/crypto.js';
 import { requireRole } from '../middleware/auth.js';
 import { endOfWeek, isWeekStart } from '../services/calendarBlocks.js';
@@ -31,15 +31,19 @@ Terminez par une phrase complète. Ne coupez jamais un mot.
 `;
 
 // Limite par utilisateur. Une semaine à rédiger demande plusieurs étapes successives.
-const aiLimiter = rateLimit({
-  windowMs: 60 * 60 * 1000,
+// Partagée entre instances via Upstash. Le suivi de rédaction (/status) n'est pas compté :
+// l'interface l'interroge toutes les 3 secondes pendant une rédaction.
+const aiLimiter = createLimiter({
+  name: 'ai',
   limit: 300,
-  standardHeaders: true,
-  legacyHeaders: false,
+  windowMs: 60 * 60 * 1000,
   keyGenerator: (req) => req.user?.id ?? req.ip,
-  message: { success: false, error: "Trop de requêtes vers l'IA, veuillez réessayer plus tard." },
+  message: "Trop de requêtes vers l'IA, veuillez réessayer plus tard.",
 });
-router.use(aiLimiter);
+router.use((req, res, next) => {
+  if (req.method === 'GET' && req.path === '/status') return next();
+  return aiLimiter(req, res, next);
+});
 
 // Nettoie une saisie utilisateur avant de l'insérer dans un prompt
 const clean = (value, max) => String(value ?? '').replace(/[\r\n"]+/g, ' ').trim().slice(0, max);
