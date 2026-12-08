@@ -2,7 +2,6 @@
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
-import rateLimit from 'express-rate-limit';
 import dotenv from 'dotenv';
 
 import calendarRoutes from './routes/calendar.js';
@@ -25,6 +24,7 @@ import templateRoutes from './routes/template.js';
 import ctasRoutes from './routes/ctas.js';
 
 import { requireAuth } from './middleware/auth.js';
+import { createLimiter } from './config/rateLimit.js';
 
 dotenv.config();
 
@@ -73,30 +73,34 @@ app.options('*', cors(corsOptions));
 app.use(express.json({ limit: '200kb' }));
 app.use(express.urlencoded({ extended: true }));
 
-// Limite globale par adresse IP (une page charge une vingtaine de requêtes)
-app.use('/api/', rateLimit({
-  windowMs: 15 * 60 * 1000,
+// Limite globale par adresse IP (une page charge une vingtaine de requêtes).
+// Les routes internes ne sont pas comptées : elles sont protégées par CRON_SECRET.
+const globalLimiter = createLimiter({
+  name: 'global',
   limit: 300,
-  standardHeaders: true,
-  legacyHeaders: false,
-}));
+  windowMs: 15 * 60 * 1000,
+  message: 'Trop de requêtes. Réessayez dans quelques minutes.',
+});
+const SKIP_GLOBAL_PREFIXES = ['/api/internal', '/api/reminders'];
+app.use('/api/', (req, res, next) => {
+  if (SKIP_GLOBAL_PREFIXES.some((p) => req.originalUrl.startsWith(p))) return next();
+  return globalLimiter(req, res, next);
+});
 
 // Changement de mot de passe : protection contre le devinage du mot de passe actuel
-app.use('/api/profile/password', rateLimit({
-  windowMs: 15 * 60 * 1000,
+app.use('/api/profile/password', createLimiter({
+  name: 'password',
   limit: 5,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { success: false, error: 'Trop de tentatives. Réessayez dans quelques minutes.' },
+  windowMs: 15 * 60 * 1000,
+  message: 'Trop de tentatives. Réessayez dans quelques minutes.',
 }));
 
 // Invitations : évite l'envoi massif d'e-mails
-app.use(['/api/team/invite', '/api/team/invitations'], rateLimit({
-  windowMs: 60 * 60 * 1000,
+app.use(['/api/team/invite', '/api/team/invitations'], createLimiter({
+  name: 'invitations',
   limit: 30,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { success: false, error: "Trop d'invitations envoyées. Réessayez plus tard." },
+  windowMs: 60 * 60 * 1000,
+  message: "Trop d'invitations envoyées. Réessayez plus tard.",
 }));
 
 app.get('/api/health', (req, res) => {
