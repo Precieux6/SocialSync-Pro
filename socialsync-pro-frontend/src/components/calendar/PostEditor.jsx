@@ -288,7 +288,7 @@ export default function PostEditor({
   onRefresh,
   notify,
 }) {
-  const { userRole } = useAuth();
+  const { userRole, activeSpace } = useAuth();
   const [form, setForm] = useState(toForm(post));
   const [platform, setPlatform] = useState(lockedPlatform || post.platform || 'instagram');
   const [tagInput, setTagInput] = useState('');
@@ -409,6 +409,12 @@ export default function PostEditor({
     set('slides', form.slides.filter((_, i) => i !== index));
   };
 
+  // Chemin de stockage : toujours préfixé par l'espace, exigé par les règles de stockage et le backend
+  const spaceFolder = () => {
+    if (!activeSpace?.ownerId) throw new Error('Espace non déterminé : rechargez la page.');
+    return activeSpace.ownerId;
+  };
+
   const handleImageUpload = async (e) => {
     const files = Array.from(e.target.files || []);
     e.target.value = '';
@@ -421,8 +427,11 @@ export default function PostEditor({
 
     setUploadingMedia(true);
     try {
+      const folder = spaceFolder();
       const urls = await Promise.all(
-        files.map((file, idx) => uploadFile('media', `posts/${post.id}/media_${Date.now()}_${idx}`, file))
+        files.map((file, idx) =>
+          uploadFile('media', `${folder}/posts/${post.id}/media_${Date.now()}_${idx}`, file)
+        )
       );
       set('media_urls', [...form.media_urls, ...urls]);
       notify('Images ajoutées avec succès.');
@@ -461,8 +470,10 @@ export default function PostEditor({
         );
       }
 
+      const folder = spaceFolder();
       const safe = file.name.replace(/[^\w.\-]+/g, '_');
-      const storagePath = `posts/${post.id}/video_${Date.now()}_${safe}`;
+      // Repli Supabase uniquement (R2 est le chemin principal) : le préfixe doit être l'espace
+      const storagePath = `${folder}/posts/${post.id}/video_${Date.now()}_${safe}`;
       const url = await uploadFileWithProgress('videos', storagePath, file, ({ percent, stage }) => {
         setUploadBanner((prev) => ({
           ...(prev || { fileName: file.name, sizeLabel: formatBytes(file.size) }),
