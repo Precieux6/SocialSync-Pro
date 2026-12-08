@@ -83,10 +83,14 @@ const dateFr = (iso) =>
 const wordCount = (text) => (text || '').trim().split(/\s+/).filter(Boolean).length;
 
 export function ToFilmPage({ notify }) {
+  const { activeSpace, userRole } = useAuth();
   const [videos, setVideos] = useState(null);
   const [active, setActive] = useState(null);
   const [busyId, setBusyId] = useState(null);
   const [uploadBanner, setUploadBanner] = useState(null);
+
+  // Un relecteur consulte la liste mais ne dépose pas de vidéo (le serveur refuserait de toute façon)
+  const canUpload = Boolean(userRole) && userRole !== 'Relecteur / Client';
 
   useEffect(() => {
     api.videos.toFilm()
@@ -96,6 +100,10 @@ export function ToFilmPage({ notify }) {
 
   const deposer = async (v, file) => {
     if (!file) return;
+    if (!activeSpace?.ownerId) {
+      notify('Espace non déterminé : rechargez la page.');
+      return;
+    }
     setBusyId(v.id);
     setUploadBanner({
       fileName: file.name,
@@ -113,8 +121,9 @@ export function ToFilmPage({ notify }) {
         );
       }
 
+      // Chemin imposé par l'espace : exigé par les règles de stockage et par le backend
       const safe = file.name.replace(/[^\w.\-]+/g, '_');
-      const storagePath = `posts/${v.id}/video_${Date.now()}_${safe}`;
+      const storagePath = `${activeSpace.ownerId}/posts/${v.id}/video_${Date.now()}_${safe}`;
       const url = await uploadFileWithProgress('videos', storagePath, file, ({ percent, stage }) => {
         setUploadBanner((prev) => ({
           ...(prev || { fileName: file.name, sizeLabel: formatBytes(file.size) }),
@@ -195,21 +204,25 @@ export function ToFilmPage({ notify }) {
                   </p>
                 </div>
                 <div className="pt-3 border-t border-[#E2D5C3] flex items-center justify-between gap-3">
-                  <label
-                    className={`text-xs font-bold text-stone-800 bg-[#F4EFE6] border border-[#E2D5C3] px-3 py-1.5 rounded-xl cursor-pointer hover:bg-[#E8DFC9] ${busy ? 'opacity-50 pointer-events-none' : ''}`}
-                  >
-                    {busy ? 'Envoi...' : v.video_url ? 'Remplacer la vidéo' : 'Déposer la vidéo'}
-                    <input
-                      type="file"
-                      accept="video/*"
-                      className="hidden"
-                      onChange={(e) => {
-                        const file = e.target.files?.[0];
-                        e.target.value = '';
-                        deposer(v, file);
-                      }}
-                    />
-                  </label>
+                  {canUpload ? (
+                    <label
+                      className={`text-xs font-bold text-stone-800 bg-[#F4EFE6] border border-[#E2D5C3] px-3 py-1.5 rounded-xl cursor-pointer hover:bg-[#E8DFC9] ${busy ? 'opacity-50 pointer-events-none' : ''}`}
+                    >
+                      {busy ? 'Envoi...' : v.video_url ? 'Remplacer la vidéo' : 'Déposer la vidéo'}
+                      <input
+                        type="file"
+                        accept="video/*"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = '';
+                          deposer(v, file);
+                        }}
+                      />
+                    </label>
+                  ) : (
+                    <span className="text-[11px] text-stone-400 italic">Consultation seule</span>
+                  )}
                   <button
                     onClick={() => setActive(v)}
                     className="font-bold text-gold-700 hover:text-stone-900 text-xs"
@@ -241,7 +254,7 @@ export function ToFilmPage({ notify }) {
 }
 
 export function MediaPage({ notify }) {
-  const { activeSpace } = useAuth();
+  const { activeSpace, userRole } = useAuth();
   const [items, setItems] = useState(null);
   const [cacheItems, setCacheItems] = useState([]);
   const [quota, setQuota] = useState({
@@ -251,6 +264,8 @@ export function MediaPage({ notify }) {
   });
   const [uploading, setUploading] = useState(false);
   const [uploadBanner, setUploadBanner] = useState(null);
+
+  const canWrite = Boolean(userRole) && userRole !== 'Relecteur / Client';
 
   const load = useCallback(async () => {
     const r = await api.media.list();
@@ -267,6 +282,10 @@ export function MediaPage({ notify }) {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    if (!activeSpace?.ownerId) {
+      notify('Espace non déterminé : rechargez la page.');
+      return;
+    }
     const type = file.type.startsWith('video/') ? 'video' : file.type.startsWith('image/') ? 'image' : null;
     if (!type) {
       notify('Formats acceptés : image ou vidéo.');
@@ -364,11 +383,15 @@ export function MediaPage({ notify }) {
             <div className="bg-stone-900 h-full transition-all" style={{ width: `${usagePercent}%` }} />
           </div>
         </div>
-        <label className={`bg-stone-900 hover:bg-stone-800 text-amber-200 text-xs font-bold px-5 py-3 rounded-2xl cursor-pointer shadow flex items-center gap-2 ${uploading ? 'opacity-50 pointer-events-none' : ''}`}>
-          <i className="fa-solid fa-cloud-arrow-up text-gold-400"></i>
-          <span>{uploading && uploadBanner ? `Envoi (${uploadBanner.percent ?? 0} %)...` : 'Téléverser un fichier'}</span>
-          <input type="file" accept="image/*,video/*" onChange={onUpload} className="hidden" />
-        </label>
+        {canWrite ? (
+          <label className={`bg-stone-900 hover:bg-stone-800 text-amber-200 text-xs font-bold px-5 py-3 rounded-2xl cursor-pointer shadow flex items-center gap-2 ${uploading ? 'opacity-50 pointer-events-none' : ''}`}>
+            <i className="fa-solid fa-cloud-arrow-up text-gold-400"></i>
+            <span>{uploading && uploadBanner ? `Envoi (${uploadBanner.percent ?? 0} %)...` : 'Téléverser un fichier'}</span>
+            <input type="file" accept="image/*,video/*" onChange={onUpload} className="hidden" />
+          </label>
+        ) : (
+          <span className="text-[11px] text-stone-400 italic">Consultation seule</span>
+        )}
       </div>
 
       <UploadBanner banner={uploadBanner} onDismiss={() => setUploadBanner(null)} />
