@@ -19,6 +19,11 @@ const OWNER_TABS = ['team', 'apis'];
 // Message renvoyé par le serveur quand les CGU ne sont pas acceptées (code 451)
 const TERMS_MESSAGE = /Acceptez les Conditions/;
 
+// Au retour de Meta, le backend renvoie vers « /#oauth=ok&platform=meta » (ou oauth=error).
+// L'onglet « APIs réseaux » doit alors s'ouvrir, sinon le message de retour n'est jamais lu.
+const initialTab = () =>
+  window.location.hash.includes('oauth=') ? 'apis' : 'calendar';
+
 const Loader = ({ text = 'Chargement de SocialSync Pro...' }) => (
   <div className="min-h-screen bg-[#FAF7F2] flex items-center justify-center text-xs font-bold uppercase tracking-widest text-stone-500">
     {text}
@@ -42,7 +47,7 @@ export default function App() {
     handleLogout,
   } = useAuth();
 
-  const [tab, setTab] = useState('calendar');
+  const [tab, setTab] = useState(initialTab);
   const [menuOpen, setMenuOpen] = useState(false);
   const [toast, setToast] = useState(null);
   const [setup, setSetup] = useState({ loading: true, complete: false, error: null });
