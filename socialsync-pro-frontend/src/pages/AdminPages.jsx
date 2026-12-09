@@ -3,7 +3,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { api } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { SocialAccountsForm } from '../components/setup/SetupForms';
-import MetaConnectButtons from '../components/setup/MetaConnectButtons';
+import OAuthConnectButtons from '../components/setup/OAuthConnectButtons';
 
 const ROLES = ['Community Manager', 'Éditeur', 'Relecteur / Client'];
 
@@ -186,20 +186,25 @@ export function TeamPage({ notify }) {
 
 export function ApisPage({ notify }) {
   const { userRole } = useAuth();
-  const [status, setStatus] = useState({
-    metaConfigured: false,
-    facebookConnected: false,
-    instagramConnected: false,
-  });
+  const [configured, setConfigured] = useState({ meta: false, youtube: false, tiktok: false });
+  const [connected, setConnected] = useState({ facebook: false, instagram: false, youtube: false, tiktok: false });
 
   // Lecture de l'état : ce que le serveur a réellement enregistré
   const loadStatus = useCallback(() => {
     api.setup.getSocialAccounts()
-      .then((r) => setStatus({
-        metaConfigured: Boolean(r.metaConfigured),
-        facebookConnected: Boolean(r.platforms?.facebook?.configured),
-        instagramConnected: Boolean(r.platforms?.instagram?.configured),
-      }))
+      .then((r) => {
+        setConfigured({
+          meta: Boolean(r.metaConfigured),
+          youtube: Boolean(r.youtubeConfigured),
+          tiktok: Boolean(r.tiktokConfigured),
+        });
+        setConnected({
+          facebook: Boolean(r.platforms?.facebook?.connectedVia === 'oauth'),
+          instagram: Boolean(r.platforms?.instagram?.connectedVia === 'oauth'),
+          youtube: Boolean(r.platforms?.youtube?.connectedVia === 'oauth'),
+          tiktok: Boolean(r.platforms?.tiktok?.connectedVia === 'oauth'),
+        });
+      })
       .catch(() => {});
   }, []);
 
@@ -212,28 +217,27 @@ export function ApisPage({ notify }) {
       <div className="bg-[#FAF7F2] p-6 rounded-3xl border border-[#E2D5C3]">
         <h2 className="text-2xl font-serif font-bold text-stone-900">APIs réseaux</h2>
         <p className="text-xs text-stone-500 mt-1">
-          Identifiants d'accès aux plateformes sociales. Ils sont chiffrés côté serveur et ne sont jamais réaffichés.
+          Connectez vos comptes en un clic. Les identifiants sont chiffrés côté serveur et ne sont jamais réaffichés.
         </p>
       </div>
 
       <div className="bg-[#FAF7F2] p-6 rounded-3xl border border-[#E2D5C3] space-y-4">
         <div>
-          <h3 className="text-sm font-bold text-stone-900">Connexion Meta (Facebook et Instagram)</h3>
+          <h3 className="text-sm font-bold text-stone-900">Connexion en un clic</h3>
           <p className="text-[11px] text-stone-500">Méthode recommandée : aucun identifiant à copier.</p>
         </div>
-        <MetaConnectButtons
+        <OAuthConnectButtons
           notify={notify}
           userRole={userRole}
-          metaConfigured={status.metaConfigured}
-          facebookConnected={status.facebookConnected}
-          instagramConnected={status.instagramConnected}
+          configured={configured}
+          connected={connected}
           onConnected={loadStatus}
         />
       </div>
 
       <details className="bg-[#FAF7F2] p-6 rounded-3xl border border-[#E2D5C3]">
         <summary className="text-sm font-bold text-stone-900 cursor-pointer">
-          Saisie manuelle (secours et autres réseaux)
+          Saisie manuelle (secours)
         </summary>
         <div className="pt-4">
           <SocialAccountsForm notify={notify} onSaved={loadStatus} />
