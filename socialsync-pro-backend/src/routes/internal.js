@@ -21,6 +21,8 @@ import {
 } from '../services/contentPlanner.js';
 import { runStrategyStep } from '../services/strategyAgent.js';
 import { syncInstagramStats } from '../services/instagramInsights.js';
+import { syncYouTubeStats } from '../services/youtubeInsights.js';
+import { syncTikTokStats } from '../services/tiktokInsights.js';
 import { sendVideoReminders } from '../services/reminders.js';
 import { purgeExpiredClips } from '../services/clipPurge.js';
 
@@ -638,8 +640,9 @@ async function strategyJob(req, res) {
   }
 }
 
-// GET|POST /api/internal/stats-job : statistiques Instagram des 30 derniers jours, par espace.
-// Appelée chaque jour par GitHub Actions. Un espace sans identifiants Instagram est ignoré.
+// GET|POST /api/internal/stats-job : statistiques des 30 derniers jours, par espace et par plateforme.
+// Chaque plateforme est synchronisée à part : une erreur sur l'une n'empêche ni les autres, ni les autres espaces.
+// Un espace sans identifiants pour une plateforme est simplement ignoré pour celle-ci.
 async function statsJob(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
 
@@ -654,7 +657,18 @@ async function statsJob(req, res) {
       .range(0, 4999);
     if (error) throw new Error(error.message);
 
-    const summary = { spaces: 0, synced: 0, skipped: 0, errors: 0, details: [] };
+    const summary = {
+      spaces: 0,
+      synced: 0,
+      skipped: 0,
+      errors: 0,
+      byPlatform: { instagram: 0, youtube: 0, tiktok: 0 },
+      details: [],
+    };
+
+    const note = (msg) => {
+      if (summary.details.length < MAX_DETAILS) summary.details.push(msg);
+    };
 
     for (const s of spaces || []) {
       if (Date.now() - t0 > STATS_BUDGET_MS) {
@@ -663,29 +677,67 @@ async function statsJob(req, res) {
       }
       summary.spaces += 1;
 
+      let creds = null;
       try {
         const raw = decryptSecret(s.social_accounts_encrypted);
-        const creds = raw ? JSON.parse(raw).instagram : null;
-        if (!creds?.accountId || !creds?.accessToken) {
-          summary.skipped += 1;
-          continue;
-        }
+        creds = raw ? JSON.parse(raw) : null;
+      } catch {
+        creds = null;
+      }
+      if (!creds) {
+        summary.skipped += 1;
+        continue;
+      }
 
-        const r = await syncInstagramStats({
-          admin,
-          ownerId: s.owner_id,
-          accountId: creds.accountId,
-          token: creds.accessToken,
-        });
-        summary.synced += 1;
-        if (summary.details.length < MAX_DETAILS) {
-          summary.details.push(`${s.owner_id.slice(0, 8)} : ${r.media} publication(s), ${r.days} jour(s)`);
+      // Instagram
+      if (creds.instagram?.accountId && creds.instagram?.accessToken) {
+        try {
+          const r = await syncInstagramStats({
+            admin,
+            ownerId: s.owner_id,
+            accountId: creds.instagram.accountId,
+            token: creds.instagram.accessToken,
+          });
+          summary.synced += 1;
+          summary.byPlatform.instagram += 1;
+          note(`${s.owner_id.slice(0, 8)} Instagram : ${r.media} publication(s), ${r.days} jour(s)`);
+        } catch (err) {
+          summary.errors += 1;
+          console.error('stats-job instagram : espace', s.owner_id, ':', describeError(err));
+          note(`${s.owner_id.slice(0, 8)} Instagram : ${describeError(err)}`);
         }
-      } catch (err) {
-        console.error('stats-job : espace', s.owner_id, ':', describeError(err));
-        summary.errors += 1;
-        if (summary.details.length < MAX_DETAILS) {
-          summary.details.push(`espace ${s.owner_id.slice(0, 8)} : ${describeError(err)}`);
+      }
+
+      // YouTube
+      if (creds.youtube?.channelId && creds.youtube?.refreshToken) {
+        try {
+          const r = await syncYouTubeStats({
+            admin,
+            ownerId: s.owner_id,
+            channelId: creds.youtube.channelId,
+            refreshToken: creds.youtube.refreshToken,
+          });
+          summary.synced += 1;
+          summary.byPlatform.youtube += 1;
+          note(`${s.owner_id.slice(0, 8)} YouTube : ${r.days} jour(s)`);
+        } catch (err) {
+          summary.errors += 1;
+          console.error('stats-job youtube : espace', s.owner_id, ':', describeError(err));
+          note(`${s.owner_id.slice(0, 8)} YouTube : ${describeError(err)}`);
+        }
+      }
+
+      // TikTok : nécessite l'access token renouvelé (géré par oauth-refresh)
+      if (creds.tiktok?.userToken) {
+        try {
+          const r = await syncTikTokStats({ admin, ownerId: s.owner_id, userToken: creds.tiktok.userToken });
+          summary.synced += 1;
+          summary.byPlatform.tiktok += 1;
+          note(`${s.owner_id.slice(0, 8)} TikTok : ${r.videos} vidéo(s), ${r.days} jour(s)`);
+        } catch (err) {
+          summary.errors += 1;
+          console.error('stats-job tiktok : espace', s.owner_id, ':', describeError(err));
+          note(`${s.owner_id.slice(0, 8)} TikTok : ${describeError(err)}`);
         }
       }
     }
