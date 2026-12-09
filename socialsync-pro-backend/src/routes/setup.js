@@ -2,9 +2,7 @@
 import express from 'express';
 import { requireOwner } from '../middleware/auth.js';
 import { encryptSecret, decryptSecret, isEncryptionConfigured } from '../utils/crypto.js';
-import { isMetaConfigured } from '../services/metaOAuth.js';
-import { isYouTubeConfigured } from '../services/youtubeOAuth.js';
-import { isTikTokConfigured } from '../services/tiktokOAuth.js';
+import { revokePlatform } from '../services/revoke.js';
 
 const router = express.Router();
 const MAX_LEN = 500;
@@ -17,17 +15,6 @@ const PLATFORM_FIELDS = {
   youtube: ['channelId', 'refreshToken'],
   tiktok: ['clientKey', 'userToken'],
 };
-
-// Libellés affichés dans les messages d'erreur
-const PLATFORM_LABEL = {
-  instagram: 'Instagram',
-  facebook: 'Facebook',
-  youtube: 'YouTube',
-  tiktok: 'TikTok',
-};
-
-// Plateformes connectées par OAuth : non modifiables à la main tant qu'elles sont connectées par OAuth
-const OAUTH_PLATFORMS = ['facebook', 'instagram', 'youtube', 'tiktok'];
 
 const serverError = (res, where, err) => {
   console.error(`${where} :`, err);
@@ -57,9 +44,6 @@ function readSocial(encrypted) {
 }
 
 const platformConfigured = (cfg, fields) => fields.every((f) => Boolean(cfg?.[f]));
-
-// Une connexion faite par OAuth porte la marque connectedVia = 'oauth'
-const isOAuthConnected = (cfg) => cfg?.connectedVia === 'oauth';
 
 // GET /api/setup/status
 // Étapes obligatoires : comptes réseaux et calendrier de référence.
@@ -95,7 +79,6 @@ router.get('/status', requireOwner, async (req, res) => {
 });
 
 // GET /api/setup/social-accounts : valeurs non secrètes + indication « secret enregistré »
-// Les indicateurs « …Configured » indiquent si la connexion OAuth de chaque réseau est activée sur le serveur.
 router.get('/social-accounts', requireOwner, async (req, res) => {
   try {
     const s = await readSettings(req);
@@ -110,14 +93,7 @@ router.get('/social-accounts', requireOwner, async (req, res) => {
         secretsSaved: { [fields[1]]: Boolean(cfg[fields[1]]) },
       };
     }
-    res.json({
-      success: true,
-      platforms,
-      unreadable: !social.ok,
-      metaConfigured: isMetaConfigured(),
-      youtubeConfigured: isYouTubeConfigured(),
-      tiktokConfigured: isTikTokConfigured(),
-    });
+    res.json({ success: true, platforms, unreadable: !social.ok });
   } catch (err) {
     serverError(res, 'setup/social-accounts', err);
   }
@@ -125,7 +101,6 @@ router.get('/social-accounts', requireOwner, async (req, res) => {
 
 // PUT /api/setup/social-accounts : fusionne avec l'existant (un champ vide conserve la valeur actuelle).
 // Si les anciens identifiants sont illisibles, ils sont remplacés au lieu de bloquer l'enregistrement.
-// Une plateforme connectée par OAuth ne se modifie pas à la main : il faut se reconnecter.
 router.put('/social-accounts', requireOwner, async (req, res) => {
   const body = req.body;
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
@@ -150,15 +125,6 @@ router.put('/social-accounts', requireOwner, async (req, res) => {
     for (const [p, fields] of Object.entries(PLATFORM_FIELDS)) {
       const incoming = body[p];
       if (!incoming || typeof incoming !== 'object') continue;
-
-      // Protection : une plateforme connectée par OAuth ne se modifie pas à la main
-      if (OAUTH_PLATFORMS.includes(p) && isOAuthConnected(next[p])) {
-        return res.status(409).json({
-          success: false,
-          error: `${PLATFORM_LABEL[p]} est connecté par OAuth. Pour le modifier, reconnectez-vous depuis le bouton de connexion.`,
-        });
-      }
-
       for (const f of fields) {
         const raw = incoming[f];
         if (raw === undefined || raw === null) continue;
@@ -193,6 +159,45 @@ router.put('/social-accounts', requireOwner, async (req, res) => {
     });
   } catch (err) {
     serverError(res, 'setup/social-accounts PUT', err);
+  }
+});
+
+// DELETE /api/setup/social-accounts/:platform
+// 1. Tente la révocation côté plateforme. 2. Supprime les jetons de cette plateforme dans tous les cas.
+// Si les anciens identifiants sont illisibles, il n'y a rien à révoquer : seul le bloc est retiré.
+router.delete('/social-accounts/:platform', requireOwner, async (req, res) => {
+  const platform = String(req.params.platform || '');
+  if (!PLATFORM_FIELDS[platform]) {
+    return res.status(400).json({ success: false, error: 'Plateforme inconnue.' });
+  }
+  if (!isEncryptionConfigured()) {
+    return res.status(500).json({ success: false, error: 'Chiffrement non configuré sur le serveur.' });
+  }
+
+  try {
+    const s = await readSettings(req);
+    const current = readSocial(s.social_accounts_encrypted);
+
+    const revocation = await revokePlatform(platform, current.data[platform] || {});
+
+    const next = { ...current.data };
+    delete next[platform];
+
+    const { error } = await req.db
+      .from('owner_settings')
+      .upsert(
+        {
+          owner_id: req.ownerId,
+          social_accounts_encrypted: encryptSecret(JSON.stringify(next)),
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'owner_id' }
+      );
+    if (error) return serverError(res, 'setup/disconnect', error);
+
+    res.json({ success: true, platform, revocation });
+  } catch (err) {
+    serverError(res, 'setup/disconnect (global)', err);
   }
 });
 
