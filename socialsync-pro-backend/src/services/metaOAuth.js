@@ -3,18 +3,20 @@
 // L'application ne voit jamais le mot de passe de l'utilisateur : Meta renvoie un jeton.
 import crypto from 'crypto';
 
-const GRAPH_VERSION = process.env.META_GRAPH_VERSION || 'v21.0';
+const GRAPH_VERSION = process.env.META_GRAPH_VERSION || 'v27.0';
 const GRAPH = `https://graph.facebook.com/${GRAPH_VERSION}`;
 const DIALOG = `https://www.facebook.com/${GRAPH_VERSION}/dialog/oauth`;
 const APP_ID = process.env.META_APP_ID || '';
 const APP_SECRET = process.env.META_APP_SECRET || '';
+// Identifiant de configuration « Facebook Login for Business ». S'il est défini,
+// les permissions viennent de la configuration et non du paramètre « scope ».
+const CONFIG_ID = process.env.META_CONFIG_ID || '';
 const API_PUBLIC_URL = String(process.env.API_PUBLIC_URL || '').trim().replace(/\/+$/, '');
 const STATE_TTL_MS = 10 * 60_000;
 const TIMEOUT_MS = 20_000;
 
-// Permissions demandées. Elles doivent correspondre exactement à celles soumises dans la revue Meta
-// (App Review) : toute permission ajoutée ici doit aussi être demandée là-bas.
-// Modifier cette liste oblige les comptes déjà connectés à se reconnecter pour accorder les nouvelles.
+// Permissions de l'application. Utilisées comme « scope » seulement si META_CONFIG_ID est absent.
+// Elles doivent correspondre à celles de la configuration Meta et à celles soumises à l'App Review.
 export const META_SCOPES = [
   'pages_show_list',            // lister les Pages administrées
   'pages_read_engagement',      // lire la Page et le compte Instagram lié
@@ -66,8 +68,14 @@ export function metaDialogUrl(state) {
   url.searchParams.set('client_id', APP_ID);
   url.searchParams.set('redirect_uri', redirectUri());
   url.searchParams.set('state', state);
-  url.searchParams.set('scope', META_SCOPES.join(','));
   url.searchParams.set('response_type', 'code');
+  if (CONFIG_ID) {
+    // Facebook Login for Business : les permissions viennent de la configuration
+    url.searchParams.set('config_id', CONFIG_ID);
+    url.searchParams.set('override_default_response_type', 'true');
+  } else {
+    url.searchParams.set('scope', META_SCOPES.join(','));
+  }
   return url.toString();
 }
 
@@ -89,7 +97,7 @@ async function graph(path, params = {}) {
   return json;
 }
 
-// Code d'autorisation -> jeton utilisateur de courte durée
+// Code d'autorisation -> jeton utilisateur
 export async function exchangeCode(code) {
   const json = await graph('oauth/access_token', {
     client_id: APP_ID,
@@ -134,7 +142,7 @@ async function credentialsFrom(longToken, expiresIn, preferredPageId = null) {
   const pages = await fetchPages(longToken);
   if (!pages.length) {
     throw new Error(
-      "Aucune Page Facebook n'est administrée par ce compte. Créez une Page ou ajoutez ce compte comme administrateur, puis réessayez."
+      "Aucune Page Facebook n'est accessible. Créez une Page ou ajoutez ce compte comme administrateur, puis réessayez en autorisant au moins une Page."
     );
   }
 
