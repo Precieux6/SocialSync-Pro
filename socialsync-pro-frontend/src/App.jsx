@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { useAuth } from './context/AuthContext';
 import { supabase } from './supabaseClient';
 import Login from './components/Login';
+import Landing from './components/Landing';
 import ResetPassword from './components/ResetPassword';
 import Sidebar from './components/Sidebar';
 import Onboarding from './components/setup/Onboarding';
@@ -18,11 +19,6 @@ const OWNER_TABS = ['team', 'apis'];
 
 // Message renvoyé par le serveur quand les CGU ne sont pas acceptées (code 451)
 const TERMS_MESSAGE = /Acceptez les Conditions/;
-
-// Au retour de Meta, le backend renvoie vers « /#oauth=ok&platform=meta » (ou oauth=error).
-// L'onglet « APIs réseaux » doit alors s'ouvrir, sinon le message de retour n'est jamais lu.
-const initialTab = () =>
-  window.location.hash.includes('oauth=') ? 'apis' : 'calendar';
 
 const Loader = ({ text = 'Chargement de SocialSync Pro...' }) => (
   <div className="min-h-screen bg-[#FAF7F2] flex items-center justify-center text-xs font-bold uppercase tracking-widest text-stone-500">
@@ -47,13 +43,15 @@ export default function App() {
     handleLogout,
   } = useAuth();
 
-  const [tab, setTab] = useState(initialTab);
+  const [tab, setTab] = useState('calendar');
   const [menuOpen, setMenuOpen] = useState(false);
   const [toast, setToast] = useState(null);
   const [setup, setSetup] = useState({ loading: true, complete: false, error: null });
   const [terms, setTerms] = useState({ loading: true, accepted: true });
   // Réinitialisation du mot de passe : lien reçu par e-mail
   const [recovery, setRecovery] = useState(() => window.location.hash.includes('type=recovery'));
+  // Page de présentation publique, avant la connexion
+  const [showLogin, setShowLogin] = useState(false);
 
   const notify = useCallback((msg) => {
     setToast(msg);
@@ -148,7 +146,16 @@ export default function App() {
   }
 
   if (loadingSession) return <Loader />;
-  if (!session) return <Login />;
+
+  // Visiteur non connecté : page de présentation, puis connexion sur demande.
+  // Les retours OAuth (#oauth=...) passent directement à la connexion, pour ne pas perdre le résultat.
+  if (!session) {
+    const oauthReturn = window.location.hash.includes('oauth=');
+    return (showLogin || oauthReturn)
+      ? <Login />
+      : <Landing onLogin={() => setShowLogin(true)} />;
+  }
+
   if (!activeSpace || setup.loading) return <Loader text="Préparation de votre espace..." />;
 
   // CGU non acceptées : écran d'acceptation, avant tout autre écran
