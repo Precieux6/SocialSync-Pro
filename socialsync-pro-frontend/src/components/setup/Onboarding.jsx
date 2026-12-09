@@ -16,7 +16,7 @@ const STEPS = [
     key: 'socialAccounts',
     required: true,
     title: '1. Connecter vos comptes réseaux',
-    text: "Connectez Facebook et Instagram en un clic, ou saisissez les identifiants manuellement. Au moins un compte est obligatoire.",
+    text: "Connectez Facebook et Instagram en un clic avec Meta, ou renseignez les identifiants d'au moins un compte (Instagram, Facebook, YouTube ou TikTok). Obligatoire.",
   },
   {
     key: 'referenceCalendar',
@@ -37,18 +37,27 @@ const firstOpen = (status) => {
   return i === -1 ? 0 : i;
 };
 
+// Retour de Meta : le backend renvoie vers « /#oauth=ok&platform=meta » (ou oauth=error)
+const returningFromMeta = () => window.location.hash.includes('oauth=');
+
 const BTN_PRIMARY = 'px-5 py-2.5 rounded-xl bg-stone-900 text-amber-200 text-xs font-bold shadow hover:bg-stone-800';
 const BTN_SECONDARY = 'px-5 py-2.5 rounded-xl bg-[#F4EFE6] border border-[#E2D5C3] text-stone-700 text-xs font-bold hover:bg-[#E8DFC9]';
 
 export default function Onboarding({ onComplete, onLogout, notify }) {
   const [status, setStatus] = useState({ socialAccounts: false, claudeKey: false, referenceCalendar: false });
+  // Secrets illisibles (clé ENCRYPTION_KEY modifiée, donnée corrompue) : à ressaisir
   const [unreadable, setUnreadable] = useState({});
-  const [metaInfo, setMetaInfo] = useState({ metaConfigured: false, facebookConnected: false, instagramConnected: false });
+  // État de la connexion Meta (boutons de l'étape 1)
+  const [meta, setMeta] = useState({ configured: false, facebook: false, instagram: false });
 
-  // Mémorisé avant tout effet : sans cela, l'écriture de l'étape empêcherait la première étape automatique
-  const [hadSavedStep] = useState(() => localStorage.getItem(STEP_KEY) !== null);
+  // Mémorisé avant tout effet : sans cela, l'écriture de l'étape empêcherait la première étape automatique.
+  // Un retour de Meta compte comme une étape déjà choisie (l'étape 1).
+  const [hadSavedStep] = useState(
+    () => returningFromMeta() || localStorage.getItem(STEP_KEY) !== null
+  );
 
   const [step, setStep] = useState(() => {
+    if (returningFromMeta()) return 0;
     const saved = parseInt(localStorage.getItem(STEP_KEY) ?? '', 10);
     return Number.isInteger(saved) && saved >= 0 && saved < STEPS.length ? saved : 0;
   });
@@ -60,17 +69,17 @@ export default function Onboarding({ onComplete, onLogout, notify }) {
     localStorage.setItem(STEP_KEY, String(step));
   }, [step]);
 
-  // Lecture de l'état Meta : ce que le serveur a réellement enregistré
+  // Lecture de l'état Meta. Une erreur n'est pas bloquante : la saisie manuelle reste disponible.
   const loadMeta = useCallback(async () => {
     try {
       const r = await api.setup.getSocialAccounts();
-      setMetaInfo({
-        metaConfigured: Boolean(r.metaConfigured),
-        facebookConnected: Boolean(r.platforms?.facebook?.configured),
-        instagramConnected: Boolean(r.platforms?.instagram?.configured),
+      setMeta({
+        configured: Boolean(r.metaConfigured),
+        facebook: Boolean(r.platforms?.facebook?.configured),
+        instagram: Boolean(r.platforms?.instagram?.configured),
       });
     } catch {
-      // Lecture facultative : l'onboarding reste utilisable en saisie manuelle
+      // ignoré
     }
   }, []);
 
@@ -83,12 +92,12 @@ export default function Onboarding({ onComplete, onLogout, notify }) {
       setStatus(r.status);
       setUnreadable(r.unreadable || {});
       if (!hadSavedStep) setStep(firstOpen(r.status));
+      await loadMeta();
     } catch (e) {
       setLoadError(e.message);
     } finally {
       setLoading(false);
     }
-    loadMeta();
   }, [hadSavedStep, loadMeta]);
 
   useEffect(() => {
@@ -102,10 +111,10 @@ export default function Onboarding({ onComplete, onLogout, notify }) {
       const r = await api.setup.status();
       setStatus(r.status);
       setUnreadable(r.unreadable || {});
+      await loadMeta();
     } catch (e) {
       notify(e.message);
     }
-    loadMeta();
   }, [notify, loadMeta]);
 
   const finish = () => {
@@ -183,7 +192,7 @@ export default function Onboarding({ onComplete, onLogout, notify }) {
 
           {(unreadable.socialAccounts || unreadable.claudeKey) && (
             <div className="p-3 bg-red-50 border border-red-200 text-red-700 text-xs rounded-xl">
-              {unreadable.socialAccounts && 'Les comptes réseaux enregistrés sont illisibles : reconnectez Facebook et Instagram, ou ressaisissez-les. '}
+              {unreadable.socialAccounts && 'Les comptes réseaux enregistrés sont illisibles : ressaisissez-les. '}
               {unreadable.claudeKey && 'La clé Claude enregistrée est illisible : ressaisissez-la.'}
             </div>
           )}
@@ -196,24 +205,28 @@ export default function Onboarding({ onComplete, onLogout, notify }) {
           </div>
 
           {current.key === 'socialAccounts' && (
-            <>
-              <MetaConnectButtons
-                notify={notify}
-                userRole="Propriétaire"
-                metaConfigured={metaInfo.metaConfigured}
-                facebookConnected={metaInfo.facebookConnected}
-                instagramConnected={metaInfo.instagramConnected}
-                onConnected={refresh}
-              />
+            <div className="space-y-5">
+              <div className="space-y-2">
+                <h3 className="text-sm font-bold text-stone-900">Connexion Meta (Facebook et Instagram)</h3>
+                <MetaConnectButtons
+                  notify={notify}
+                  userRole="Propriétaire"
+                  metaConfigured={meta.configured}
+                  facebookConnected={meta.facebook}
+                  instagramConnected={meta.instagram}
+                  onConnected={refresh}
+                />
+              </div>
+
               <details className="bg-[#FAF7F2] border border-[#E2D5C3] rounded-2xl p-4">
-                <summary className="text-xs font-bold text-stone-800 cursor-pointer">
-                  Saisie manuelle (secours et autres réseaux)
+                <summary className="text-xs font-bold text-stone-900 cursor-pointer">
+                  Saisie manuelle (secours, YouTube et TikTok)
                 </summary>
                 <div className="pt-4">
                   <SocialAccountsForm onSaved={refresh} notify={notify} />
                 </div>
               </details>
-            </>
+            </div>
           )}
           {current.key === 'claudeKey' && <ClaudeKeyForm configured={status.claudeKey} onSaved={refresh} notify={notify} />}
           {current.key === 'referenceCalendar' && (
