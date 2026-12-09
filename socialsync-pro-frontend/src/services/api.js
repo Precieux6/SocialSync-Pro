@@ -180,6 +180,8 @@ export const api = {
     getSocialAccounts: () => request('/setup/social-accounts'),
     saveSocialAccounts: (accounts) =>
       request('/setup/social-accounts', { method: 'PUT', body: accounts }),
+    disconnect: (platform) =>
+      request(`/setup/social-accounts/${encodeURIComponent(platform)}`, { method: 'DELETE' }),
   },
 
   profile: {
