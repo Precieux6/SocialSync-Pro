@@ -1,6 +1,7 @@
 // socialsync-pro-frontend/src/components/setup/SetupForms.jsx
 import React, { useEffect, useState } from 'react';
 import { api } from '../../services/api';
+import PlatformDisconnect from './PlatformDisconnect';
 
 const input =
   'w-full bg-[#F4EFE6] border border-[#E2D5C3] rounded-xl p-3 text-xs text-stone-900 focus:outline-none focus:border-gold-500';
@@ -122,11 +123,16 @@ export function SocialAccountsForm({ onSaved, notify }) {
         <div key={p.id} className="bg-[#FAF7F2] border border-[#E2D5C3] rounded-2xl p-4 space-y-3">
           <div className="flex items-center justify-between">
             <h4 className="font-bold text-stone-900 text-sm">{p.label}</h4>
-            <span className={`text-[10px] px-2 py-0.5 rounded font-bold ${
-              current[p.id]?.configured ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
-            }`}>
-              {current[p.id]?.configured ? 'Configuré' : 'Non configuré'}
-            </span>
+            <div className="flex items-center gap-3">
+              <span className={`text-[10px] px-2 py-0.5 rounded font-bold ${
+                current[p.id]?.configured ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
+              }`}>
+                {current[p.id]?.configured ? 'Configuré' : 'Non configuré'}
+              </span>
+              {current[p.id]?.configured && (
+                <PlatformDisconnect platform={p.id} label={p.label} notify={notify} onDone={reload} />
+              )}
+            </div>
           </div>
           {p.fields.map((f) => (
             <div key={f.key}>
