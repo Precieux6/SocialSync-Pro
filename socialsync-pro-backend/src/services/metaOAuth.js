@@ -12,13 +12,18 @@ const API_PUBLIC_URL = String(process.env.API_PUBLIC_URL || '').trim().replace(/
 const STATE_TTL_MS = 10 * 60_000;
 const TIMEOUT_MS = 20_000;
 
-// Permissions demandées. Elles doivent correspondre à celles soumises dans la revue Meta.
+// Permissions demandées. Elles doivent correspondre exactement à celles soumises dans la revue Meta
+// (App Review) : toute permission ajoutée ici doit aussi être demandée là-bas.
+// Modifier cette liste oblige les comptes déjà connectés à se reconnecter pour accorder les nouvelles.
 export const META_SCOPES = [
-  'pages_show_list',
-  'pages_read_engagement',
-  'pages_manage_posts',
-  'instagram_basic',
-  'instagram_content_publish',
+  'pages_show_list',            // lister les Pages administrées
+  'pages_read_engagement',      // lire la Page et le compte Instagram lié
+  'pages_manage_posts',         // publier sur la Page Facebook (photos, vidéos)
+  'pages_manage_engagement',    // premier commentaire sous un post Facebook
+  'instagram_basic',            // lire le profil et les médias Instagram
+  'instagram_content_publish',  // publier sur Instagram (photo, carrousel, Reel)
+  'instagram_manage_comments',  // premier commentaire sous un post Instagram
+  'instagram_manage_insights',  // statistiques (portée, enregistrements, partages)
 ];
 
 export const isMetaConfigured = () => Boolean(APP_ID && APP_SECRET && API_PUBLIC_URL);
@@ -124,6 +129,7 @@ async function pageInstagram(pageId, pageToken) {
 }
 
 // Choisit la Page : celle demandée, sinon la première liée à un compte Instagram, sinon la première.
+// Le résultat contient « instagram: null » si aucun compte Instagram professionnel n'est lié à la Page choisie.
 async function credentialsFrom(longToken, expiresIn, preferredPageId = null) {
   const pages = await fetchPages(longToken);
   if (!pages.length) {
