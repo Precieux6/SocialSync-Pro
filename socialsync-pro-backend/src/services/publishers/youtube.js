@@ -1,11 +1,15 @@
 // socialsync-pro-backend/src/services/publishers/youtube.js
-// Publication de vidéos sur YouTube (Data API v3, upload en un seul envoi, streamé).
+// Publication de vidéos sur YouTube (Data API v3, upload en un seul envoi, streamé),
+// premier commentaire et réponses aux commentaires.
 // Formats : Séance YouTube, Vidéo long format, Live (enregistré), Vidéo courte (Shorts).
 const TOKEN_URL = 'https://oauth2.googleapis.com/token';
 const UPLOAD_URL = 'https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status';
+const COMMENTS_URL = 'https://www.googleapis.com/youtube/v3/commentThreads';
+const COMMENTS_REPLY_URL = 'https://www.googleapis.com/youtube/v3/comments';
 const SUPPORTED_FORMATS = ['Séance YouTube', 'Vidéo long format', 'Live', 'Vidéo courte'];
 const MAX_TITLE = 100;
 const MAX_DESC = 5000;
+const MAX_COMMENT = 10000;
 const REQUEST_TIMEOUT_MS = 120_000;
 const DOWNLOAD_TIMEOUT_MS = 30 * 60_000;   // une vidéo longue peut peser plusieurs Go
 const CLIENT_ID = process.env.YOUTUBE_CLIENT_ID;
@@ -19,7 +23,8 @@ export class YouTubeError extends Error {
   }
 }
 
-async function accessTokenFrom(refreshToken) {
+// Refresh token -> access token frais. Utilisé avant chaque publication, lecture ou réponse.
+export async function accessTokenFrom(refreshToken) {
   if (!CLIENT_ID || !CLIENT_SECRET) {
     throw new YouTubeError('YOUTUBE_CLIENT_ID ou YOUTUBE_CLIENT_SECRET absent sur le serveur.');
   }
@@ -39,6 +44,30 @@ async function accessTokenFrom(refreshToken) {
     throw new YouTubeError(`refus du jeton d'accès (${json.error_description || json.error || res.status}).`);
   }
   return json.access_token;
+}
+
+// Premier commentaire sous la vidéo, ajouté par l'espace. Une erreur ici n'annule jamais la publication.
+async function addFirstComment(videoId, text, accessToken) {
+  const body = {
+    snippet: {
+      videoId,
+      topLevelComment: { snippet: { textOriginal: text } },
+    },
+  };
+  const res = await fetch(`${COMMENTS_URL}?part=snippet`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json; charset=UTF-8',
+    },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || !json.id) {
+    throw new YouTubeError(`premier commentaire non ajouté (${json.error?.message || res.status}).`);
+  }
+  return json.id;
 }
 
 // Retourne { externalId, warning }.
@@ -109,5 +138,47 @@ export async function publishYouTube(post, { channelId, refreshToken } = {}) {
   if (!up.ok || !json.id) {
     throw new YouTubeError(`envoi refusé (${up.status}).`, { ambiguous: up.status >= 500 });
   }
-  return { externalId: json.id, warning: null };
+
+  // Premier commentaire : s'il est demandé, il est ajouté après la publication.
+  // Un échec est signalé comme avertissement, jamais comme erreur de publication.
+  let warning = null;
+  const firstComment = String(post.first_comment ?? '').trim();
+  if (firstComment) {
+    try {
+      await addFirstComment(json.id, firstComment.slice(0, MAX_COMMENT), accessToken);
+    } catch (err) {
+      warning = `Vidéo publiée, premier commentaire non ajouté : ${err.message}`;
+    }
+  }
+
+  return { externalId: json.id, warning };
+}
+
+// Réponse à un commentaire YouTube. comment.external_id = identifiant du commentaire de niveau supérieur
+// (ou de la réponse), comment.post_external_id = identifiant de la vidéo (utile pour un fil de réponses).
+// Retourne { externalId } : identifiant de la réponse créée.
+export async function replyToComment(comment, text, creds) {
+  if (!creds?.refreshToken) throw new YouTubeError('identifiants incomplets.');
+  if (!comment.external_id) throw new YouTubeError('identifiant du commentaire absent.');
+
+  const accessToken = await accessTokenFrom(creds.refreshToken);
+  const res = await fetch(`${COMMENTS_REPLY_URL}?part=snippet`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json; charset=UTF-8',
+    },
+    body: JSON.stringify({
+      snippet: {
+        parentId: comment.external_id,
+        textOriginal: text.slice(0, MAX_COMMENT),
+      },
+    }),
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok || !json.id) {
+    throw new YouTubeError(`réponse refusée (${json.error?.message || res.status}).`);
+  }
+  return { externalId: json.id };
 }
