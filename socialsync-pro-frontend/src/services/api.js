@@ -326,5 +326,7 @@ export const api = {
 
   oauth: {
     metaStart: () => request('/oauth/meta/start', { method: 'POST' }),
+    youtubeStart: () => request('/oauth/youtube/start', { method: 'POST' }),
+    tiktokStart: () => request('/oauth/tiktok/start', { method: 'POST' }),
   },
 };
