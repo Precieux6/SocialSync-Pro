@@ -3,6 +3,8 @@ import express from 'express';
 import { requireOwner } from '../middleware/auth.js';
 import { encryptSecret, decryptSecret, isEncryptionConfigured } from '../utils/crypto.js';
 import { isMetaConfigured } from '../services/metaOAuth.js';
+import { isYouTubeConfigured } from '../services/youtubeOAuth.js';
+import { isTikTokConfigured } from '../services/tiktokOAuth.js';
 
 const router = express.Router();
 const MAX_LEN = 500;
@@ -16,8 +18,16 @@ const PLATFORM_FIELDS = {
   tiktok: ['clientKey', 'userToken'],
 };
 
-// Plateformes gérées par la connexion OAuth Meta : non modifiables à la main tant qu'elles sont connectées par OAuth
-const OAUTH_PLATFORMS = ['facebook', 'instagram'];
+// Libellés affichés dans les messages d'erreur
+const PLATFORM_LABEL = {
+  instagram: 'Instagram',
+  facebook: 'Facebook',
+  youtube: 'YouTube',
+  tiktok: 'TikTok',
+};
+
+// Plateformes connectées par OAuth : non modifiables à la main tant qu'elles sont connectées par OAuth
+const OAUTH_PLATFORMS = ['facebook', 'instagram', 'youtube', 'tiktok'];
 
 const serverError = (res, where, err) => {
   console.error(`${where} :`, err);
@@ -85,7 +95,7 @@ router.get('/status', requireOwner, async (req, res) => {
 });
 
 // GET /api/setup/social-accounts : valeurs non secrètes + indication « secret enregistré »
-// metaConfigured indique si la connexion OAuth Meta est activée sur le serveur (pour afficher les boutons).
+// Les indicateurs « …Configured » indiquent si la connexion OAuth de chaque réseau est activée sur le serveur.
 router.get('/social-accounts', requireOwner, async (req, res) => {
   try {
     const s = await readSettings(req);
@@ -105,6 +115,8 @@ router.get('/social-accounts', requireOwner, async (req, res) => {
       platforms,
       unreadable: !social.ok,
       metaConfigured: isMetaConfigured(),
+      youtubeConfigured: isYouTubeConfigured(),
+      tiktokConfigured: isTikTokConfigured(),
     });
   } catch (err) {
     serverError(res, 'setup/social-accounts', err);
@@ -113,7 +125,7 @@ router.get('/social-accounts', requireOwner, async (req, res) => {
 
 // PUT /api/setup/social-accounts : fusionne avec l'existant (un champ vide conserve la valeur actuelle).
 // Si les anciens identifiants sont illisibles, ils sont remplacés au lieu de bloquer l'enregistrement.
-// Les plateformes connectées par OAuth Meta ne peuvent pas être modifiées à la main : il faut se reconnecter.
+// Une plateforme connectée par OAuth ne se modifie pas à la main : il faut se reconnecter.
 router.put('/social-accounts', requireOwner, async (req, res) => {
   const body = req.body;
   if (!body || typeof body !== 'object' || Array.isArray(body)) {
@@ -139,11 +151,11 @@ router.put('/social-accounts', requireOwner, async (req, res) => {
       const incoming = body[p];
       if (!incoming || typeof incoming !== 'object') continue;
 
-      // Protection : une connexion OAuth Meta ne se modifie pas à la main
+      // Protection : une plateforme connectée par OAuth ne se modifie pas à la main
       if (OAUTH_PLATFORMS.includes(p) && isOAuthConnected(next[p])) {
         return res.status(409).json({
           success: false,
-          error: `${p === 'facebook' ? 'Facebook' : 'Instagram'} est connecté par Meta. Pour le modifier, reconnectez-vous depuis le bouton de connexion.`,
+          error: `${PLATFORM_LABEL[p]} est connecté par OAuth. Pour le modifier, reconnectez-vous depuis le bouton de connexion.`,
         });
       }
 
