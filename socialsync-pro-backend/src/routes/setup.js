@@ -21,6 +21,13 @@ const serverError = (res, where, err) => {
   return res.status(500).json({ success: false, error: 'Erreur serveur. Réessayez plus tard.' });
 };
 
+// Indique si la connexion OAuth de chaque réseau est activée sur le serveur (identifiants présents)
+const oauthAvailability = () => ({
+  metaConfigured: Boolean(process.env.META_APP_ID && process.env.META_APP_SECRET),
+  youtubeConfigured: Boolean(process.env.YOUTUBE_CLIENT_ID && process.env.YOUTUBE_CLIENT_SECRET),
+  tiktokConfigured: Boolean(process.env.TIKTOK_CLIENT_KEY && process.env.TIKTOK_CLIENT_SECRET),
+});
+
 async function readSettings(req) {
   const { data, error } = await req.db
     .from('owner_settings')
@@ -78,7 +85,8 @@ router.get('/status', requireOwner, async (req, res) => {
   }
 });
 
-// GET /api/setup/social-accounts : valeurs non secrètes + indication « secret enregistré »
+// GET /api/setup/social-accounts : valeurs non secrètes, indication « secret enregistré »,
+// et disponibilité de la connexion OAuth de chaque réseau sur le serveur
 router.get('/social-accounts', requireOwner, async (req, res) => {
   try {
     const s = await readSettings(req);
@@ -93,7 +101,12 @@ router.get('/social-accounts', requireOwner, async (req, res) => {
         secretsSaved: { [fields[1]]: Boolean(cfg[fields[1]]) },
       };
     }
-    res.json({ success: true, platforms, unreadable: !social.ok });
+    res.json({
+      success: true,
+      platforms,
+      unreadable: !social.ok,
+      ...oauthAvailability(),
+    });
   } catch (err) {
     serverError(res, 'setup/social-accounts', err);
   }
