@@ -1,7 +1,19 @@
 // socialsync-pro-backend/src/routes/comments.js
+// Commentaires de l'espace : lecture (tous les membres) et réponse publiée sur le réseau (rôles d'édition).
 import express from 'express';
+import { requireRole } from '../middleware/auth.js';
+import { decryptSecret } from '../utils/crypto.js';
+import { getSupabaseAdmin } from '../utils/supabaseAdmin.js';
+import { replyToComment as replyOnMeta } from '../services/publishers/metaComments.js';
+import { replyToComment as replyOnYouTube } from '../services/publishers/youtube.js';
 
 const router = express.Router();
+const EDIT_ROLES = ['Propriétaire', 'Éditeur', 'Community Manager'];
+const WRITE = requireRole(...EDIT_ROLES);
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const REPLY_MAX = 2200;
+// TikTok n'expose pas de réponse aux commentaires dans l'API publique de publication : refus explicite
+const UNSUPPORTED_PLATFORMS = ['tiktok'];
 
 // GET /api/comments : commentaires de l'espace actif
 router.get('/', async (req, res) => {
@@ -15,13 +27,88 @@ router.get('/', async (req, res) => {
   res.json({ success: true, count: data.length, comments: data });
 });
 
-// POST /api/comments/:id/reply : publication de la réponse sur le réseau
-// Non branché : les API Meta / YouTube / TikTok ne sont pas encore intégrées.
-router.post('/:id/reply', (req, res) => {
-  res.status(501).json({
-    success: false,
-    error: "Publication de la réponse sur le réseau social non encore branchée.",
-  });
+// Identifiants de connexion de l'espace pour une plateforme, déchiffrés côté serveur uniquement
+async function credentialsFor(ownerId, platform) {
+  const { data, error } = await getSupabaseAdmin()
+    .from('owner_settings')
+    .select('social_accounts_encrypted')
+    .eq('owner_id', ownerId)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  const raw = decryptSecret(data?.social_accounts_encrypted);
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw)[platform] || null;
+  } catch {
+    return null;
+  }
+}
+
+// POST /api/comments/:id/reply : publie la réponse sur le réseau, puis l'enregistre dans la table comments
+router.post('/:id/reply', WRITE, async (req, res) => {
+  if (!UUID_RE.test(req.params.id)) {
+    return res.status(400).json({ success: false, error: 'Identifiant invalide.' });
+  }
+
+  const text = String(req.body?.text || '').replace(/\r\n?/g, '\n').trim();
+  if (!text) return res.status(400).json({ success: false, error: 'Réponse vide.' });
+  if (Array.from(text).length > REPLY_MAX) {
+    return res.status(400).json({ success: false, error: `Réponse trop longue (${REPLY_MAX} caractères maximum).` });
+  }
+
+  try {
+    const { data: comment, error } = await req.db
+      .from('comments')
+      .select('id, owner_id, platform, external_id, post_external_id, replied_at')
+      .eq('id', req.params.id)
+      .eq('owner_id', req.ownerId)
+      .maybeSingle();
+    if (error) return res.status(500).json({ success: false, error: error.message });
+    if (!comment) return res.status(404).json({ success: false, error: 'Commentaire introuvable.' });
+
+    if (UNSUPPORTED_PLATFORMS.includes(comment.platform)) {
+      return res.status(501).json({
+        success: false,
+        error: `La réponse aux commentaires n'est pas disponible sur ${comment.platform} via l'API publique.`,
+      });
+    }
+
+    const creds = await credentialsFor(req.ownerId, comment.platform);
+    if (!creds) {
+      return res.status(400).json({
+        success: false,
+        error: `Compte ${comment.platform} non connecté pour cet espace.`,
+      });
+    }
+
+    let reply;
+    if (comment.platform === 'facebook' || comment.platform === 'instagram') {
+      reply = await replyOnMeta(comment, text, creds);
+    } else if (comment.platform === 'youtube') {
+      reply = await replyOnYouTube(comment, text, creds);
+    } else {
+      return res.status(400).json({ success: false, error: `Plateforme non prise en charge : ${comment.platform}.` });
+    }
+
+    const now = new Date().toISOString();
+    const { error: uErr } = await req.db
+      .from('comments')
+      .update({
+        replied_at: now,
+        reply_text: text,
+        reply_external_id: reply.externalId,
+        reply_error: null,
+      })
+      .eq('id', comment.id)
+      .eq('owner_id', req.ownerId);
+    if (uErr) console.error('comments/reply : enregistrement impossible', uErr.message);
+
+    res.json({ success: true, externalId: reply.externalId, repliedAt: now });
+  } catch (err) {
+    console.error('comments/reply :', err.message);
+    const message = err?.message || 'Réponse impossible pour le moment.';
+    res.status(502).json({ success: false, error: message });
+  }
 });
 
 export default router;
