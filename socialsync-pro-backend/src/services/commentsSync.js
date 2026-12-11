@@ -2,18 +2,19 @@
 // Import des commentaires récents (30 jours) dans la table comments, pour les réseaux qui les exposent :
 // Facebook (Page), Instagram (compte professionnel) et YouTube (chaîne).
 // TikTok n'expose pas les commentaires via l'API utilisée ici : non importé.
-// Une erreur sur un réseau n'interrompt ni les autres réseaux, ni les autres espaces.
+// Une erreur ou un dépassement de temps sur un réseau n'interrompt ni les autres réseaux, ni les autres espaces.
 // Les colonnes de réponse (reply_text, replied_at, reply_external_id, reply_error) ne sont jamais modifiées ici.
-import { accessTokenFrom } from './publishers/youtube.js';
+import { accessTokenFrom as youtubeAccessToken } from './publishers/youtube.js';
 
 const GRAPH_VERSION = process.env.META_GRAPH_VERSION || 'v21.0';
 const GRAPH = `https://graph.facebook.com/${GRAPH_VERSION}`;
 const YT_THREADS = 'https://www.googleapis.com/youtube/v3/commentThreads';
 const WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
-const POST_LIMIT = 20;            // publications examinées par réseau
-const COMMENTS_PER_POST = 50;     // commentaires lus par publication
-const MAX_PER_PLATFORM = 500;     // plafond de lignes importées par espace et par réseau
-const REQUEST_TIMEOUT_MS = 20_000;
+const POST_LIMIT = 10;            // publications examinées par réseau
+const COMMENTS_PER_POST = 30;     // commentaires lus par publication
+const MAX_PER_PLATFORM = 300;     // plafond de lignes importées par espace et par réseau
+const NETWORK_BUDGET_MS = 40_000; // temps maximal consacré à un réseau pour un espace
+const REQUEST_TIMEOUT_MS = 15_000;
 const UPSERT_CHUNK = 200;
 
 const cutoff = () => Date.now() - WINDOW_MS;
@@ -53,7 +54,7 @@ async function graph(path, token, params = {}) {
 }
 
 // Facebook : publications de la Page, puis commentaires de chaque publication
-async function fetchFacebook(fb) {
+async function fetchFacebook(fb, deadline) {
   if (!fb?.pageId || !fb?.pageToken) return [];
 
   const posts = await graph(`${fb.pageId}/posts`, fb.pageToken, {
@@ -63,6 +64,7 @@ async function fetchFacebook(fb) {
 
   const rows = [];
   for (const post of posts.data || []) {
+    if (Date.now() > deadline) break;
     if (!inWindow(post.created_time)) continue;
     const title = firstLine(post.message);
 
@@ -91,7 +93,7 @@ async function fetchFacebook(fb) {
 }
 
 // Instagram : publications du compte, puis commentaires de chaque publication
-async function fetchInstagram(ig) {
+async function fetchInstagram(ig, deadline) {
   if (!ig?.accountId || !ig?.accessToken) return [];
 
   const media = await graph(`${ig.accountId}/media`, ig.accessToken, {
@@ -101,6 +103,7 @@ async function fetchInstagram(ig) {
 
   const rows = [];
   for (const m of media.data || []) {
+    if (Date.now() > deadline) break;
     if (!inWindow(m.timestamp)) continue;
     const title = firstLine(m.caption);
 
@@ -131,7 +134,7 @@ async function fetchInstagram(ig) {
 async function fetchYouTube(yt) {
   if (!yt?.channelId || !yt?.refreshToken) return [];
 
-  const accessToken = await accessTokenFrom(yt.refreshToken);
+  const accessToken = await youtubeAccessToken(yt.refreshToken);
   const url = new URL(YT_THREADS);
   url.searchParams.set('part', 'snippet');
   url.searchParams.set('allThreadsRelatedToChannelId', yt.channelId);
@@ -193,14 +196,15 @@ async function upsertRows(admin, ownerId, rows) {
 export async function syncComments({ admin, ownerId, creds }) {
   const report = { facebook: 0, instagram: 0, youtube: 0, errors: [] };
   const sources = [
-    ['facebook', () => fetchFacebook(creds.facebook)],
-    ['instagram', () => fetchInstagram(creds.instagram)],
+    ['facebook', (deadline) => fetchFacebook(creds.facebook, deadline)],
+    ['instagram', (deadline) => fetchInstagram(creds.instagram, deadline)],
     ['youtube', () => fetchYouTube(creds.youtube)],
   ];
 
   for (const [name, load] of sources) {
     try {
-      const rows = dedupe(await load());
+      const deadline = Date.now() + NETWORK_BUDGET_MS;
+      const rows = dedupe(await load(deadline));
       if (rows.length) await upsertRows(admin, ownerId, rows);
       report[name] = rows.length;
     } catch (err) {
