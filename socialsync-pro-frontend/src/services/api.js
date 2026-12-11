@@ -266,6 +266,7 @@ export const api = {
     schedule: (id, local_datetime) =>
       request(`/calendar/posts/${id}/schedule`, { method: 'POST', body: { local_datetime } }),
     publishNow: (id) => request(`/calendar/posts/${id}/publish-now`, { method: 'POST' }),
+    status: (id) => request(`/calendar/posts/${id}/status`),
     cancelSchedule: (id) => request(`/calendar/posts/${id}/cancel`, { method: 'POST' }),
     deletePost: (id) => request(`/calendar/posts/${id}`, { method: 'DELETE' }),
   },
