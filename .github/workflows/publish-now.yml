@@ -1,0 +1,60 @@
+name: publish-now
+
+on:
+  workflow_dispatch:
+    inputs:
+      post_id:
+        description: 'Identifiant de la publication à publier immédiatement'
+        required: true
+        type: string
+
+# Un seul déclenchement à la fois par publication ; les autres attendent. Indépendant de socialsync-jobs.
+concurrency:
+  group: publish-now-${{ inputs.post_id }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Publier la publication demandée
+        env:
+          API_BASE_URL: ${{ secrets.API_BASE_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          POST_ID: ${{ inputs.post_id }}
+        run: |
+          set -u
+          if [ -z "$API_BASE_URL" ] || [ -z "$CRON_SECRET" ]; then
+            echo "Secret manquant : API_BASE_URL ou CRON_SECRET absent."
+            exit 1
+          fi
+          if [ -z "$POST_ID" ]; then
+            echo "post_id absent."
+            exit 1
+          fi
+
+          BASE_URL="${API_BASE_URL%/}"
+          RESP=$(mktemp)
+
+          code=$(curl -sS --max-time 240 -X POST \
+            -H "X-Cron-Secret: $CRON_SECRET" \
+            -H "Content-Type: application/json" \
+            -d "{\"post_id\": \"$POST_ID\"}" \
+            -o "$RESP" -w "%{http_code}" \
+            "$BASE_URL/api/internal/publish-due") || { echo "Échec réseau ou délai dépassé."; exit 1; }
+
+          echo "HTTP $code"
+          cat "$RESP"; echo
+
+          case "$code" in
+            2*) ;;
+            *) echo "Échec : code HTTP non 2xx."; exit 1 ;;
+          esac
+
+          if [ "$(jq -r '.success // false' "$RESP" 2>/dev/null)" != "true" ]; then
+            echo "Échec : success = false."
+            exit 1
+          fi
+
+          rm -f "$RESP"
