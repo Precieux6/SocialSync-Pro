@@ -12,19 +12,55 @@ const EDIT_ROLES = ['Propriétaire', 'Éditeur', 'Community Manager'];
 const WRITE = requireRole(...EDIT_ROLES);
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const REPLY_MAX = 2200;
-// TikTok n'expose pas de réponse aux commentaires dans l'API publique de publication : refus explicite
+const LIST_MAX = 300;
+// TikTok n'expose pas de réponse aux commentaires dans l'API publique utilisée : refus explicite
 const UNSUPPORTED_PLATFORMS = ['tiktok'];
 
-// GET /api/comments : commentaires de l'espace actif
-router.get('/', async (req, res) => {
-  const { data, error } = await req.db
-    .from('comments')
-    .select('*')
-    .eq('owner_id', req.ownerId)
-    .order('created_at', { ascending: false });
+const dateFr = (iso) => {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString('fr-FR', {
+    timeZone: 'Europe/Paris',
+    day: 'numeric',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+};
 
-  if (error) return res.status(500).json({ success: false, error: error.message });
-  res.json({ success: true, count: data.length, comments: data });
+// Forme attendue par l'interface : les colonnes brutes ne sortent pas telles quelles
+const toView = (c) => ({
+  id: c.id,
+  platform: c.platform,
+  author: c.author || 'Anonyme',
+  avatar: c.avatar || '',
+  text: c.text || '',
+  postTitle: c.post_title || 'Publication',
+  date: dateFr(c.comment_at || c.created_at),
+  repliedAt: c.replied_at || null,
+  replyText: c.reply_text || null,
+  replyError: c.reply_error || null,
+});
+
+// GET /api/comments : commentaires de l'espace actif, du plus récent au plus ancien
+router.get('/', async (req, res) => {
+  try {
+    const { data, error } = await req.db
+      .from('comments')
+      .select('id, platform, author, avatar, text, post_title, comment_at, created_at, replied_at, reply_text, reply_error')
+      .eq('owner_id', req.ownerId)
+      .order('comment_at', { ascending: false, nullsFirst: false })
+      .order('created_at', { ascending: false })
+      .limit(LIST_MAX);
+    if (error) return res.status(500).json({ success: false, error: error.message });
+
+    const comments = (data || []).map(toView);
+    res.json({ success: true, count: comments.length, comments });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
 });
 
 // Identifiants de connexion de l'espace pour une plateforme, déchiffrés côté serveur uniquement
@@ -65,6 +101,10 @@ router.post('/:id/reply', WRITE, async (req, res) => {
       .maybeSingle();
     if (error) return res.status(500).json({ success: false, error: error.message });
     if (!comment) return res.status(404).json({ success: false, error: 'Commentaire introuvable.' });
+
+    if (comment.replied_at) {
+      return res.status(409).json({ success: false, error: 'Ce commentaire a déjà reçu une réponse.' });
+    }
 
     if (UNSUPPORTED_PLATFORMS.includes(comment.platform)) {
       return res.status(501).json({
