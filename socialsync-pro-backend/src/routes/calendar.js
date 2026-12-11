@@ -29,6 +29,9 @@ const STORAGE_REF_RE = /^(?:https:\/\/\S+|r2:\/\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._/@
 const MIN_RANGE_DAYS = 7;
 const MAX_RANGE_DAYS = 42;
 const PLATFORMS = ['instagram', 'facebook', 'youtube', 'tiktok'];
+const GH_API = 'https://api.github.com';
+const PUBLISH_WORKFLOW = process.env.GITHUB_PUBLISH_WORKFLOW || 'publish-now.yml';
+const PUBLISH_REF = process.env.GITHUB_SHORTS_REF || 'main';
 
 const THEME_EDITORS = requireRole('Propriétaire', 'Éditeur', 'Community Manager');
 // Rôles qui peuvent modifier le contenu (ensureRange écrit en base)
@@ -139,6 +142,33 @@ async function countValidatedOnDay(req, date) {
     .is('manual_edited_at', null);
   if (error) throw new Error(error.message);
   return data?.length ?? 0;
+}
+
+// Déclenche le workflow de publication immédiate pour un post précis.
+// Le workflow est indépendant de socialsync-jobs.yml : il ne attend pas la rédaction des semaines.
+async function dispatchPublishNow(postId) {
+  const repo = process.env.GITHUB_REPO;
+  const token = process.env.GITHUB_DISPATCH_TOKEN;
+  if (!repo || !token) {
+    throw new Error('déclenchement GitHub non configuré (GITHUB_REPO ou GITHUB_DISPATCH_TOKEN absent)');
+  }
+
+  const res = await fetch(`${GH_API}/repos/${repo}/actions/workflows/${PUBLISH_WORKFLOW}/dispatches`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+      'Content-Type': 'application/json',
+      'User-Agent': 'socialsync-pro',
+    },
+    body: JSON.stringify({ ref: PUBLISH_REF, inputs: { post_id: postId } }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => '');
+    throw new Error(`GitHub a refusé le déclenchement (HTTP ${res.status}) ${detail.slice(0, 200)}`);
+  }
 }
 
 const emptyish = (v) => v === null || v === undefined || v === '' || (Array.isArray(v) && v.length === 0);
@@ -603,7 +633,9 @@ router.post('/posts/:id/schedule', async (req, res) => {
   }
 });
 
-// Enregistre la publication pour le prochain passage du cron (au plus tard dans 10 minutes)
+// Publication immédiate : le post est passé en file (programme, scheduled_at = maintenant)
+// puis le workflow publish-now.yml est déclenché pour ce seul post.
+// Si le déclenchement échoue, le post reste en file : le cron socialsync-jobs le reprendra.
 router.post('/posts/:id/publish-now', async (req, res) => {
   if (!UUID_RE.test(req.params.id)) return res.status(400).json({ success: false, error: 'Identifiant invalide.' });
 
@@ -624,18 +656,56 @@ router.post('/posts/:id/publish-now', async (req, res) => {
     const now = new Date().toISOString();
     const { data, error } = await req.db
       .from('editorial_posts')
-      .update({ status: 'programme', scheduled_at: now, updated_at: now })
+      .update({
+        status: 'programme',
+        scheduled_at: now,
+        publish_requested_at: now,
+        last_error: null,
+        updated_at: now,
+      })
       .eq('id', req.params.id)
       .eq('owner_id', req.ownerId)
       .select()
       .single();
     if (error) return res.status(500).json({ success: false, error: error.message });
 
+    let dispatched = true;
+    let dispatchError = null;
+    try {
+      await dispatchPublishNow(data.id);
+    } catch (err) {
+      dispatched = false;
+      dispatchError = err.message;
+      console.error('publish-now : déclenchement impossible', data.id, err.message);
+    }
+
     res.status(202).json({
       success: true,
       post: data,
-      message: 'Publication mise en file. Elle partira au prochain passage du planificateur, dans un délai maximal de 10 minutes.',
+      dispatched,
+      message: dispatched
+        ? 'Publication lancée. Le résultat s’affichera dans quelques instants.'
+        : `Publication mise en file, mais le déclenchement immédiat a échoué (${dispatchError}). Elle partira au prochain passage du planificateur, dans un délai maximal de 10 minutes.`,
     });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Statut d'une publication, pour que l'interface suive le résultat réel après « Publier maintenant »
+router.get('/posts/:id/status', async (req, res) => {
+  if (!UUID_RE.test(req.params.id)) return res.status(400).json({ success: false, error: 'Identifiant invalide.' });
+
+  try {
+    const { data, error } = await req.db
+      .from('editorial_posts')
+      .select('id, status, scheduled_at, publish_requested_at, external_id, last_error, updated_at')
+      .eq('id', req.params.id)
+      .eq('owner_id', req.ownerId)
+      .maybeSingle();
+    if (error) return res.status(500).json({ success: false, error: error.message });
+    if (!data) return res.status(404).json({ success: false, error: 'Publication introuvable.' });
+    res.json({ success: true, post: data });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -653,7 +723,7 @@ router.post('/posts/:id/cancel', async (req, res) => {
 
     const { data, error } = await req.db
       .from('editorial_posts')
-      .update({ status: 'brouillon', scheduled_at: null, updated_at: new Date().toISOString() })
+      .update({ status: 'brouillon', scheduled_at: null, publish_requested_at: null, updated_at: new Date().toISOString() })
       .eq('id', req.params.id)
       .eq('owner_id', req.ownerId)
       .select()
