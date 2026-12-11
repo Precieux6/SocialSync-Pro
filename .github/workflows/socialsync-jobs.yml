@@ -4,6 +4,7 @@ on:
   schedule:
     - cron: '*/10 * * * *'   # publication et rédaction des semaines
     - cron: '5 * * * *'      # rappels de tournage, purge du cache média (> 10 j) et des clips (> 14 j)
+    - cron: '15 * * * *'     # import des commentaires (Facebook, Instagram, YouTube)
     - cron: '0 4 * * *'      # agent stratégique
     - cron: '30 3 * * *'     # renouvellement des jetons Meta (indépendant des statistiques)
     - cron: '30 4 * * *'     # statistiques Instagram
@@ -37,6 +38,7 @@ jobs:
             case "$EVENT_CRON" in
               "*/10 * * * *") echo "paths=publish-due week-jobs" >> "$GITHUB_OUTPUT" ;;
               "5 * * * *")    echo "paths=reminders" >> "$GITHUB_OUTPUT" ;;
+              "15 * * * *")   echo "paths=comments-sync" >> "$GITHUB_OUTPUT" ;;
               "0 4 * * *")    echo "paths=strategy-job" >> "$GITHUB_OUTPUT" ;;
               "30 3 * * *")   echo "paths=oauth-refresh" >> "$GITHUB_OUTPUT" ;;
               "30 4 * * *")   echo "paths=stats-job" >> "$GITHUB_OUTPUT" ;;
@@ -63,10 +65,11 @@ jobs:
           # Délai maximal côté client, par tâche (supérieur au budget serveur)
           timeout_for() {
             case "$1" in
-              scripts-job) echo 290 ;;
-              content-job) echo 230 ;;
-              week-jobs)   echo 90 ;;
-              *)           echo 120 ;;
+              scripts-job)   echo 290 ;;
+              content-job)   echo 230 ;;
+              week-jobs)     echo 90 ;;
+              comments-sync) echo 120 ;;
+              *)             echo 120 ;;
             esac
           }
 
