@@ -295,6 +295,7 @@ export const api = {
 
   comments: {
     list: () => request('/comments'),
+    reply: (id, text) => request(`/comments/${id}/reply`, { method: 'POST', body: { text } }),
   },
 
   analytics: {
