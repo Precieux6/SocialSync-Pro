@@ -101,15 +101,12 @@ export function AuthProvider({ children }) {
 
       const list = [ownSpace, ...sharedSpaces];
 
-      // 4. Choix de l'espace actif
-      //    - Un espace partagé enregistré est respecté.
-      //    - Un invité sans espace enregistré entre dans le premier espace partagé.
-      //    - Sans espace partagé, l'espace propre est utilisé.
+      // 4. Choix de l'espace actif : toujours explicite.
+      //    - Sans espace enregistré, ou si l'espace enregistré n'est plus accessible : l'espace propre.
+      //    - Un espace partagé n'est utilisé que s'il a été choisi explicitement (enregistré par l'utilisateur).
+      //    Aucun espace n'est jamais choisi « au premier de la liste » sans que l'utilisateur le voie.
       const savedId = getActiveSpaceId();
-      const chosen =
-        sharedSpaces.length > 0
-          ? sharedSpaces.find((s) => s.ownerId === savedId) ?? sharedSpaces[0]
-          : ownSpace;
+      const chosen = list.find((s) => s.ownerId === savedId) ?? ownSpace;
 
       setSpaces(list);
       setActiveSpace(chosen);
@@ -177,6 +174,7 @@ export function AuthProvider({ children }) {
     if (session?.user) await loadSpaces(session.user);
   }, [session, loadSpaces]);
 
+  // Changement d'espace : seule action qui modifie l'espace actif, toujours à la demande de l'utilisateur
   const switchSpace = useCallback(
     async (ownerId) => {
       const next = spaces.find((s) => s.ownerId === ownerId);
