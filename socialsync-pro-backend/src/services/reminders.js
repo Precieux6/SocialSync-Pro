@@ -45,6 +45,17 @@ const toMinutes = (t) => {
 const emailConfigured = () =>
   Boolean(process.env.RESEND_API_KEY) && process.env.RESEND_API_KEY !== 'votre_cle_resend';
 
+// Vérifie que chaque publication appartient bien à l'espace visé. Le client admin ignore la RLS,
+// donc ce contrôle est fait explicitement avant tout envoi.
+function assertSameOwner(posts, ownerId) {
+  const foreign = (posts || []).filter((p) => p.owner_id !== ownerId);
+  if (foreign.length) {
+    throw new Error(
+      `reminders : ${foreign.length} publication(s) n'appartiennent pas à l'espace ${ownerId}, envoi annulé.`
+    );
+  }
+}
+
 // Envoie au seul propriétaire de l'espace un e-mail listant les vidéos à tourner.
 // Un e-mail par espace et par jour. Le rappel d'une publication s'arrête dès que sa vidéo est déposée.
 export async function sendVideoReminders({ admin, ownerId, today }) {
@@ -54,7 +65,7 @@ export async function sendVideoReminders({ admin, ownerId, today }) {
   // 1. Publications de CET espace uniquement (le client admin ignore le RLS : filtrer explicitement)
   const { data: posts, error } = await admin
     .from('editorial_posts')
-    .select('id, post_date, format, brief, publish_time, reminders_sent, last_reminder_on')
+    .select('id, owner_id, post_date, format, brief, publish_time, reminders_sent, last_reminder_on')
     .eq('owner_id', ownerId)
     .in('format', VIDEO_FORMATS)
     .neq('status', 'publie')
@@ -63,6 +74,8 @@ export async function sendVideoReminders({ admin, ownerId, today }) {
     .lte('post_date', addDays(today, DAYS_BEFORE))
     .order('post_date', { ascending: true });
   if (error) throw new Error(error.message);
+
+  assertSameOwner(posts, ownerId);
 
   const nowMin = parisMinutes();
   const due = (posts || []).filter((p) => {
@@ -76,11 +89,14 @@ export async function sendVideoReminders({ admin, ownerId, today }) {
   // 2. Destinataire : le propriétaire de cet espace, et lui seul
   const { data: owner, error: oErr } = await admin
     .from('team_member')
-    .select('email, name')
+    .select('id, email, name')
     .eq('id', ownerId)
     .maybeSingle();
   if (oErr) throw new Error(oErr.message);
   if (!owner?.email) return { skipped: 'e-mail du propriétaire introuvable' };
+  if (owner.id !== ownerId) {
+    throw new Error('reminders : destinataire différent du propriétaire de l\'espace, envoi annulé.');
+  }
 
   // 3. Verrou : on marque d'abord les publications. Une exécution concurrente
   //    ne peut plus les réclamer, donc aucun doublon d'envoi.
@@ -109,6 +125,15 @@ export async function sendVideoReminders({ admin, ownerId, today }) {
     <ul>${items}</ul>
     <p>Déposez la vidéo dans « À tourner » ou dans le calendrier éditorial : ce rappel s'arrêtera pour cette publication.</p>
     <p><a href="${esc(APP_URL)}">Ouvrir SocialSync Pro</a></p>`;
+
+  // Journal d'envoi : destinataire, espace et publications concernées (sans contenu)
+  console.log(JSON.stringify({
+    event: 'reminder_send',
+    ownerId,
+    recipient: owner.email,
+    postIds: toSend.map((p) => p.id),
+    at: new Date().toISOString(),
+  }));
 
   // 4. Envoi. En cas d'échec, on libère le verrou pour qu'un prochain passage réessaie.
   try {
