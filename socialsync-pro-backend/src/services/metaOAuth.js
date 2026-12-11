@@ -20,11 +20,12 @@ const TIMEOUT_MS = 20_000;
 export const META_SCOPES = [
   'pages_show_list',            // lister les Pages administrées
   'pages_read_engagement',      // lire la Page et le compte Instagram lié
+  'pages_read_user_content',    // lire les commentaires laissés sur les publications de la Page (import)
   'pages_manage_posts',         // publier sur la Page Facebook (photos, vidéos)
-  'pages_manage_engagement',    // premier commentaire sous un post Facebook
+  'pages_manage_engagement',    // premier commentaire et réponses sous un post Facebook
   'instagram_basic',            // lire le profil et les médias Instagram
   'instagram_content_publish',  // publier sur Instagram (photo, carrousel, Reel)
-  'instagram_manage_comments',  // premier commentaire sous un post Instagram
+  'instagram_manage_comments',  // lire et répondre aux commentaires Instagram, premier commentaire
   'instagram_manage_insights',  // statistiques (portée, enregistrements, partages)
 ];
 
