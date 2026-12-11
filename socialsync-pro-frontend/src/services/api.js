@@ -20,6 +20,9 @@ const UPLOAD_RULES = {
 // Événement émis quand le serveur refuse l'accès tant que les CGU ne sont pas acceptées
 export const TERMS_REQUIRED_EVENT = 'socialsync:terms-required';
 
+// Routes qui ne concernent jamais un espace : aucun en-tête X-Owner-Id n'est envoyé
+const SPACELESS_PREFIXES = ['/account', '/team/accept', '/auth/'];
+
 let activeSpaceId = localStorage.getItem(STORAGE_KEY);
 
 export const getActiveSpaceId = () => activeSpaceId;
@@ -34,8 +37,11 @@ async function authHeaders({ space = true } = {}) {
   const { data: { session } } = await supabase.auth.getSession();
   const headers = {};
   if (session?.access_token) headers.Authorization = `Bearer ${session.access_token}`;
-  const ownerId = space ? activeSpaceId : null;
-  if (ownerId && ownerId !== session?.user?.id) headers['X-Owner-Id'] = ownerId;
+
+  // L'en-tête X-Owner-Id indique explicitement l'espace visé, y compris pour les espaces de l'utilisateur lui-même
+  if (space && activeSpaceId) {
+    headers['X-Owner-Id'] = activeSpaceId;
+  }
   return { headers, session };
 }
 
@@ -61,8 +67,17 @@ function notifyIfTermsRequired(res, json) {
   }
 }
 
-async function request(path, { method = 'GET', body, space = true, timeoutMs } = {}) {
-  const { headers } = await authHeaders({ space });
+async function request(path, { method = 'GET', body, space, timeoutMs } = {}) {
+  // Par défaut, une route est liée à l'espace actif sauf si elle est listée comme sans espace
+  const spaceScoped = space ?? !SPACELESS_PREFIXES.some((p) => path.startsWith(p));
+
+  // Garde-fou : une écriture dans un espace exige un espace explicite
+  const isWrite = method !== 'GET';
+  if (spaceScoped && isWrite && !activeSpaceId) {
+    throw new Error("Aucun espace sélectionné. Rechargez la page avant de modifier des données.");
+  }
+
+  const { headers } = await authHeaders({ space: spaceScoped });
   if (body !== undefined) headers['Content-Type'] = 'application/json';
 
   const res = await fetchWithTimeout(
