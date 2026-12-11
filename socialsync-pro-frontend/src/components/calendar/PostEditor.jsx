@@ -1,5 +1,5 @@
 // socialsync-pro-frontend/src/components/calendar/PostEditor.jsx
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Document,
   Packer,
@@ -27,6 +27,9 @@ const READ_ONLY_ROLE = 'Relecteur / Client';
 const WEEKLY_QUOTA_BYTES = 5 * 1024 * 1024 * 1024; // 5 Go / 7 jours
 const ACCEPTED_IMAGE_TYPES = 'image/jpeg, image/jpg';
 const VIDEO_FORMAT_LIST = ['Vidéo courte', 'Vidéo long format', 'Séance YouTube', 'Live'];
+// Suivi après « Publier maintenant » : une vérification toutes les 4 s, pendant 3 minutes au plus
+const PUBLISH_POLL_MS = 4000;
+const PUBLISH_POLL_MAX = 45;
 
 const BRAND = {
   appName: 'SocialSync Pro',
@@ -308,6 +311,9 @@ export default function PostEditor({
     remainingBytes: WEEKLY_QUOTA_BYTES,
   });
   const [videoCacheMeta, setVideoCacheMeta] = useState(null);
+  // Suivi du résultat après « Publier maintenant » : { state: 'running' | 'published' | 'failed', detail }
+  const [publishTrack, setPublishTrack] = useState(null);
+  const pollRef = useRef(null);
 
   const [dayInfo, setDayInfo] = useState({ title: null, source: null, weekTheme: null });
   const [dayDraft, setDayDraft] = useState('');
@@ -320,6 +326,11 @@ export default function PostEditor({
   const isVerticalVideo = post.format === 'Vidéo courte';
   const isCarrousel = post.format === 'Carrousel';
   const needsReview = Boolean(post.ai_generated_at && !post.reviewed_at);
+
+  // Arrêt du suivi si l'éditeur se ferme ou si la publication change
+  useEffect(() => () => {
+    if (pollRef.current) clearInterval(pollRef.current);
+  }, []);
 
   useEffect(() => {
     api.calendar.dailyTheme(post.post_date)
@@ -646,6 +657,61 @@ export default function PostEditor({
     }
   };
 
+  // Suivi de la publication immédiate jusqu'à un état final (publié, échec) ou délai dépassé
+  const trackPublication = () => {
+    if (pollRef.current) clearInterval(pollRef.current);
+    setPublishTrack({ state: 'running', detail: 'Publication en cours sur le réseau...' });
+    let tries = 0;
+
+    pollRef.current = setInterval(async () => {
+      tries += 1;
+      try {
+        const r = await api.calendar.status(post.id);
+        const p = r.post;
+
+        if (p.status === 'publie') {
+          clearInterval(pollRef.current);
+          setPublishTrack({ state: 'published', detail: 'Publication réussie.' });
+          onUpdated({ ...post, ...p });
+          if (onRefresh) await onRefresh();
+          notify('Publication réussie sur le réseau.');
+          return;
+        }
+
+        if (p.status === 'echec') {
+          clearInterval(pollRef.current);
+          const reason = p.last_error || 'raison inconnue';
+          setPublishTrack({ state: 'failed', detail: `Échec de la publication : ${reason}` });
+          onUpdated({ ...post, ...p });
+          if (onRefresh) await onRefresh();
+          notify(`Échec de la publication : ${reason}`);
+          return;
+        }
+
+        if (p.status === 'brouillon') {
+          // Bloquée (contenu non validé, légende vide) : le motif est dans last_error
+          clearInterval(pollRef.current);
+          const reason = p.last_error || 'publication bloquée';
+          setPublishTrack({ state: 'failed', detail: reason });
+          onUpdated({ ...post, ...p });
+          if (onRefresh) await onRefresh();
+          notify(reason);
+          return;
+        }
+
+        if (tries >= PUBLISH_POLL_MAX) {
+          clearInterval(pollRef.current);
+          setPublishTrack({
+            state: 'running',
+            detail: 'Toujours en file. Vérifiez le calendrier dans quelques minutes.',
+          });
+        }
+      } catch {
+        // Erreur réseau ponctuelle : on retente au tour suivant
+      }
+    }, PUBLISH_POLL_MS);
+  };
+
   const regenerateDay = () =>
     withBusy(async () => {
       const title = dayDraft.trim();
@@ -730,7 +796,10 @@ export default function PostEditor({
       await save();
       const r = await api.calendar.publishNow(post.id);
       onUpdated(r.post);
-      notify(r.message || 'Publication enregistrée.');
+      if (r.dispatched === false) {
+        notify(r.message);
+      }
+      trackPublication();
     });
   };
 
@@ -776,6 +845,30 @@ export default function PostEditor({
           </button>
         )}
       </div>
+
+      {/* Suivi de la publication immédiate */}
+      {publishTrack && (
+        <div
+          className={`p-4 rounded-2xl border text-xs flex items-center justify-between gap-3 ${
+            publishTrack.state === 'published'
+              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+              : publishTrack.state === 'failed'
+                ? 'bg-red-50 border-red-200 text-red-800'
+                : 'bg-amber-50 border-amber-200 text-amber-900'
+          }`}
+        >
+          <span className="font-bold">{publishTrack.detail}</span>
+          {publishTrack.state !== 'running' && (
+            <button
+              type="button"
+              onClick={() => setPublishTrack(null)}
+              className="font-bold px-2 py-1 hover:opacity-70"
+            >
+              ✕
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Bandeau de relecture */}
       {needsReview && (
@@ -1339,7 +1432,7 @@ export default function PostEditor({
               <>
                 <button
                   onClick={onPublishNow}
-                  disabled={busy || needsReview}
+                  disabled={busy || needsReview || publishTrack?.state === 'running'}
                   type="button"
                   title={needsReview ? 'Validez le contenu avant de publier' : undefined}
                   className="px-4 py-2.5 rounded-xl bg-emerald-700 text-white text-xs font-bold shadow hover:bg-emerald-800 whitespace-nowrap disabled:opacity-50"
