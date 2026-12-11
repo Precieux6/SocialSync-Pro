@@ -750,7 +750,8 @@ async function statsJob(req, res) {
 }
 
 // GET|POST /api/internal/reminders : rappels de tournage, purge du cache média expiré (> 10 j),
-// purge des clips de shorts expirés (> 14 j)
+// purge des clips de shorts expirés (> 14 j).
+// Coupure d'urgence : REMINDERS_ENABLED=false désactive l'envoi des rappels (les purges restent actives).
 async function remindersJob(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
 
@@ -758,6 +759,7 @@ async function remindersJob(req, res) {
     const admin = getSupabaseAdmin();
     const today = parisToday();
     const nowIso = new Date().toISOString();
+    const remindersEnabled = String(process.env.REMINDERS_ENABLED ?? 'true').trim().toLowerCase() !== 'false';
 
     const purge = await purgeExpiredMediaCache(admin, nowIso);
 
@@ -771,13 +773,8 @@ async function remindersJob(req, res) {
       console.error('reminders : purge des clips :', clipsError);
     }
 
-    const { data: owners, error } = await admin
-      .from('owner_settings')
-      .select('owner_id')
-      .range(0, 4999);
-    if (error) throw new Error(error.message);
-
     const summary = {
+      remindersEnabled,
       spaces: 0,
       sent: 0,
       errors: 0,
@@ -787,6 +784,17 @@ async function remindersJob(req, res) {
       clipsUnlinked: clips.unlinked ?? 0,
       clipsError,
     };
+
+    if (!remindersEnabled) {
+      console.warn('reminders : envoi désactivé (REMINDERS_ENABLED=false)');
+      return res.json({ success: true, today, ...summary });
+    }
+
+    const { data: owners, error } = await admin
+      .from('owner_settings')
+      .select('owner_id')
+      .range(0, 4999);
+    if (error) throw new Error(error.message);
 
     for (const o of owners || []) {
       summary.spaces += 1;
