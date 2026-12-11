@@ -25,6 +25,7 @@ import { syncYouTubeStats } from '../services/youtubeInsights.js';
 import { syncTikTokStats } from '../services/tiktokInsights.js';
 import { sendVideoReminders } from '../services/reminders.js';
 import { purgeExpiredClips } from '../services/clipPurge.js';
+import { syncComments } from '../services/commentsSync.js';
 
 const router = express.Router();
 
@@ -39,6 +40,7 @@ const WEEK_MIN_STEP_MS = Math.max(MIN_STEP_START_MS, 40_000);
 const WEEK_SAFETY_MARGIN_MS = 5_000;
 const STRATEGY_BUDGET_MS = 45_000;
 const STATS_BUDGET_MS = 45_000;
+const COMMENTS_BUDGET_MS = 45_000;
 const STUCK_AFTER_MS = 15 * 60_000;
 const MAX_DETAILS = 5;
 const VIDEO_BUCKET = process.env.SUPABASE_VIDEO_BUCKET || 'videos';
@@ -762,6 +764,61 @@ async function statsJob(req, res) {
   }
 }
 
+// GET|POST /api/internal/comments-sync : import des commentaires récents (Facebook, Instagram, YouTube)
+// dans la table comments. Une erreur sur un réseau n'interrompt pas les autres.
+async function commentsSyncJob(req, res) {
+  if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
+
+  try {
+    const admin = getSupabaseAdmin();
+    const t0 = Date.now();
+
+    const { data: spaces, error } = await admin
+      .from('owner_settings')
+      .select('owner_id, social_accounts_encrypted')
+      .not('social_accounts_encrypted', 'is', null)
+      .range(0, 4999);
+    if (error) throw new Error(error.message);
+
+    const summary = { spaces: 0, synced: 0, skipped: 0, errors: 0, budgetReached: false, details: [] };
+
+    for (const s of spaces || []) {
+      if (Date.now() - t0 > COMMENTS_BUDGET_MS) {
+        summary.budgetReached = true;
+        break;
+      }
+      summary.spaces += 1;
+
+      let creds = null;
+      try {
+        const raw = decryptSecret(s.social_accounts_encrypted);
+        creds = raw ? JSON.parse(raw) : null;
+      } catch {
+        creds = null;
+      }
+      if (!creds) {
+        summary.skipped += 1;
+        continue;
+      }
+
+      const report = await syncComments({ admin, ownerId: s.owner_id, creds });
+      summary.synced += 1;
+
+      for (const e of report.errors) {
+        summary.errors += 1;
+        const detail = `${s.owner_id.slice(0, 8)} ${e}`;
+        console.error('comments-sync :', detail);
+        if (summary.details.length < MAX_DETAILS) summary.details.push(detail);
+      }
+    }
+
+    res.json({ success: true, ...summary });
+  } catch (err) {
+    console.error('comments-sync :', describeError(err));
+    res.status(500).json({ success: false, error: 'Erreur interne du job.', detail: describeError(err) });
+  }
+}
+
 // GET|POST /api/internal/reminders : rappels de tournage, purge du cache média expiré (> 10 j),
 // purge des clips de shorts expirés (> 14 j).
 // Coupure d'urgence : REMINDERS_ENABLED=false désactive l'envoi des rappels (les purges restent actives).
@@ -839,6 +896,8 @@ router.get('/strategy-job', strategyJob);
 router.post('/strategy-job', strategyJob);
 router.get('/stats-job', statsJob);
 router.post('/stats-job', statsJob);
+router.get('/comments-sync', commentsSyncJob);
+router.post('/comments-sync', commentsSyncJob);
 router.get('/reminders', remindersJob);
 router.post('/reminders', remindersJob);
 
