@@ -145,7 +145,7 @@ async function countValidatedOnDay(req, date) {
 }
 
 // Déclenche le workflow de publication immédiate pour un post précis.
-// Le workflow est indépendant de socialsync-jobs.yml : il ne attend pas la rédaction des semaines.
+// Le workflow est indépendant de socialsync-jobs.yml : il n'attend pas la rédaction des semaines.
 async function dispatchPublishNow(postId) {
   const repo = process.env.GITHUB_REPO;
   const token = process.env.GITHUB_DISPATCH_TOKEN;
@@ -385,6 +385,8 @@ router.post('/posts', async (req, res) => {
       platform,
       status: 'brouillon',
       is_adhoc: true,
+      created_by: req.user.id,
+      updated_by: req.user.id,
     };
 
     if (req.body?.brief !== undefined) {
@@ -513,6 +515,7 @@ router.put('/posts/:id', async (req, res) => {
       if (current.ai_generated_at) patch.reviewed_at = null;
     }
     patch.updated_at = now;
+    patch.updated_by = req.user.id;
 
     const { data, error } = await req.db
       .from('editorial_posts')
@@ -549,7 +552,7 @@ router.post('/posts/:id/validate', async (req, res) => {
     const now = new Date().toISOString();
     const { data, error } = await req.db
       .from('editorial_posts')
-      .update({ reviewed_at: now, updated_at: now })
+      .update({ reviewed_at: now, updated_at: now, updated_by: req.user.id })
       .eq('id', req.params.id)
       .eq('owner_id', req.ownerId)
       .neq('status', 'publie')
@@ -621,7 +624,14 @@ router.post('/posts/:id/schedule', async (req, res) => {
 
     const { data, error } = await req.db
       .from('editorial_posts')
-      .update({ status: 'programme', scheduled_at: when.toISOString(), updated_at: new Date().toISOString() })
+      .update({
+        status: 'programme',
+        scheduled_at: when.toISOString(),
+        publish_attempts: 0,
+        last_error: null,
+        updated_at: new Date().toISOString(),
+        updated_by: req.user.id,
+      })
       .eq('id', req.params.id)
       .eq('owner_id', req.ownerId)
       .select()
@@ -635,6 +645,7 @@ router.post('/posts/:id/schedule', async (req, res) => {
 
 // Publication immédiate : le post est passé en file (programme, scheduled_at = maintenant)
 // puis le workflow publish-now.yml est déclenché pour ce seul post.
+// Une publication en échec peut être relancée : le compteur de tentatives est alors remis à zéro.
 // Si le déclenchement échoue, le post reste en file : le cron socialsync-jobs le reprendra.
 router.post('/posts/:id/publish-now', async (req, res) => {
   if (!UUID_RE.test(req.params.id)) return res.status(400).json({ success: false, error: 'Identifiant invalide.' });
@@ -660,8 +671,10 @@ router.post('/posts/:id/publish-now', async (req, res) => {
         status: 'programme',
         scheduled_at: now,
         publish_requested_at: now,
+        publish_attempts: 0,
         last_error: null,
         updated_at: now,
+        updated_by: req.user.id,
       })
       .eq('id', req.params.id)
       .eq('owner_id', req.ownerId)
@@ -723,7 +736,13 @@ router.post('/posts/:id/cancel', async (req, res) => {
 
     const { data, error } = await req.db
       .from('editorial_posts')
-      .update({ status: 'brouillon', scheduled_at: null, publish_requested_at: null, updated_at: new Date().toISOString() })
+      .update({
+        status: 'brouillon',
+        scheduled_at: null,
+        publish_requested_at: null,
+        updated_at: new Date().toISOString(),
+        updated_by: req.user.id,
+      })
       .eq('id', req.params.id)
       .eq('owner_id', req.ownerId)
       .select()
