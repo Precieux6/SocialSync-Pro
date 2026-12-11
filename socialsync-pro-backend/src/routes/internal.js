@@ -43,6 +43,7 @@ const STUCK_AFTER_MS = 15 * 60_000;
 const MAX_DETAILS = 5;
 const VIDEO_BUCKET = process.env.SUPABASE_VIDEO_BUCKET || 'videos';
 const SIGNED_PUBLISH_URL_TTL_SEC = 1800; // 30 minutes pour le téléchargement par le réseau social
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const R2_ENDPOINT = process.env.R2_ENDPOINT;
 const R2_BUCKET = process.env.R2_BUCKET;
@@ -277,8 +278,16 @@ function blockingReason(post) {
 }
 
 // GET|POST /api/internal/publish-due
+// Paramètre optionnel post_id (corps JSON ou query) : ne traite que cette publication.
+// Sans post_id, traite jusqu'à BATCH_SIZE publications échues (tâche planifiée).
 async function publishDue(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
+
+  const rawPostId = req.body?.post_id ?? req.query?.post_id ?? null;
+  const onlyPostId = rawPostId ? String(rawPostId).trim() : null;
+  if (onlyPostId && !UUID_RE.test(onlyPostId)) {
+    return res.status(400).json({ success: false, error: 'post_id invalide.' });
+  }
 
   try {
     const admin = getSupabaseAdmin();
@@ -286,13 +295,17 @@ async function publishDue(req, res) {
 
     await recoverStuckPosts(admin, nowIso);
 
-    const { data: due, error: dErr } = await admin
+    let query = admin
       .from('editorial_posts')
       .select('id, owner_id, platform, format, caption, tags, first_comment, media_urls, video_url, publish_attempts, ai_generated_at, reviewed_at')
       .eq('status', 'programme')
-      .lte('scheduled_at', nowIso)
+      .lte('scheduled_at', nowIso);
+    if (onlyPostId) {
+      query = query.eq('id', onlyPostId);
+    }
+    const { data: due, error: dErr } = await query
       .order('scheduled_at', { ascending: true })
-      .limit(BATCH_SIZE);
+      .limit(onlyPostId ? 1 : BATCH_SIZE);
     if (dErr) throw new Error(dErr.message);
 
     const credsByOwner = new Map();
@@ -361,7 +374,7 @@ async function publishDue(req, res) {
       }
     }
 
-    res.json({ success: true, at: nowIso, ...results });
+    res.json({ success: true, at: nowIso, postId: onlyPostId, ...results });
   } catch (err) {
     console.error('publish-due :', err);
     res.status(500).json({ success: false, error: 'Erreur interne du job.' });
