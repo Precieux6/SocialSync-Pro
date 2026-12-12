@@ -5,6 +5,7 @@ import {
   S3Client,
   GetObjectCommand,
   DeleteObjectCommand,
+  HeadObjectCommand,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { getSupabaseAdmin } from '../utils/supabaseAdmin.js';
@@ -130,6 +131,28 @@ async function loadCredentials(admin, ownerId) {
   return JSON.parse(raw);
 }
 
+// Vérifie qu'un objet R2 existe. Retourne true/false ; une autre erreur (réseau, droits) est relancée.
+async function r2ObjectExists(bucket, key) {
+  const r2 = getR2Client();
+  if (!r2) throw new Error('Cloudflare R2 non configuré pour vérifier la vidéo.');
+  try {
+    await r2.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+    return true;
+  } catch (err) {
+    const status = err?.$metadata?.httpStatusCode;
+    if (err?.name === 'NotFound' || err?.name === 'NoSuchKey' || status === 404) return false;
+    throw err;
+  }
+}
+
+// Erreur dédiée : la vidéo référencée n'existe plus dans le stockage. Traitée sans échec réseau.
+class VideoMissingError extends Error {
+  constructor() {
+    super('Vidéo introuvable dans le stockage : redéposez-la');
+    this.name = 'VideoMissingError';
+  }
+}
+
 // Convertit une référence r2:// ou un chemin de bucket privé Supabase en URL signée https
 async function resolvePublishablePost(admin, post) {
   if (!post?.video_url || /^https?:\/\//i.test(post.video_url)) {
@@ -142,6 +165,8 @@ async function resolvePublishablePost(admin, post) {
     if (!r2) {
       throw new Error('Cloudflare R2 non configuré pour signer la vidéo.');
     }
+    const exists = await r2ObjectExists(r2Target.bucket, r2Target.key);
+    if (!exists) throw new VideoMissingError();
     const signedUrl = await getSignedUrl(
       r2,
       new GetObjectCommand({ Bucket: r2Target.bucket, Key: r2Target.key }),
@@ -159,6 +184,9 @@ async function resolvePublishablePost(admin, post) {
     .from(VIDEO_BUCKET)
     .createSignedUrl(cleanPath, SIGNED_PUBLISH_URL_TTL_SEC);
   if (error || !data?.signedUrl) {
+    if (error && /not found|does not exist|object not found/i.test(error.message || '')) {
+      throw new VideoMissingError();
+    }
     throw new Error(`Impossible de signer l'URL vidéo (${error?.message || 'chemin invalide'}).`);
   }
   return { ...post, video_url: data.signedUrl };
@@ -282,6 +310,7 @@ function blockingReason(post) {
 // GET|POST /api/internal/publish-due
 // Paramètre optionnel post_id (corps JSON ou query) : ne traite que cette publication.
 // Sans post_id, traite jusqu'à BATCH_SIZE publications échues (tâche planifiée).
+// Une vidéo absente du stockage ramène la publication en brouillon, avec le motif dans last_error.
 async function publishDue(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
 
@@ -361,6 +390,23 @@ async function publishDue(req, res) {
         if (!saved) results.unconfirmed += 1;
         results.published += 1;
       } catch (err) {
+        // Vidéo absente : rien n'est parti sur le réseau, la publication repasse en brouillon à redéposer
+        if (err instanceof VideoMissingError) {
+          const { error: mErr } = await admin
+            .from('editorial_posts')
+            .update({
+              status: 'brouillon',
+              scheduled_at: null,
+              last_error: err.message,
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', post.id);
+          if (mErr) console.error('publish-due : vidéo manquante non enregistrée', post.id, mErr.message);
+          results.blocked += 1;
+          continue;
+        }
+
+        // Erreur réseau ou de droits sur la vérification : la publication reste programmée pour le passage suivant
         const attempts = (post.publish_attempts || 0) + 1;
         // Si la publication a peut-être abouti côté réseau, on ne relance jamais automatiquement
         const nextStatus = err.ambiguous || attempts >= MAX_ATTEMPTS ? 'echec' : 'programme';
