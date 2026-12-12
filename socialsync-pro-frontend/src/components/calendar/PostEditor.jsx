@@ -30,6 +30,9 @@ const VIDEO_FORMAT_LIST = ['Vidéo courte', 'Vidéo long format', 'Séance YouTu
 // Suivi après « Publier maintenant » : une vérification toutes les 4 s, pendant 3 minutes au plus
 const PUBLISH_POLL_MS = 4000;
 const PUBLISH_POLL_MAX = 45;
+const OBJECT_MISSING_CODE = 'OBJECT_MISSING';
+const OBJECT_MISSING_MESSAGE =
+  "Le fichier n'a pas été reçu par le stockage. Relancez l'envoi de la vidéo.";
 
 const BRAND = {
   appName: 'SocialSync Pro',
@@ -313,6 +316,8 @@ export default function PostEditor({
   const [videoCacheMeta, setVideoCacheMeta] = useState(null);
   // Suivi du résultat après « Publier maintenant » : { state: 'running' | 'published' | 'failed', detail }
   const [publishTrack, setPublishTrack] = useState(null);
+  // Dernier fichier envoyé, conservé pour pouvoir relancer l'envoi après un refus du stockage
+  const [failedUpload, setFailedUpload] = useState(null);
   const pollRef = useRef(null);
 
   const [dayInfo, setDayInfo] = useState({ title: null, source: null, weekTheme: null });
@@ -457,13 +462,12 @@ export default function PostEditor({
     set('media_urls', form.media_urls.filter((_, i) => i !== index));
   };
 
-  const handleVideoUpload = async (e) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
-
+  // Envoi de la vidéo (PUT vers le stockage) puis enregistrement côté serveur.
+  // Le fichier est gardé dans failedUpload si l'enregistrement est refusé, pour relancer l'envoi.
+  const runVideoUpload = async (file) => {
     const localBlobUrl = URL.createObjectURL(file);
     setUploadingMedia(true);
+    setFailedUpload(null);
     setUploadBanner({
       fileName: file.name,
       sizeLabel: formatBytes(file.size),
@@ -472,6 +476,7 @@ export default function PostEditor({
       error: null,
     });
 
+    let url = null;
     try {
       const qCheck = await api.media.quota(file.size);
       if (qCheck?.quota) setQuota(qCheck.quota);
@@ -485,7 +490,7 @@ export default function PostEditor({
       const safe = file.name.replace(/[^\w.\-]+/g, '_');
       // Repli Supabase uniquement (R2 est le chemin principal) : le préfixe doit être l'espace
       const storagePath = `${folder}/posts/${post.id}/video_${Date.now()}_${safe}`;
-      const url = await uploadFileWithProgress('videos', storagePath, file, ({ percent, stage }) => {
+      url = await uploadFileWithProgress('videos', storagePath, file, ({ percent, stage }) => {
         setUploadBanner((prev) => ({
           ...(prev || { fileName: file.name, sizeLabel: formatBytes(file.size) }),
           percent,
@@ -517,6 +522,7 @@ export default function PostEditor({
       if (reg?.quota) setQuota(reg.quota);
       if (reg?.cache) setVideoCacheMeta(reg.cache);
 
+      // La nouvelle URL n'est appliquée qu'après succès de l'enregistrement serveur
       const updated = await api.calendar.updatePost(post.id, { ...form, platform, video_url: url });
       onUpdated(updated.post);
       set('video_url', url);
@@ -525,18 +531,35 @@ export default function PostEditor({
       notify('Vidéo synchronisée — vous pouvez la prévisualiser ci-dessous.');
     } catch (err) {
       URL.revokeObjectURL(localBlobUrl);
-      const message = err?.message || 'Erreur lors du téléversement de la vidéo.';
+      // L'URL refusée n'est jamais conservée dans le formulaire ni dans l'aperçu
+      const missing = err?.code === OBJECT_MISSING_CODE || /introuvable|n'a pas été reçu/i.test(err?.message || '');
+      const message = missing
+        ? OBJECT_MISSING_MESSAGE
+        : (err?.message || 'Erreur lors du téléversement de la vidéo.');
       setUploadBanner({
         fileName: file.name,
         sizeLabel: formatBytes(file.size),
         percent: 0,
-        stage: 'Téléversement interrompu',
+        stage: missing ? 'Fichier absent du stockage' : 'Téléversement interrompu',
         error: message,
       });
+      if (missing) setFailedUpload(file);
       notify(message);
     } finally {
       setUploadingMedia(false);
     }
+  };
+
+  const handleVideoUpload = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    await runVideoUpload(file);
+  };
+
+  const retryVideoUpload = async () => {
+    if (!failedUpload) return;
+    await runVideoUpload(failedUpload);
   };
 
   const handleDeleteVideo = async () => {
@@ -689,7 +712,7 @@ export default function PostEditor({
         }
 
         if (p.status === 'brouillon') {
-          // Bloquée (contenu non validé, légende vide) : le motif est dans last_error
+          // Bloquée (contenu non validé, légende vide, vidéo absente) : le motif est dans last_error
           clearInterval(pollRef.current);
           const reason = p.last_error || 'publication bloquée';
           setPublishTrack({ state: 'failed', detail: reason });
@@ -1045,7 +1068,7 @@ export default function PostEditor({
                   {uploadBanner.error && (
                     <button
                       type="button"
-                      onClick={() => setUploadBanner(null)}
+                      onClick={() => { setUploadBanner(null); setFailedUpload(null); }}
                       className="text-red-700 hover:text-red-950 font-bold px-1"
                     >
                       ✕
@@ -1065,7 +1088,19 @@ export default function PostEditor({
                   <p className="text-[11px] text-stone-600">{uploadBanner.stage || 'Envoi en cours...'}</p>
                 </>
               ) : (
-                <p className="text-[11px] font-medium text-red-700">{uploadBanner.error}</p>
+                <div className="space-y-2">
+                  <p className="text-[11px] font-medium text-red-700">{uploadBanner.error}</p>
+                  {failedUpload && !readOnly && (
+                    <button
+                      type="button"
+                      onClick={retryVideoUpload}
+                      disabled={uploadingMedia}
+                      className="px-3 py-1.5 rounded-xl bg-stone-900 text-amber-200 text-xs font-bold shadow hover:bg-stone-800 disabled:opacity-50"
+                    >
+                      Relancer l'envoi
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           )}
