@@ -5,6 +5,7 @@ import {
   PutObjectCommand,
   GetObjectCommand,
   DeleteObjectCommand,
+  HeadObjectCommand,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { requireRole } from '../middleware/auth.js';
@@ -26,6 +27,8 @@ const DEFAULT_VIDEO_BUCKET = process.env.SUPABASE_VIDEO_BUCKET || 'videos';
 const ALLOWED_SUPABASE_BUCKETS = [DEFAULT_MEDIA_BUCKET, DEFAULT_VIDEO_BUCKET];
 // Statuts pour lesquels un fichier ne doit plus être supprimé
 const LOCKED_STATUSES = ['programme', 'en_cours', 'publie'];
+// Statuts pour lesquels le lien vers une vidéo purgée ne doit pas être retiré
+const PURGE_PROTECTED_STATUSES = ['programme', 'en_cours'];
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VIDEO_MIME_RE = /^video\/[a-z0-9.+-]+$/i;
 const SUPABASE_PUBLIC_RE = /\/storage\/v1\/object\/(?:public|sign|authenticated)\/([^/]+)\/(.+)$/;
@@ -146,6 +149,21 @@ async function ownsTarget(req, rawUrl, target) {
   return Boolean(posts.data?.length || media.data?.length || cache.data?.length);
 }
 
+// Vérifie qu'un objet existe réellement dans R2 (et non seulement dans la base).
+// Retourne true si présent, false si absent. Toute autre erreur (réseau, droits) est relancée.
+async function r2ObjectExists(bucket, key) {
+  const r2 = getR2Client();
+  if (!r2) throw new Error('Cloudflare R2 non configuré sur le serveur.');
+  try {
+    await r2.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+    return true;
+  } catch (err) {
+    const status = err?.$metadata?.httpStatusCode;
+    if (err?.name === 'NotFound' || err?.name === 'NoSuchKey' || status === 404) return false;
+    throw err;
+  }
+}
+
 // Supprime les objets. Chaque ligne indique son bucket ; le bucket détermine le stockage utilisé.
 async function deleteStoredObjects(rows) {
   if (!Array.isArray(rows) || rows.length === 0) return;
@@ -192,6 +210,8 @@ async function deleteStoredObjects(rows) {
 
 // Purge des vidéos d'équipe expirées. Utilise le client service role : la purge n'est pas
 // une action de l'utilisateur, et la RLS ne doit pas l'empêcher de marquer les lignes.
+// Après suppression du fichier, le lien vers la vidéo est retiré des publications concernées,
+// sauf pour les publications programmées ou en cours (elles seront signalées à l'échec de publication).
 async function purgeExpiredCache(ownerId) {
   const db = getSupabaseAdmin();
   const nowIso = new Date().toISOString();
@@ -206,6 +226,25 @@ async function purgeExpiredCache(ownerId) {
   if (!expiredRows || expiredRows.length === 0) return;
 
   await deleteStoredObjects(expiredRows);
+
+  // Chemins purgés, sous les deux formes possibles dans editorial_posts.video_url
+  const purgedRefs = new Set();
+  for (const row of expiredRows) {
+    const path = String(row.storage_path || '');
+    if (!path) continue;
+    purgedRefs.add(path);
+    if (row.bucket_name) purgedRefs.add(`r2://${row.bucket_name}/${path}`);
+  }
+
+  if (purgedRefs.size) {
+    const { error: lErr } = await db
+      .from('editorial_posts')
+      .update({ video_url: null, updated_at: nowIso })
+      .eq('owner_id', ownerId)
+      .in('video_url', [...purgedRefs])
+      .not('status', 'in', `(${PURGE_PROTECTED_STATUSES.join(',')})`);
+    if (lErr) throw new Error(`détachement des publications : ${lErr.message}`);
+  }
 
   const ids = expiredRows.map((r) => r.id);
   const { error: uErr } = await db
@@ -519,6 +558,7 @@ router.delete('/video', WRITE, async (req, res) => {
 });
 
 // POST /api/media/upload : enregistrement d'un média, après vérification de propriété.
+// Pour une vidéo stockée sur R2, l'objet doit exister réellement : sinon rien n'est enregistré.
 // Seules les VIDÉOS sont suivies dans team_media_cache (quota et expiration à 10 jours).
 // Les images restent dans la médiathèque jusqu'à leur suppression par l'utilisateur :
 // elles servent à la publication, une purge les rendrait introuvables.
@@ -555,6 +595,18 @@ router.post('/upload', WRITE, async (req, res) => {
     const target = parseStorageTarget(url, fallbackBucket);
     if (!(await ownsTarget(req, url, target))) {
       return res.status(403).json({ success: false, error: 'Fichier introuvable dans cet espace.' });
+    }
+
+    // Vérification réelle : l'envoi doit avoir abouti sur R2 avant tout enregistrement
+    if (target.provider === 'r2') {
+      const present = await r2ObjectExists(target.bucket, target.path);
+      if (!present) {
+        return res.status(409).json({
+          success: false,
+          code: 'OBJECT_MISSING',
+          error: "Le fichier n'a pas été reçu par le stockage. Relancez l'envoi de la vidéo.",
+        });
+      }
     }
 
     if (postId) {
