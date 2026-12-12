@@ -67,6 +67,16 @@ function notifyIfTermsRequired(res, json) {
   }
 }
 
+// Erreur applicative : porte le message lisible, le code serveur (ex. OBJECT_MISSING) et le statut HTTP
+export class ApiError extends Error {
+  constructor(message, { code = null, status = 0 } = {}) {
+    super(message);
+    this.name = 'ApiError';
+    this.code = code;
+    this.status = status;
+  }
+}
+
 async function request(path, { method = 'GET', body, space, timeoutMs } = {}) {
   // Par défaut, une route est liée à l'espace actif sauf si elle est listée comme sans espace
   const spaceScoped = space ?? !SPACELESS_PREFIXES.some((p) => path.startsWith(p));
@@ -74,7 +84,7 @@ async function request(path, { method = 'GET', body, space, timeoutMs } = {}) {
   // Garde-fou : une écriture dans un espace exige un espace explicite
   const isWrite = method !== 'GET';
   if (spaceScoped && isWrite && !activeSpaceId) {
-    throw new Error("Aucun espace sélectionné. Rechargez la page avant de modifier des données.");
+    throw new ApiError("Aucun espace sélectionné. Rechargez la page avant de modifier des données.");
   }
 
   const { headers } = await authHeaders({ space: spaceScoped });
@@ -94,7 +104,10 @@ async function request(path, { method = 'GET', body, space, timeoutMs } = {}) {
   notifyIfTermsRequired(res, json);
 
   if (!res.ok || json.success === false) {
-    throw new Error(json.error || json.message || `Erreur ${res.status}`);
+    throw new ApiError(json.error || json.message || `Erreur ${res.status}`, {
+      code: json.code ?? null,
+      status: res.status,
+    });
   }
   return json;
 }
@@ -221,7 +234,12 @@ export const api = {
         });
         const json = await res.json().catch(() => ({ success: false, error: 'Réponse invalide du serveur.' }));
         notifyIfTermsRequired(res, json);
-        if (!res.ok || json.success === false) throw new Error(json.error || `Erreur ${res.status}`);
+        if (!res.ok || json.success === false) {
+          throw new ApiError(json.error || `Erreur ${res.status}`, {
+            code: json.code ?? null,
+            status: res.status,
+          });
+        }
         return json;
       });
     },
