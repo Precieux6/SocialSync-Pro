@@ -13,13 +13,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout du dépôt
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
+      - name: Configurer Node.js 22
+        uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
-          cache-dependency-path: socialsync-pro-backend/package-lock.json
 
       - name: Installer ffmpeg
         run: |
@@ -28,7 +28,12 @@ jobs:
 
       - name: Installer les dépendances du backend
         working-directory: socialsync-pro-backend
-        run: npm ci
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          else
+            npm install --no-audit --no-fund
+          fi
 
       - name: Générer les shorts du job
         working-directory: socialsync-pro-backend
