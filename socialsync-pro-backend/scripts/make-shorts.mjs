@@ -1,6 +1,7 @@
 // socialsync-pro-backend/scripts/make-shorts.mjs
 // Traite UN job de découpe (table shorts_jobs), déclenché à la demande depuis l'interface.
-// Gemini choisit deux temps forts, ffmpeg les découpe, puis Gemini relit l'image et rédige les légendes.
+// Gemini choisit deux temps forts, ffmpeg les découpe avec précision, puis Gemini relit
+// l'audio/vidéo du clip découpé pour produire des sous-titres 100 % synchronisés et les légendes.
 // Le call-to-action actif choisi par l'IA est ajouté en fin de chaque légende, texte exact.
 // Une légende n'est jamais tronquée : si elle dépasse la limite de son réseau, la ligne n'est pas créée.
 // Les shorts sont créés en brouillon à valider, sur la semaine de la vidéo (ou la semaine en cours si elle est passée).
@@ -164,6 +165,21 @@ async function generateContentResilient({ contents, config }) {
   throw lastErr;
 }
 
+async function getMediaDuration(filePath) {
+  try {
+    const { stdout } = await run('ffprobe', [
+      '-v', 'error',
+      '-show_entries', 'format=duration',
+      '-of', 'default=noprint_wrappers=1:nokey=1',
+      filePath,
+    ]);
+    const val = Number(String(stdout || '').trim());
+    return Number.isFinite(val) && val > 0 ? val : null;
+  } catch {
+    return null;
+  }
+}
+
 // Horodatage SRT calculé en millisecondes entières (évite les « 60,000 » dus à l'arrondi)
 const ts = (seconds) => {
   const total = Math.max(0, Math.round(seconds * 1000));
@@ -175,33 +191,38 @@ const ts = (seconds) => {
   return `${pad(h)}:${pad(m)}:${pad(s)},${pad(ms, 3)}`;
 };
 
-// Sous-titres du passage, recalés sur son début et bornés à la durée réelle du segment
-function toSrt(seg) {
-  const segStart = Math.max(0, Number(seg.start || 0));
-  const segEnd = Math.max(segStart + 5, Number(seg.end || segStart + 30));
-  const segDuration = segEnd - segStart;
+// Sous-titres générés directement sur le clip découpé (horodatages relatifs à 00:00:00,000)
+function buildClipSrt(subtitles, clipDuration, fallbackHook) {
+  const maxDur = Math.max(2, Number(clipDuration || 30));
 
-  const items = (seg.subtitles || [])
+  const items = (subtitles || [])
     .map((s) => ({
       start: Number(s.start),
       end: Number(s.end),
       text: String(s.text || '').replace(/->/g, ' ').replace(/\r?\n+/g, ' ').trim(),
     }))
-    .filter((s) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.end > s.start && s.text)
+    .filter((s) => (
+      Number.isFinite(s.start)
+      && Number.isFinite(s.end)
+      && s.end > s.start
+      && s.start < maxDur - 0.15
+      && s.text
+    ))
     .sort((a, b) => a.start - b.start);
 
   const normalized = [];
   for (const s of items) {
-    const relStart = Math.max(0, Math.min(segDuration - 0.3, s.start - segStart));
-    const relEnd = Math.max(relStart + 0.4, Math.min(segDuration, s.end - segStart));
-    if (relEnd > relStart) {
-      normalized.push({ start: relStart, end: relEnd, text: s.text });
+    const prevEnd = normalized.length ? normalized[normalized.length - 1].end : 0;
+    const start = Math.max(prevEnd, Math.max(0, s.start));
+    const end = Math.min(maxDur, Math.max(start + 0.35, s.end));
+    if (end - start >= 0.25 && start < maxDur - 0.1) {
+      normalized.push({ start, end, text: s.text });
     }
   }
 
   if (!normalized.length) {
-    const fallbackText = String(seg.hook || 'Extrait vidéo').replace(/\r?\n+/g, ' ').trim();
-    return `1\n${ts(0)} --> ${ts(Math.min(4, segDuration))}\n${fallbackText}\n`;
+    const fallbackText = String(fallbackHook || 'Extrait vidéo').replace(/\r?\n+/g, ' ').trim();
+    return `1\n${ts(0)} --> ${ts(Math.min(4, maxDur))}\n${fallbackText}\n`;
   }
 
   return normalized
@@ -308,7 +329,7 @@ async function prepareVideoForGemini(sourcePath, proxyPath) {
   return proxyPath;
 }
 
-// ---------- Étape 1 : Gemini analyse la vidéo ----------
+// ---------- Étape 1 : Gemini repère les 2 temps forts sur la vidéo longue ----------
 
 const SEGMENTS_SCHEMA = {
   type: Type.OBJECT,
@@ -321,20 +342,8 @@ const SEGMENTS_SCHEMA = {
           start: { type: Type.NUMBER },
           end: { type: Type.NUMBER },
           hook: { type: Type.STRING },
-          subtitles: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                start: { type: Type.NUMBER },
-                end: { type: Type.NUMBER },
-                text: { type: Type.STRING },
-              },
-              required: ['start', 'end', 'text'],
-            },
-          },
         },
-        required: ['start', 'end', 'hook', 'subtitles'],
+        required: ['start', 'end', 'hook'],
       },
     },
   },
@@ -346,17 +355,17 @@ Tu analyses une vidéo d'enseignement en français.
 Choisis exactement 2 passages, de 30 à 60 secondes chacun, les plus forts :
 accroche, révélation, image marquante ou conseil immédiatement applicable.
 
-Règles strictes de découpe et de sous-titrage :
+Règles strictes de découpe :
 1. Chaque passage DOIT commencer juste avant le tout premier mot d'une phrase complète et se terminer juste après la fin complète d'une phrase (jamais au milieu d'un mot ou d'une phrase).
-2. N'inclus aucun appel daté (« vendredi soir », « lettre du jeudi ») ni renvoi à la vidéo complète.
-3. N'invente rien : reprends uniquement ce qui est dit ou montré.
-4. start et end en secondes depuis le début de la vidéo.
-5. hook : une accroche courte et percutante, en français.
-6. subtitles : transcris FIDÈLEMENT et MOT POUR MOT ce qui est dit dans le passage, en blocs courts de 2 à 6 secondes chacun, avec leurs horodatages absolus (start et end en secondes dans la vidéo source) calés sur la voix réelle. Ne résume pas et n'ajoute pas de mots absents de l'audio.
+2. Les 2 passages doivent être distincts (aucun chevauchement).
+3. N'inclus aucun appel daté (« vendredi soir », « lettre du jeudi ») ni renvoi à la vidéo complète.
+4. N'invente rien : reprends uniquement ce qui est dit ou montré.
+5. start et end en secondes depuis le début de la vidéo.
+6. hook : une accroche courte et percutante, en français.
 ${scriptHint ? `Indices du script de référence (passages marqués entre crochets) :\n${scriptHint}` : ''}
 Réponds uniquement en JSON conforme au schéma.`;
 
-async function analyzeWithGemini(localPath, scriptHint) {
+async function analyzeWithGemini(localPath, scriptHint, sourceDuration) {
   let file = await gemini.files.upload({ file: localPath, config: { mimeType: 'video/mp4' } });
   try {
     while (file.state === 'PROCESSING') {
@@ -370,57 +379,153 @@ async function analyzeWithGemini(localPath, scriptHint) {
       config: {
         responseMimeType: 'application/json',
         responseSchema: SEGMENTS_SCHEMA,
-        maxOutputTokens: 4096,
+        maxOutputTokens: 2048,
       },
     });
 
     const data = JSON.parse(res.text);
+    const maxEnd = sourceDuration ? Math.max(10, sourceDuration) : Number.POSITIVE_INFINITY;
     const valid = (data.segments || [])
       .filter((s) => Number.isFinite(Number(s.start)) && Number.isFinite(Number(s.end)))
-      .map((s) => ({
-        ...s,
-        start: Math.max(0, Number(s.start) - 0.15),
-        end: Number(s.end) + 0.25,
-      }))
+      .map((s) => {
+        const start = Math.max(0, Number(s.start) - 0.15);
+        const end = Math.min(maxEnd, Number(s.end) + 0.25);
+        return { ...s, start, end };
+      })
       .filter((s) => s.end - s.start >= 20 && s.end - s.start <= 70)
       .sort((a, b) => a.start - b.start)
       .slice(0, 2);
+
     if (valid.length < 2) throw new Error("Gemini n'a pas proposé deux passages valides");
+    if (valid[1].start < valid[0].end - 1) {
+      throw new Error('Les deux passages proposés par Gemini se chevauchent');
+    }
     return valid;
   } finally {
     await gemini.files.delete({ name: file.name }).catch(() => {});
   }
 }
 
-// ---------- Étape 2 : découpe ffmpeg ----------
+// ---------- Étape 2 : découpe précise du clip brut + transcription exacte du clip ----------
 
 function escapeSrtPath(p) {
   return String(p).replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
 }
 
-async function cutClip(src, seg, outPath, srtPath) {
+// Découpe précise : pré-seek rapide à (start - 3s) puis seek précis après -i (-ss 3s)
+// afin d'éviter le décalage sur keyframe tout en conservant une exécution rapide.
+async function cutRawClip(src, seg, rawOutPath) {
   const startSec = Math.max(0, Number(seg.start || 0));
   const durationSec = Math.max(5, Number(seg.end || startSec + 30) - startSec);
-  fs.writeFileSync(srtPath, toSrt(seg), 'utf8');
-  const escapedSrt = escapeSrtPath(srtPath);
+  const preSeek = Math.max(0, startSec - 3);
+  const fineSeek = startSec - preSeek;
 
+  const args = ['-y'];
+  if (preSeek > 0) {
+    args.push('-ss', preSeek.toFixed(3));
+  }
+  args.push(
+    '-i', src,
+    '-ss', fineSeek.toFixed(3),
+    '-t', durationSec.toFixed(3),
+    '-vf', 'crop=ih*9/16:ih,scale=1080:1920',
+    '-c:v', 'libx264',
+    '-preset', 'veryfast',
+    '-crf', '21',
+    '-c:a', 'aac',
+    '-b:a', '128k',
+    '-avoid_negative_ts', 'make_zero',
+    '-movflags', '+faststart',
+    rawOutPath,
+  );
+
+  await run('ffmpeg', args);
+
+  if (!fs.existsSync(rawOutPath) || fs.statSync(rawOutPath).size === 0) {
+    throw new Error(`Le clip brut généré est vide ou absent : ${path.basename(rawOutPath)}`);
+  }
+}
+
+const CLIP_SUBTITLES_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    subtitles: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          start: { type: Type.NUMBER },
+          end: { type: Type.NUMBER },
+          text: { type: Type.STRING },
+        },
+        required: ['start', 'end', 'text'],
+      },
+    },
+  },
+  required: ['subtitles'],
+};
+
+const CLIP_TRANSCRIBE_PROMPT = `
+Tu transcris l'audio d'un short vidéo en français (durée totale : environ 30 à 60 secondes) pour générer ses sous-titres incrustés.
+
+Règles absolues :
+1. Transcris UNIQUEMENT et MOT POUR MOT ce qui est réellement prononcé dans l'audio de ce fichier vidéo, du début (0.0s) à la fin.
+2. Découpe en blocs courts et lisibles de 2 à 5 secondes (maximum 10 à 14 mots par bloc).
+3. start et end sont exprimés en secondes depuis le tout début de CE clip (0.0 = première image du short).
+4. Les intervalles [start, end] doivent être strictement croissants (start < end), sans chevauchement, et calés sur la voix réelle.
+5. N'invente aucun mot, ne résume pas, ne reformule pas et ne reprends rien qui ne soit pas audible dans ce clip.
+6. N'utilise jamais le guillemet droit (") : utilise « et ».
+Réponds uniquement en JSON conforme au schéma.`;
+
+async function transcribeClipWithGemini(rawClipPath, clipDuration, scriptHint) {
+  let file = await gemini.files.upload({ file: rawClipPath, config: { mimeType: 'video/mp4' } });
+  try {
+    while (file.state === 'PROCESSING') {
+      await sleep(3000);
+      file = await gemini.files.get({ name: file.name });
+    }
+    if (file.state !== 'ACTIVE') throw new Error(`fichier clip Gemini ${file.state}`);
+
+    const prompt = scriptHint
+      ? `${CLIP_TRANSCRIBE_PROMPT}\n\nContexte orthographique éventuel (ne recopie que ce qui est réellement dit dans ce clip) :\n${scriptHint.slice(0, 4000)}`
+      : CLIP_TRANSCRIBE_PROMPT;
+
+    const res = await generateContentResilient({
+      contents: createUserContent([createPartFromUri(file.uri, file.mimeType), prompt]),
+      config: {
+        responseMimeType: 'application/json',
+        responseSchema: CLIP_SUBTITLES_SCHEMA,
+        maxOutputTokens: 4096,
+      },
+    });
+
+    const data = JSON.parse(res.text);
+    const subtitles = Array.isArray(data.subtitles) ? data.subtitles : [];
+    if (!subtitles.length) {
+      throw new Error(`Aucun sous-titre extrait pour le clip (${clipDuration.toFixed(1)}s)`);
+    }
+    return subtitles;
+  } finally {
+    await gemini.files.delete({ name: file.name }).catch(() => {});
+  }
+}
+
+async function burnSubtitles(rawClipPath, srtPath, finalOutPath) {
+  const escapedSrt = escapeSrtPath(srtPath);
   await run('ffmpeg', [
     '-y',
-    '-ss', String(startSec),
-    '-i', src,
-    '-t', String(durationSec),
-    '-vf', `crop=ih*9/16:ih,scale=1080:1920,subtitles='${escapedSrt}':force_style='FontSize=16,Alignment=2'`,
+    '-i', rawClipPath,
+    '-vf', `subtitles='${escapedSrt}':force_style='FontSize=16,Alignment=2,MarginV=36'`,
     '-c:v', 'libx264',
     '-preset', 'veryfast',
     '-crf', '23',
-    '-c:a', 'aac',
-    '-b:a', '128k',
+    '-c:a', 'copy',
     '-movflags', '+faststart',
-    outPath,
+    finalOutPath,
   ]);
 
-  if (!fs.existsSync(outPath) || fs.statSync(outPath).size === 0) {
-    throw new Error(`Le clip généré est vide ou absent : ${path.basename(outPath)}`);
+  if (!fs.existsSync(finalOutPath) || fs.statSync(finalOutPath).size === 0) {
+    throw new Error(`Le clip sous-titré final est vide ou absent : ${path.basename(finalOutPath)}`);
   }
 }
 
@@ -613,19 +718,39 @@ async function processLongPost(post, reference, ctas) {
     const obj = await r2.send(new GetObjectCommand({ Bucket: m[1], Key: m[2] }));
     await pipeline(obj.Body, fs.createWriteStream(src));
 
+    const sourceDuration = await getMediaDuration(src);
+    const scriptHint = clip(post.script, MAX_SCRIPT_CHARS);
     const videoForGemini = await prepareVideoForGemini(src, geminiProxy);
-    const segments = await analyzeWithGemini(videoForGemini, clip(post.script, MAX_SCRIPT_CHARS));
+    const segments = await analyzeWithGemini(videoForGemini, scriptHint, sourceDuration);
     const now = new Date().toISOString();
 
     for (let i = 0; i < SLOTS.length; i++) {
       const seg = segments[i];
-      const duration = Math.max(5, Number(seg.end || 0) - Number(seg.start || 0));
-      const outPath = path.join(dir, `${SLOTS[i].name}.mp4`);
-      const srtPath = path.join(dir, `${SLOTS[i].name}.srt`);
+      const slotName = SLOTS[i].name;
+      const rawPath = path.join(dir, `${slotName}-raw.mp4`);
+      const outPath = path.join(dir, `${slotName}.mp4`);
+      const srtPath = path.join(dir, `${slotName}.srt`);
 
-      await cutClip(src, seg, outPath, srtPath);
-      const frameB64 = await middleFrame(outPath, duration, path.join(dir, `${SLOTS[i].name}.jpg`));
-      const transcript = (seg.subtitles || []).map((s) => s.text).join(' ');
+      // 1. Découpe précise du clip brut sans sous-titres
+      await cutRawClip(src, seg, rawPath);
+      const actualDuration = (await getMediaDuration(rawPath))
+        || Math.max(5, Number(seg.end || 0) - Number(seg.start || 0));
+
+      // 2. Transcription directe du clip découpé (horodatages relatifs à 00:00 du short)
+      const clipSubtitles = await transcribeClipWithGemini(rawPath, actualDuration, scriptHint);
+      const srtContent = buildClipSrt(clipSubtitles, actualDuration, seg.hook);
+      fs.writeFileSync(srtPath, srtContent, 'utf8');
+
+      console.log(
+        `[${slotName}] cut ${Number(seg.start).toFixed(2)}s -> ${Number(seg.end).toFixed(2)}s `
+        + `(durée réelle ${actualDuration.toFixed(2)}s, ${clipSubtitles.length} blocs sous-titres)`
+      );
+
+      // 3. Incrustation des sous-titres recalés sur le clip final
+      await burnSubtitles(rawPath, srtPath, outPath);
+
+      const frameB64 = await middleFrame(outPath, actualDuration, path.join(dir, `${slotName}.jpg`));
+      const transcript = clipSubtitles.map((s) => String(s.text || '').trim()).filter(Boolean).join(' ');
 
       const { coverOk, note, ctaId, captions } = await writeCaptions({
         reference, hook: seg.hook, transcript, frameB64, ctas,
