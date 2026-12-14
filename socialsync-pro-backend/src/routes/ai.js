@@ -6,6 +6,7 @@ import { decryptSecret } from '../utils/crypto.js';
 import { requireRole } from '../middleware/auth.js';
 import { endOfWeek, isWeekStart } from '../services/calendarBlocks.js';
 import { runContentAutomation, runWeekStep } from '../services/contentPlanner.js';
+import { looksComplete } from '../services/textGuards.js';
 
 const router = express.Router();
 const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
@@ -14,7 +15,7 @@ const WRITE_ROLES = ['Propriétaire', 'Éditeur', 'Community Manager'];
 // Plan Hobby : 60 s maximum par fonction
 const MANUAL_BUDGET_MS = 45_000;
 const WEEK_STEP_BUDGET_MS = 40_000;
-// Une légende complète tient largement dans 4 096 tokens. L'ancienne valeur (1 024) coupait les réponses.
+// Une légende complète tient largement dans 4 096 tokens
 const MANUAL_CAPTION_MAX_TOKENS = 4096;
 
 const SYSTEM_PROMPT = `
@@ -27,12 +28,11 @@ Respectez scrupuleusement ces règles :
 
 const CAPTION_RULES = `
 FORMAT DE LA LÉGENDE : corps de 500 à 600 caractères, emojis et sauts de ligne.
-Terminez par une phrase complète. Ne coupez jamais un mot.
+Terminez par une phrase complète, avec sa ponctuation finale ou un emoji. Ne coupez jamais un mot.
 `;
 
 // Limite par utilisateur. Une semaine à rédiger demande plusieurs étapes successives.
-// Partagée entre instances via Upstash. Le suivi de rédaction (/status) n'est pas compté :
-// l'interface l'interroge toutes les 3 secondes pendant une rédaction.
+// Le suivi de rédaction (/status) n'est pas compté.
 const aiLimiter = createLimiter({
   name: 'ai',
   limit: 300,
@@ -48,8 +48,8 @@ router.use((req, res, next) => {
 // Nettoie une saisie utilisateur avant de l'insérer dans un prompt
 const clean = (value, max) => String(value ?? '').replace(/[\r\n"]+/g, ' ').trim().slice(0, max);
 
-// Texte d'une réponse, uniquement si Claude a terminé sa phrase.
-// Une réponse coupée par la limite de tokens est refusée : elle ne doit jamais être enregistrée.
+// Texte d'une réponse, uniquement si Claude a terminé ET si le texte est complet.
+// Une réponse coupée est refusée : elle ne doit jamais être enregistrée ni affichée.
 function completeTextOf(response) {
   if (response.stop_reason !== 'end_turn') {
     const err = new Error(`réponse incomplète (stop_reason=${response.stop_reason})`);
@@ -64,6 +64,11 @@ function completeTextOf(response) {
   if (!text) {
     const err = new Error('réponse vide');
     err.empty = true;
+    throw err;
+  }
+  if (!looksComplete(text)) {
+    const err = new Error('texte coupé (fin de phrase absente)');
+    err.truncated = true;
     throw err;
   }
   return text;
@@ -155,8 +160,6 @@ router.post('/generate-prompt', (req, res) => {
 });
 
 // GET /api/ai/status?weekStart=AAAA-MM-JJ : progression de la rédaction d'une semaine.
-// Lecture seule, aucun appel à Anthropic. Renvoie aussi la publication en cours, la durée moyenne
-// et une estimation du temps restant (calculée à partir des publications déjà rédigées).
 router.get('/status', requireRole(...WRITE_ROLES), async (req, res) => {
   const weekStart = String(req.query?.weekStart || '');
   if (!isWeekStart(weekStart)) {
@@ -186,7 +189,6 @@ router.get('/status', requireRole(...WRITE_ROLES), async (req, res) => {
       .rpc('ai_week_progress', { p_owner: req.ownerId, p_week: weekStart });
     if (pErr) throw new Error(pErr.message);
 
-    // Publications de la semaine (réseau principal) : base du temps moyen et de la publication en cours
     const { data: weekRows, error: wErr } = await req.db
       .from('editorial_posts')
       .select('id, post_date, format, status, caption, ai_generated_at, gen_error, gen_error_at, gen_duration_ms, updated_at')
@@ -221,11 +223,9 @@ router.get('/status', requireRole(...WRITE_ROLES), async (req, res) => {
     const inProgress = Boolean(theme?.gen_requested_at)
       && (!theme.gen_done_at || new Date(theme.gen_done_at) < new Date(theme.gen_requested_at));
 
-    // Temps restant estimé : moyenne des publications déjà rédigées × restant. Null tant qu'il n'y a pas de mesure.
     const avgMs = averageDuration(rows.filter(isReady));
     const etaMs = avgMs !== null && remaining > 0 ? avgMs * remaining : null;
 
-    // Dernière publication rédigée (contenu le plus récent) : pour l'affichage « dernier rédigé »
     const lastDone = rows
       .filter(isReady)
       .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))[0];
@@ -298,7 +298,6 @@ router.post('/check-key', requireRole(...WRITE_ROLES), async (req, res) => {
 });
 
 // POST /api/ai/generate-week : une étape de rédaction pour la semaine commençant le lundi weekStart.
-// Renvoie la publication traitée (current), sa durée (durationMs) et les échecs de l'étape (failed).
 router.post('/generate-week', requireRole(...WRITE_ROLES), async (req, res) => {
   const weekStart = String(req.body?.weekStart || '');
   if (!isWeekStart(weekStart)) {
