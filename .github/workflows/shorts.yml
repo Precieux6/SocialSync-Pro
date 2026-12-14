@@ -18,6 +18,13 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: npm
+          cache-dependency-path: socialsync-pro-backend/package-lock.json
+
+      - name: Installer ffmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
 
       - name: Installer les dépendances du backend
         working-directory: socialsync-pro-backend
@@ -33,7 +40,6 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           CLAUDE_MODEL: ${{ secrets.CLAUDE_MODEL }}
           SHORT_PUBLISH_TIME: '18:00'
-          # Identifiants R2 dédiés aux shorts (secrets CF_R2_*), passés sous les noms attendus par le script
           R2_ENDPOINT: ${{ secrets.CF_R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.CF_R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.CF_R2_SECRET_ACCESS_KEY }}
