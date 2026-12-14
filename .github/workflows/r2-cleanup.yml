@@ -4,7 +4,45 @@ on:
   workflow_dispatch:
     inputs:
       prefix:
+        description: 'Sous-chemin dans R2_CLIPS_BUCKET (ex: shorts/name: r2-cleanup
+
+on:
+  workflow_dispatch:
+    inputs:
+      prefix:
         description: 'Sous-chemin dans R2_CLIPS_BUCKET (ex: shorts/ ou shorts/UUID_OWNER/)'
+        required: true
+        default: 'shorts/'
+        type: string
+      mode:
+        description: 'list pour vérifier, delete pour supprimer'
+        required: true
+        default: 'list'
+        type: string
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Installer AWS CLI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y awscli
+
+      - name: Lister ou supprimer sur Cloudflare R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.CF_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CF_R2_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          R2_ENDPOINT: ${{ secrets.CF_R2_ENDPOINT }}
+          R2_CLIPS_BUCKET: ${{ secrets.R2_CLIPS_BUCKET }}
+        run: |
+          TARGET="s3://${R2_CLIPS_BUCKET}/${{ inputs.prefix }}"
+          if [ "${{ inputs.mode }}" = "delete" ]; then
+            aws s3 rm "$TARGET" --recursive --endpoint-url "$R2_ENDPOINT"
+          else
+            aws s3 ls "$TARGET" --recursive --endpoint-url "$R2_ENDPOINT"
+          fi ou shorts/UUID_OWNER/)'
         required: true
         default: 'shorts/'
         type: string
