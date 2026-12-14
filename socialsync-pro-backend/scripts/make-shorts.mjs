@@ -43,6 +43,10 @@ const MAX_REF_CHARS = 20000;
 const MAX_SCRIPT_CHARS = 30000;
 const CTA_MAX_COUNT = 20;
 
+// Limite Gemini : 2 Gio (2 147 483 648 octets). On compresse au-delà de 1.8 Gio pour garder une marge.
+const GEMINI_MAX_BYTES = 2147483648;
+const GEMINI_PROXY_THRESHOLD_BYTES = Math.floor(1.8 * 1024 * 1024 * 1024);
+
 // Limites de légende par réseau (le call-to-action compte dans la limite)
 const CAPTION_LIMITS = { instagram: 2200, facebook: 2200, tiktok: 2200, youtube: 5000 };
 
@@ -92,6 +96,10 @@ const costs = { geminiCalls: 0, claudeCalls: 0 };
 // ---------- Utilitaires ----------
 
 const clip = (value, max) => Array.from(String(value ?? '').trim()).slice(0, max).join('');
+
+function formatBytes(bytes) {
+  return `${(bytes / (1024 * 1024)).toFixed(1)} Mo`;
+}
 
 function parseJson(text) {
   const cleaned = String(text).replace(/```json|```/g, '').trim();
@@ -190,6 +198,40 @@ function composeShortCaption(body, cta, max) {
   const length = Array.from(full).length;
   if (length > max) return { error: `légende trop longue (${length} caractères, ${max} maximum)` };
   return { caption: full };
+}
+
+// ---------- Préparation vidéo pour Gemini (évite l'erreur 413 > 2 Gio) ----------
+
+async function prepareVideoForGemini(sourcePath, proxyPath) {
+  const { size } = fs.statSync(sourcePath);
+  if (size <= GEMINI_PROXY_THRESHOLD_BYTES && size < GEMINI_MAX_BYTES) {
+    return sourcePath;
+  }
+
+  console.log(
+    `Vidéo source volumineuse (${formatBytes(size)}) : création d'une version allégée pour Gemini...`
+  );
+  await run('ffmpeg', [
+    '-y',
+    '-i', sourcePath,
+    '-vf', 'scale=-2:480',
+    '-c:v', 'libx264',
+    '-crf', '28',
+    '-preset', 'veryfast',
+    '-c:a', 'aac',
+    '-b:a', '96k',
+    '-movflags', '+faststart',
+    proxyPath,
+  ]);
+
+  const proxySize = fs.statSync(proxyPath).size;
+  console.log(`Version allégée prête : ${formatBytes(proxySize)}.`);
+  if (proxySize >= GEMINI_MAX_BYTES) {
+    throw new Error(
+      `Même après compression (${formatBytes(proxySize)}), la vidéo dépasse la limite Gemini de 2 Gio.`
+    );
+  }
+  return proxyPath;
 }
 
 // ---------- Étape 1 : Gemini analyse la vidéo ----------
@@ -415,6 +457,7 @@ async function processLongPost(post, apiKey, reference, ctas) {
   const weekStart = targetWeekStart(post.post_date);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shorts-'));
   const src = path.join(dir, 'source.mp4');
+  const geminiProxy = path.join(dir, 'gemini-proxy.mp4');
   const counts = { cree: 0, remplace: 0, deja: 0, conflit: 0, tropLong: 0 };
 
   try {
@@ -424,7 +467,8 @@ async function processLongPost(post, apiKey, reference, ctas) {
     const obj = await r2.send(new GetObjectCommand({ Bucket: m[1], Key: m[2] }));
     await pipeline(obj.Body, fs.createWriteStream(src));
 
-    const segments = await analyzeWithGemini(src, clip(post.script, MAX_SCRIPT_CHARS));
+    const videoForGemini = await prepareVideoForGemini(src, geminiProxy);
+    const segments = await analyzeWithGemini(videoForGemini, clip(post.script, MAX_SCRIPT_CHARS));
     const now = new Date().toISOString();
 
     for (let i = 0; i < SLOTS.length; i++) {
