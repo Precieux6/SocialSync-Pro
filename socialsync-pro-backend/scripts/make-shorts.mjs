@@ -316,7 +316,12 @@ async function cutClip(src, seg, outPath, srtPath) {
 }
 
 async function middleFrame(clipPath, duration, outPath) {
-  await run('ffmpeg', ['-y', '-ss', String(duration / 2), '-i', clipPath, '-frames:v', '1', '-q:v', '4', outPath]);
+  const safeSeek = Math.max(0.2, Math.min(Number(duration || 1) / 2, Math.max(0.2, Number(duration || 1) - 0.5)));
+  try {
+    await run('ffmpeg', ['-y', '-i', clipPath, '-ss', String(safeSeek), '-frames:v', '1', '-q:v', '4', outPath]);
+  } catch {
+    await run('ffmpeg', ['-y', '-i', clipPath, '-frames:v', '1', '-q:v', '4', outPath]);
+  }
   return fs.readFileSync(outPath).toString('base64');
 }
 
