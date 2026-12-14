@@ -13,7 +13,12 @@ import { execFile } from 'child_process';
 import { promisify } from 'util';
 import { pipeline } from 'stream/promises';
 import { createClient } from '@supabase/supabase-js';
-import { GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import {
+  GetObjectCommand,
+  HeadObjectCommand,
+  PutObjectCommand,
+  S3Client,
+} from '@aws-sdk/client-s3';
 import { GoogleGenAI, Type, createPartFromUri, createUserContent } from '@google/genai';
 import {
   addDays,
@@ -521,7 +526,7 @@ async function writeCaptions({ reference, hook, transcript, frameB64, ctas }) {
   };
 }
 
-// ---------- Étape 4 : envoi du clip dans le bucket public ----------
+// ---------- Étape 4 : envoi du clip dans le bucket public + vérification R2 ----------
 
 async function uploadClip(ownerId, localPath) {
   const key = `shorts/${ownerId}/${crypto.randomUUID()}.mp4`;
@@ -529,14 +534,24 @@ async function uploadClip(ownerId, localPath) {
   if (!fileBuffer.length) {
     throw new Error('Fichier clip vide avant envoi vers Cloudflare R2.');
   }
+
   await r2.send(new PutObjectCommand({
     Bucket: process.env.R2_CLIPS_BUCKET,
     Key: key,
     Body: fileBuffer,
     ContentType: 'video/mp4',
   }));
+
+  // Vérification immédiate que le fichier existe bien dans R2_CLIPS_BUCKET
+  await r2.send(new HeadObjectCommand({
+    Bucket: process.env.R2_CLIPS_BUCKET,
+    Key: key,
+  }));
+
   const base = String(process.env.R2_PUBLIC_BASE || '').replace(/\/+$/, '');
-  return `${base}/${key}`;
+  const publicUrl = `${base}/${key}`;
+  console.log(`Clip envoyé et vérifié sur Cloudflare R2 : ${publicUrl} (${formatBytes(fileBuffer.length)})`);
+  return publicUrl;
 }
 
 // ---------- Étape 5 : enregistrement sans écraser un contenu rédigé ----------
