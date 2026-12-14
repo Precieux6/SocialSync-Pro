@@ -16,6 +16,7 @@ import {
   resetGeneratedPosts,
   resetGeneratedWeek,
 } from '../services/regeneration.js';
+import { startShortsJob } from '../services/shortsJobs.js';
 import { FORMATS } from '../config/formats.js';
 
 const router = express.Router();
@@ -32,6 +33,7 @@ const PLATFORMS = ['instagram', 'facebook', 'youtube', 'tiktok'];
 const GH_API = 'https://api.github.com';
 const PUBLISH_WORKFLOW = process.env.GITHUB_PUBLISH_WORKFLOW || 'publish-now.yml';
 const PUBLISH_REF = process.env.GITHUB_SHORTS_REF || 'main';
+const LONG_FORMAT = 'Vidéo long format';
 
 const THEME_EDITORS = requireRole('Propriétaire', 'Éditeur', 'Community Manager');
 // Rôles qui peuvent modifier le contenu (ensureRange écrit en base)
@@ -145,7 +147,6 @@ async function countValidatedOnDay(req, date) {
 }
 
 // Déclenche le workflow de publication immédiate pour un post précis.
-// Le workflow est indépendant de socialsync-jobs.yml : il n'attend pas la rédaction des semaines.
 async function dispatchPublishNow(postId) {
   const repo = process.env.GITHUB_REPO;
   const token = process.env.GITHUB_DISPATCH_TOKEN;
@@ -534,7 +535,28 @@ router.put('/posts/:id', async (req, res) => {
       post = (await loadPost(req, req.params.id)) || data;
     }
 
-    res.json({ success: true, post, generation });
+    // Découpe automatique en shorts : dès qu'une vidéo R2 est liée à une « Vidéo long format ».
+    // Le lien est enregistré en base avant le déclenchement, donc le workflow trouve bien la vidéo.
+    let shorts = null;
+    const videoLinked = 'video_url' in patch
+      && Boolean(patch.video_url)
+      && patch.video_url !== current.video_url
+      && String(patch.video_url).startsWith('r2://');
+    if (videoLinked && post.format === LONG_FORMAT) {
+      try {
+        shorts = await startShortsJob({
+          db: req.db,
+          ownerId: req.ownerId,
+          postId: post.id,
+          requestedBy: req.user.id,
+        });
+      } catch (err) {
+        console.error('shorts auto :', err.message);
+        shorts = { started: false, code: 'ERROR', error: err.message };
+      }
+    }
+
+    res.json({ success: true, post, generation, shorts });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -643,10 +665,7 @@ router.post('/posts/:id/schedule', async (req, res) => {
   }
 });
 
-// Publication immédiate : le post est passé en file (programme, scheduled_at = maintenant)
-// puis le workflow publish-now.yml est déclenché pour ce seul post.
-// Une publication en échec peut être relancée : le compteur de tentatives est alors remis à zéro.
-// Si le déclenchement échoue, le post reste en file : le cron socialsync-jobs le reprendra.
+// Publication immédiate : le post est passé en file puis le workflow publish-now.yml est déclenché pour ce seul post.
 router.post('/posts/:id/publish-now', async (req, res) => {
   if (!UUID_RE.test(req.params.id)) return res.status(400).json({ success: false, error: 'Identifiant invalide.' });
 
