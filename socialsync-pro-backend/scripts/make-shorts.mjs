@@ -36,6 +36,7 @@ const NETWORKS = ['instagram', 'facebook', 'tiktok', 'youtube'];
 const SLOTS = [{ name: 'temps_fort_1', offset: 2 }, { name: 'temps_fort_2', offset: 5 }];
 const SHORT_PUBLISH_TIME = process.env.SHORT_PUBLISH_TIME || '18:00';
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || 'gemini-2.5-flash-lite';
 const MAX_REF_CHARS = 20000;
 const MAX_SCRIPT_CHARS = 30000;
 const CTA_MAX_COUNT = 20;
@@ -109,6 +110,53 @@ function formatErrorMessage(err) {
   );
   const summary = usefulLines.length ? usefulLines.slice(-4).join(' | ') : raw.slice(-450);
   return summary.slice(0, 500);
+}
+
+function isTransientGeminiError(err) {
+  const msg = String(err?.message || err || '');
+  return (
+    msg.includes('503')
+    || msg.includes('UNAVAILABLE')
+    || msg.includes('429')
+    || msg.includes('RESOURCE_EXHAUSTED')
+    || msg.toLowerCase().includes('high demand')
+    || msg.toLowerCase().includes('temporarily unavailable')
+  );
+}
+
+async function generateContentResilient({ contents, config }) {
+  const models = Array.from(new Set([GEMINI_MODEL, GEMINI_FALLBACK_MODEL].filter(Boolean)));
+  const delaysMs = [3000, 6000, 12000, 24000, 30000];
+  let lastErr;
+
+  for (let mIdx = 0; mIdx < models.length; mIdx++) {
+    const model = models[mIdx];
+    for (let attempt = 0; attempt <= delaysMs.length; attempt++) {
+      costs.geminiCalls += 1;
+      try {
+        return await gemini.models.generateContent({
+          model,
+          contents,
+          config,
+        });
+      } catch (err) {
+        lastErr = err;
+        if (!isTransientGeminiError(err) || attempt === delaysMs.length) {
+          break;
+        }
+        const wait = delaysMs[attempt];
+        console.warn(
+          `Gemini (${model}) indisponible (tentative ${attempt + 1}/${delaysMs.length}), nouvelle tentative dans ${Math.round(wait / 1000)}s...`
+        );
+        await sleep(wait);
+      }
+    }
+    if (mIdx < models.length - 1) {
+      console.warn(`Bascule vers le modèle Gemini de repli : ${models[mIdx + 1]}...`);
+    }
+  }
+
+  throw lastErr;
 }
 
 // Horodatage SRT calculé en millisecondes entières (évite les « 60,000 » dus à l'arrondi)
@@ -305,9 +353,7 @@ async function analyzeWithGemini(localPath, scriptHint) {
     }
     if (file.state !== 'ACTIVE') throw new Error(`fichier Gemini ${file.state}`);
 
-    costs.geminiCalls += 1;
-    const res = await gemini.models.generateContent({
-      model: GEMINI_MODEL,
+    const res = await generateContentResilient({
       contents: createUserContent([createPartFromUri(file.uri, file.mimeType), gemPrompt(scriptHint)]),
       config: {
         responseMimeType: 'application/json',
@@ -432,9 +478,7 @@ async function writeCaptions({ reference, hook, transcript, frameB64, ctas }) {
   }
   parts.push(JSON.stringify(payload));
 
-  costs.geminiCalls += 1;
-  const response = await gemini.models.generateContent({
-    model: GEMINI_MODEL,
+  const response = await generateContentResilient({
     contents: createUserContent(parts),
     config: {
       systemInstruction: systemParts.join('\n\n'),
