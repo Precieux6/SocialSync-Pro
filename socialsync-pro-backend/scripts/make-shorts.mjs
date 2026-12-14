@@ -170,8 +170,13 @@ const ts = (seconds) => {
   return `${pad(h)}:${pad(m)}:${pad(s)},${pad(ms, 3)}`;
 };
 
-function normalizeSubtitles(seg) {
-  const rawSubs = (seg.subtitles || [])
+// Sous-titres du passage, recalés sur son début et bornés à la durée réelle du segment
+function toSrt(seg) {
+  const segStart = Math.max(0, Number(seg.start || 0));
+  const segEnd = Math.max(segStart + 5, Number(seg.end || segStart + 30));
+  const segDuration = segEnd - segStart;
+
+  const items = (seg.subtitles || [])
     .map((s) => ({
       start: Number(s.start),
       end: Number(s.end),
@@ -180,55 +185,27 @@ function normalizeSubtitles(seg) {
     .filter((s) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.end > s.start && s.text)
     .sort((a, b) => a.start - b.start);
 
-  let start = Math.max(0, Number(seg.start || 0));
-  let end = Math.max(start + 20, Number(seg.end || start + 40));
-
-  if (rawSubs.length) {
-    const firstStart = Math.max(0, rawSubs[0].start - 0.15);
-    const lastEnd = Math.max(firstStart + 20, rawSubs[rawSubs.length - 1].end + 0.25);
-    if (Math.abs(firstStart - start) <= 8) start = firstStart;
-    if (Math.abs(lastEnd - end) <= 8) end = lastEnd;
+  const normalized = [];
+  for (const s of items) {
+    const relStart = Math.max(0, Math.min(segDuration - 0.3, s.start - segStart));
+    const relEnd = Math.max(relStart + 0.4, Math.min(segDuration, s.end - segStart));
+    if (relEnd > relStart) {
+      normalized.push({ start: relStart, end: relEnd, text: s.text });
+    }
   }
 
-  if (end - start > 70) {
-    end = start + 60;
+  if (!normalized.length) {
+    const fallbackText = String(seg.hook || 'Extrait vidéo').replace(/\r?\n+/g, ' ').trim();
+    return `1\n${ts(0)} --> ${ts(Math.min(4, segDuration))}\n${fallbackText}\n`;
   }
 
-  const clippedSubs = rawSubs
-    .filter((s) => s.end > start && s.start < end)
-    .map((s, idx, arr) => {
-      const clampedStart = Math.max(start, s.start);
-      const nextStart = idx < arr.length - 1 ? Math.min(s.end, Math.max(clampedStart + 0.4, arr[idx + 1].start - 0.05)) : s.end;
-      const clampedEnd = Math.max(clampedStart + 0.4, Math.min(end, nextStart));
-      return {
-        start: clampedStart,
-        end: clampedEnd,
-        text: s.text,
-      };
-    });
-
-  return { start, end, subtitles: clippedSubs };
-}
-
-// Sous-titres du passage, recalés sur son début réel
-function toSrt(segStart, subtitles) {
-  if (!subtitles || !subtitles.length) {
-    const fallbackText = 'Extrait vidéo';
-    return `1\n${ts(0)} --> ${ts(4)}\n${fallbackText}\n`;
-  }
-
-  return subtitles
-    .map((s, i) => {
-      const from = Math.max(0, s.start - segStart);
-      const to = Math.max(from + 0.4, s.end - segStart);
-      return `${i + 1}\n${ts(from)} --> ${ts(to)}\n${s.text}\n`;
-    })
+  return normalized
+    .map((s, i) => `${i + 1}\n${ts(s.start)} --> ${ts(s.end)}\n${s.text}\n`)
     .join('\n');
 }
 
 // ---------- Job : claim, avancement, fin ----------
 
-// Passe le job de « queued » à « running », une seule fois. Retourne null si déjà pris ou terminé.
 async function claimJob() {
   const { data: job, error } = await db
     .from('shorts_jobs')
@@ -283,8 +260,6 @@ function pickCta(ctas, ctaId) {
   return ctas.find((c) => c.id === ctaId) || ctas[0];
 }
 
-// Légende finale : corps + call-to-action, texte exact. Jamais tronquée.
-// Retourne { error } si elle dépasse la limite du réseau, pour que la ligne ne soit pas créée.
 function composeShortCaption(body, cta, max) {
   const text = String(body ?? '').trim();
   if (!text) return { error: 'légende vide' };
@@ -365,19 +340,19 @@ const gemPrompt = (scriptHint) => `
 Tu analyses une vidéo d'enseignement en français.
 Choisis exactement 2 passages, de 30 à 60 secondes chacun, les plus forts :
 accroche, révélation, image marquante ou conseil immédiatement applicable.
+
 Règles strictes de découpe et de sous-titrage :
-- Chaque passage doit commencer exactement au début d'une phrase complète et se terminer exactement après la fin d'une phrase complète (ponctuation finale). Ne coupe jamais au milieu d'une phrase.
-- N'inclus aucun appel daté (« vendredi soir », « lettre du jeudi ») ni renvoi à la vidéo complète.
-- N'invente rien : reprends uniquement ce qui est dit ou montré.
-- start et end en secondes exactes depuis le début de la vidéo.
-- hook : une accroche courte, en français.
-- subtitles : segments courts et fidèles à l'audio réel du passage, avec leurs horodatages absolus en secondes (start et end) alignés sur la parole réelle.
+1. Chaque passage DOIT commencer juste avant le tout premier mot d'une phrase complète et se terminer juste après la fin complète d'une phrase (jamais au milieu d'un mot ou d'une phrase).
+2. N'inclus aucun appel daté (« vendredi soir », « lettre du jeudi ») ni renvoi à la vidéo complète.
+3. N'invente rien : reprends uniquement ce qui est dit ou montré.
+4. start et end en secondes depuis le début de la vidéo.
+5. hook : une accroche courte et percutante, en français.
+6. subtitles : transcris FIDÈLEMENT et MOT POUR MOT ce qui est dit dans le passage, en blocs courts de 2 à 6 secondes chacun, avec leurs horodatages absolus (start et end en secondes dans la vidéo source) calés sur la voix réelle. Ne résume pas et n'ajoute pas de mots absents de l'audio.
 ${scriptHint ? `Indices du script de référence (passages marqués entre crochets) :\n${scriptHint}` : ''}
 Réponds uniquement en JSON conforme au schéma.`;
 
 async function analyzeWithGemini(localPath, scriptHint) {
   let file = await gemini.files.upload({ file: localPath, config: { mimeType: 'video/mp4' } });
-  costs.geminiCalls += 1;
   try {
     while (file.state === 'PROCESSING') {
       await sleep(5000);
@@ -396,15 +371,12 @@ async function analyzeWithGemini(localPath, scriptHint) {
 
     const data = JSON.parse(res.text);
     const valid = (data.segments || [])
-      .map((s) => {
-        const norm = normalizeSubtitles(s);
-        return {
-          ...s,
-          start: norm.start,
-          end: norm.end,
-          subtitles: norm.subtitles,
-        };
-      })
+      .filter((s) => Number.isFinite(Number(s.start)) && Number.isFinite(Number(s.end)))
+      .map((s) => ({
+        ...s,
+        start: Math.max(0, Number(s.start) - 0.15),
+        end: Number(s.end) + 0.25,
+      }))
       .filter((s) => s.end - s.start >= 20 && s.end - s.start <= 70)
       .sort((a, b) => a.start - b.start)
       .slice(0, 2);
@@ -424,13 +396,13 @@ function escapeSrtPath(p) {
 async function cutClip(src, seg, outPath, srtPath) {
   const startSec = Math.max(0, Number(seg.start || 0));
   const durationSec = Math.max(5, Number(seg.end || startSec + 30) - startSec);
-  fs.writeFileSync(srtPath, toSrt(startSec, seg.subtitles), 'utf8');
+  fs.writeFileSync(srtPath, toSrt(seg), 'utf8');
   const escapedSrt = escapeSrtPath(srtPath);
 
   await run('ffmpeg', [
     '-y',
-    '-i', src,
     '-ss', String(startSec),
+    '-i', src,
     '-t', String(durationSec),
     '-vf', `crop=ih*9/16:ih,scale=1080:1920,subtitles='${escapedSrt}':force_style='FontSize=16,Alignment=2'`,
     '-c:v', 'libx264',
@@ -553,18 +525,22 @@ async function writeCaptions({ reference, hook, transcript, frameB64, ctas }) {
 
 async function uploadClip(ownerId, localPath) {
   const key = `shorts/${ownerId}/${crypto.randomUUID()}.mp4`;
+  const fileBuffer = fs.readFileSync(localPath);
+  if (!fileBuffer.length) {
+    throw new Error('Fichier clip vide avant envoi vers Cloudflare R2.');
+  }
   await r2.send(new PutObjectCommand({
     Bucket: process.env.R2_CLIPS_BUCKET,
     Key: key,
-    Body: fs.createReadStream(localPath),
+    Body: fileBuffer,
     ContentType: 'video/mp4',
   }));
-  return `${process.env.R2_PUBLIC_BASE.replace(/\/+$/, '')}/${key}`;
+  const base = String(process.env.R2_PUBLIC_BASE || '').replace(/\/+$/, '');
+  return `${base}/${key}`;
 }
 
 // ---------- Étape 5 : enregistrement sans écraser un contenu rédigé ----------
 
-// Une ligne par réseau. Un créneau vide est remplacé ; un créneau rédigé ou modifié à la main est conservé.
 async function saveShortRow(row, sourcePostId) {
   const { data: found, error: fErr } = await db
     .from('editorial_posts')
@@ -578,7 +554,6 @@ async function saveShortRow(row, sourcePostId) {
   if (fErr) throw new Error(`lecture des publications : ${fErr.message}`);
   const existing = found?.[0];
 
-  // Déjà créé par cette même vidéo (relance du job, ou découpe déjà faite)
   if (existing?.source_post_id === sourcePostId) return 'deja';
 
   if (existing) {
@@ -598,7 +573,6 @@ async function saveShortRow(row, sourcePostId) {
   return 'cree';
 }
 
-// Semaine de destination : celle de la vidéo, ou la semaine en cours si elle est déjà passée
 function targetWeekStart(postDate) {
   const thisWeek = startOfWeek(parisToday());
   const postWeek = startOfWeek(postDate);
@@ -687,7 +661,6 @@ async function processLongPost(post, reference, ctas) {
       }
     }
 
-    // Information seulement : la découpe n'est plus conditionnée par ce marqueur
     await db
       .from('editorial_posts')
       .update({ shorts_done_at: new Date().toISOString() })
@@ -740,8 +713,6 @@ async function main() {
 
     const r = await processLongPost(post, reference, ctas);
 
-    // Les lignes non créées (légende trop longue) sont comptées avec les conflits,
-    // car elles aussi n'ont pas été ajoutées au calendrier.
     await finishJob('done', {
       error: null,
       result: {
