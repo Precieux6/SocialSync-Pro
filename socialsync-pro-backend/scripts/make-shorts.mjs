@@ -98,6 +98,19 @@ function formatBytes(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} Mo`;
 }
 
+function formatErrorMessage(err) {
+  const raw = String(err?.stderr || err?.message || err || 'erreur inconnue').trim();
+  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  const usefulLines = lines.filter(
+    (l) => !l.startsWith('ffmpeg version')
+      && !l.startsWith('built with')
+      && !l.startsWith('configuration:')
+      && !l.startsWith('lib')
+  );
+  const summary = usefulLines.length ? usefulLines.slice(-4).join(' | ') : raw.slice(-450);
+  return summary.slice(0, 500);
+}
+
 // Horodatage SRT calculé en millisecondes entières (évite les « 60,000 » dus à l'arrondi)
 const ts = (seconds) => {
   const total = Math.max(0, Math.round(seconds * 1000));
@@ -111,12 +124,25 @@ const ts = (seconds) => {
 
 // Sous-titres du passage, recalés sur son début
 function toSrt(seg) {
-  return (seg.subtitles || [])
-    .filter((s) => s.end > seg.start && s.start < seg.end)
+  const items = (seg.subtitles || [])
+    .map((s) => ({
+      start: Number(s.start),
+      end: Number(s.end),
+      text: String(s.text || '').replace(/->/g, ' ').replace(/\r?\n+/g, ' ').trim(),
+    }))
+    .filter((s) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.end > s.start && s.text);
+
+  if (!items.length) {
+    const dur = Math.max(1, Number(seg.end || 1) - Number(seg.start || 0));
+    const fallbackText = String(seg.hook || 'Extrait vidéo').replace(/\r?\n+/g, ' ').trim();
+    return `1\n${ts(0)} --> ${ts(Math.min(5, dur))}\n${fallbackText}\n`;
+  }
+
+  return items
     .map((s, i) => {
-      const from = Math.max(0, s.start - seg.start);
-      const to = Math.max(from + 0.2, Math.min(s.end, seg.end) - seg.start);
-      return `${i + 1}\n${ts(from)} --> ${ts(to)}\n${String(s.text).trim()}\n`;
+      const from = Math.max(0, s.start - Number(seg.start || 0));
+      const to = Math.max(from + 0.3, Math.min(s.end, Number(seg.end || s.end)) - Number(seg.start || 0));
+      return `${i + 1}\n${ts(from)} --> ${ts(to)}\n${s.text}\n`;
     })
     .join('\n');
 }
@@ -304,15 +330,34 @@ async function analyzeWithGemini(localPath, scriptHint) {
 
 // ---------- Étape 2 : découpe ffmpeg ----------
 
+function escapeSrtPath(p) {
+  return String(p).replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
+}
+
 async function cutClip(src, seg, outPath, srtPath) {
+  const startSec = Math.max(0, Number(seg.start || 0));
+  const durationSec = Math.max(5, Number(seg.end || startSec + 30) - startSec);
   fs.writeFileSync(srtPath, toSrt(seg), 'utf8');
+  const escapedSrt = escapeSrtPath(srtPath);
+
   await run('ffmpeg', [
-    '-y', '-ss', String(seg.start), '-i', src, '-t', String(seg.end - seg.start),
-    '-vf', `crop=ih*9/16:ih,scale=1080:1920,subtitles=${srtPath}:force_style='FontSize=16,Alignment=2'`,
-    '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23',
-    '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart',
+    '-y',
+    '-ss', String(startSec),
+    '-i', src,
+    '-t', String(durationSec),
+    '-vf', `crop=ih*9/16:ih,scale=1080:1920,subtitles='${escapedSrt}':force_style='FontSize=16,Alignment=2'`,
+    '-c:v', 'libx264',
+    '-preset', 'veryfast',
+    '-crf', '23',
+    '-c:a', 'aac',
+    '-b:a', '128k',
+    '-movflags', '+faststart',
     outPath,
   ]);
+
+  if (!fs.existsSync(outPath) || fs.statSync(outPath).size === 0) {
+    throw new Error(`Le clip généré est vide ou absent : ${path.basename(outPath)}`);
+  }
 }
 
 async function middleFrame(clipPath, duration, outPath) {
@@ -320,8 +365,13 @@ async function middleFrame(clipPath, duration, outPath) {
   try {
     await run('ffmpeg', ['-y', '-i', clipPath, '-ss', String(safeSeek), '-frames:v', '1', '-q:v', '4', outPath]);
   } catch {
-    await run('ffmpeg', ['-y', '-i', clipPath, '-frames:v', '1', '-q:v', '4', outPath]);
+    try {
+      await run('ffmpeg', ['-y', '-i', clipPath, '-frames:v', '1', '-q:v', '4', outPath]);
+    } catch {
+      return null;
+    }
   }
+  if (!fs.existsSync(outPath) || fs.statSync(outPath).size === 0) return null;
   return fs.readFileSync(outPath).toString('base64');
 }
 
@@ -349,10 +399,10 @@ const CAPTIONS_SCHEMA = {
 
 const CAPTION_SYSTEM = `
 Tu rédiges les légendes d'un short vidéo pour un studio de contenu. Tu reçois une image extraite
-du short, son accroche et sa transcription.
+du short (si disponible), son accroche et sa transcription.
 
 Tâches :
-1. Dis si l'image est exploitable comme aperçu (cover_ok). Si non, explique brièvement pourquoi dans note.
+1. Dis si l'image est exploitable comme aperçu (cover_ok). Si l'image est absente ou non exploitable, mets cover_ok à false et explique brièvement dans note.
 2. Écris une légende par réseau, SANS aucune phrase d'appel à l'action finale : elle sera ajoutée automatiquement.
 - instagram : 500 à 600 caractères, emojis, invitation à commenter.
 - facebook : ton plus posé, 300 à 500 caractères.
@@ -369,16 +419,23 @@ async function writeCaptions({ reference, hook, transcript, frameB64, ctas }) {
   const systemParts = [CAPTION_SYSTEM];
   if (reference) systemParts.push(`CALENDRIER DE RÉFÉRENCE :\n${reference}`);
 
-  const payload = { accroche: hook, transcription: transcript };
+  const payload = {
+    accroche: hook,
+    transcription: transcript,
+    apercu_disponible: Boolean(frameB64),
+  };
   if (ctas.length) payload.call_to_actions = ctas.map((c) => ({ id: c.id, texte: c.texte }));
+
+  const parts = [];
+  if (frameB64) {
+    parts.push({ inlineData: { mimeType: 'image/jpeg', data: frameB64 } });
+  }
+  parts.push(JSON.stringify(payload));
 
   costs.geminiCalls += 1;
   const response = await gemini.models.generateContent({
     model: GEMINI_MODEL,
-    contents: createUserContent([
-      { inlineData: { mimeType: 'image/jpeg', data: frameB64 } },
-      JSON.stringify(payload),
-    ]),
+    contents: createUserContent(parts),
     config: {
       systemInstruction: systemParts.join('\n\n'),
       responseMimeType: 'application/json',
@@ -400,8 +457,8 @@ async function writeCaptions({ reference, hook, transcript, frameB64, ctas }) {
     captions[net] = raw;
   }
   return {
-    coverOk: data.cover_ok !== false,
-    note: clip(data.note, 300),
+    coverOk: frameB64 ? data.cover_ok !== false : false,
+    note: clip(data.note || (!frameB64 ? "Aperçu vidéo indisponible pour contrôle" : ''), 300),
     ctaId: typeof data.cta_id === 'string' && data.cta_id.trim() ? data.cta_id.trim() : null,
     captions,
   };
@@ -488,7 +545,7 @@ async function processLongPost(post, reference, ctas) {
 
     for (let i = 0; i < SLOTS.length; i++) {
       const seg = segments[i];
-      const duration = seg.end - seg.start;
+      const duration = Math.max(5, Number(seg.end || 0) - Number(seg.start || 0));
       const outPath = path.join(dir, `${SLOTS[i].name}.mp4`);
       const srtPath = path.join(dir, `${SLOTS[i].name}.srt`);
 
@@ -615,9 +672,10 @@ async function main() {
     });
     console.log(JSON.stringify({ jobId: JOB_ID, ...r }));
   } catch (err) {
-    console.error(`Échec du job ${JOB_ID} : ${err.message}`);
+    const msg = formatErrorMessage(err);
+    console.error(`Échec du job ${JOB_ID} : ${msg}`);
     if (claimedHere) {
-      await finishJob('failed', { error: String(err.message).slice(0, 500) });
+      await finishJob('failed', { error: msg });
     }
     process.exitCode = 1;
   }
