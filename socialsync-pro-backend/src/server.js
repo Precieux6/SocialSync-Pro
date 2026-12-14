@@ -18,6 +18,7 @@ import internalRoutes from './routes/internal.js';
 import examplesRoutes from './routes/examples.js';
 import remindersRoutes from './routes/reminders.js';
 import shortsRoutes from './routes/shorts.js';
+import shortsDeleteRoutes from './routes/shortsDelete.js';
 import authRoutes from './routes/auth.js';
 import incidentsRoutes from './routes/incidents.js';
 import templateRoutes from './routes/template.js';
@@ -135,6 +136,7 @@ app.use('/api/template', requireAuth, templateRoutes);
 app.use('/api/incidents', requireAuth, incidentsRoutes);
 app.use('/api/ctas', requireAuth, ctasRoutes);
 app.use('/api/shorts', requireAuth, shortsRoutes);
+app.use('/api/shorts', requireAuth, shortsDeleteRoutes);
 
 app.use((req, res) => {
   res.status(404).json({ success: false, error: 'Route introuvable.' });
