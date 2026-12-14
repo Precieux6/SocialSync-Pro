@@ -514,7 +514,6 @@ async function processLongPost(post, reference, ctas) {
 
         const row = {
           owner_id: post.owner_id,
-          user_id: post.owner_id,
           post_date: date,
           week_num: isoWeekNumber(date),
           day_index: dayIndexOf(date),
