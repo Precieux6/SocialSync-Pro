@@ -170,26 +170,57 @@ const ts = (seconds) => {
   return `${pad(h)}:${pad(m)}:${pad(s)},${pad(ms, 3)}`;
 };
 
-// Sous-titres du passage, recalés sur son début
-function toSrt(seg) {
-  const items = (seg.subtitles || [])
+function normalizeSubtitles(seg) {
+  const rawSubs = (seg.subtitles || [])
     .map((s) => ({
       start: Number(s.start),
       end: Number(s.end),
       text: String(s.text || '').replace(/->/g, ' ').replace(/\r?\n+/g, ' ').trim(),
     }))
-    .filter((s) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.end > s.start && s.text);
+    .filter((s) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.end > s.start && s.text)
+    .sort((a, b) => a.start - b.start);
 
-  if (!items.length) {
-    const dur = Math.max(1, Number(seg.end || 1) - Number(seg.start || 0));
-    const fallbackText = String(seg.hook || 'Extrait vidéo').replace(/\r?\n+/g, ' ').trim();
-    return `1\n${ts(0)} --> ${ts(Math.min(5, dur))}\n${fallbackText}\n`;
+  let start = Math.max(0, Number(seg.start || 0));
+  let end = Math.max(start + 20, Number(seg.end || start + 40));
+
+  if (rawSubs.length) {
+    const firstStart = Math.max(0, rawSubs[0].start - 0.15);
+    const lastEnd = Math.max(firstStart + 20, rawSubs[rawSubs.length - 1].end + 0.25);
+    if (Math.abs(firstStart - start) <= 8) start = firstStart;
+    if (Math.abs(lastEnd - end) <= 8) end = lastEnd;
   }
 
-  return items
+  if (end - start > 70) {
+    end = start + 60;
+  }
+
+  const clippedSubs = rawSubs
+    .filter((s) => s.end > start && s.start < end)
+    .map((s, idx, arr) => {
+      const clampedStart = Math.max(start, s.start);
+      const nextStart = idx < arr.length - 1 ? Math.min(s.end, Math.max(clampedStart + 0.4, arr[idx + 1].start - 0.05)) : s.end;
+      const clampedEnd = Math.max(clampedStart + 0.4, Math.min(end, nextStart));
+      return {
+        start: clampedStart,
+        end: clampedEnd,
+        text: s.text,
+      };
+    });
+
+  return { start, end, subtitles: clippedSubs };
+}
+
+// Sous-titres du passage, recalés sur son début réel
+function toSrt(segStart, subtitles) {
+  if (!subtitles || !subtitles.length) {
+    const fallbackText = 'Extrait vidéo';
+    return `1\n${ts(0)} --> ${ts(4)}\n${fallbackText}\n`;
+  }
+
+  return subtitles
     .map((s, i) => {
-      const from = Math.max(0, s.start - Number(seg.start || 0));
-      const to = Math.max(from + 0.3, Math.min(s.end, Number(seg.end || s.end)) - Number(seg.start || 0));
+      const from = Math.max(0, s.start - segStart);
+      const to = Math.max(from + 0.4, s.end - segStart);
       return `${i + 1}\n${ts(from)} --> ${ts(to)}\n${s.text}\n`;
     })
     .join('\n');
@@ -331,15 +362,16 @@ const SEGMENTS_SCHEMA = {
 };
 
 const gemPrompt = (scriptHint) => `
-Tu analyses une vidéo d'enseignement en français de 15 à 20 minutes.
+Tu analyses une vidéo d'enseignement en français.
 Choisis exactement 2 passages, de 30 à 60 secondes chacun, les plus forts :
 accroche, révélation, image marquante ou conseil immédiatement applicable.
-- Chaque passage doit se comprendre seul : ne commence ni ne finit au milieu d'une phrase.
+Règles strictes de découpe et de sous-titrage :
+- Chaque passage doit commencer exactement au début d'une phrase complète et se terminer exactement après la fin d'une phrase complète (ponctuation finale). Ne coupe jamais au milieu d'une phrase.
 - N'inclus aucun appel daté (« vendredi soir », « lettre du jeudi ») ni renvoi à la vidéo complète.
 - N'invente rien : reprends uniquement ce qui est dit ou montré.
-- start et end en secondes depuis le début de la vidéo.
+- start et end en secondes exactes depuis le début de la vidéo.
 - hook : une accroche courte, en français.
-- subtitles : les sous-titres du passage, avec leurs horodatages absolus.
+- subtitles : segments courts et fidèles à l'audio réel du passage, avec leurs horodatages absolus en secondes (start et end) alignés sur la parole réelle.
 ${scriptHint ? `Indices du script de référence (passages marqués entre crochets) :\n${scriptHint}` : ''}
 Réponds uniquement en JSON conforme au schéma.`;
 
@@ -364,6 +396,15 @@ async function analyzeWithGemini(localPath, scriptHint) {
 
     const data = JSON.parse(res.text);
     const valid = (data.segments || [])
+      .map((s) => {
+        const norm = normalizeSubtitles(s);
+        return {
+          ...s,
+          start: norm.start,
+          end: norm.end,
+          subtitles: norm.subtitles,
+        };
+      })
       .filter((s) => s.end - s.start >= 20 && s.end - s.start <= 70)
       .sort((a, b) => a.start - b.start)
       .slice(0, 2);
@@ -383,13 +424,13 @@ function escapeSrtPath(p) {
 async function cutClip(src, seg, outPath, srtPath) {
   const startSec = Math.max(0, Number(seg.start || 0));
   const durationSec = Math.max(5, Number(seg.end || startSec + 30) - startSec);
-  fs.writeFileSync(srtPath, toSrt(seg), 'utf8');
+  fs.writeFileSync(srtPath, toSrt(startSec, seg.subtitles), 'utf8');
   const escapedSrt = escapeSrtPath(srtPath);
 
   await run('ffmpeg', [
     '-y',
-    '-ss', String(startSec),
     '-i', src,
+    '-ss', String(startSec),
     '-t', String(durationSec),
     '-vf', `crop=ih*9/16:ih,scale=1080:1920,subtitles='${escapedSrt}':force_style='FontSize=16,Alignment=2'`,
     '-c:v', 'libx264',
