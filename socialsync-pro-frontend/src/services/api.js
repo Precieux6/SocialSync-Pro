@@ -342,6 +342,8 @@ export const api = {
   shorts: {
     list: (postId) => request(`/shorts/post/${postId}`),
     start: (postId) => request(`/shorts/post/${postId}`, { method: 'POST' }),
+    removeShort: (postId) => request(`/shorts/post/${postId}`, { method: 'DELETE' }),
+    removeVideo: (postId) => request(`/shorts/post/${postId}/video`, { method: 'DELETE' }),
   },
 
   examples: {
