@@ -246,6 +246,8 @@ export const api = {
     deleteReferenceCalendar: () => request('/profile/reference-calendar', { method: 'DELETE' }),
     setAutoGenerate: (enabled) =>
       request('/profile/auto-generate', { method: 'PUT', body: { enabled } }),
+    saveShortsPlan: (shorts_plan) =>
+      request('/profile/shorts-plan', { method: 'PUT', body: { shorts_plan } }),
   },
 
   account: {
