@@ -8,9 +8,8 @@ import {
   loadTemplate,
   normalizeSlots,
   saveTemplateDays,
-  syncFutureFromTemplate,
 } from '../services/weeklyTemplate.js';
-import { parisToday } from '../services/calendarBlocks.js';
+import { parisToday, reconcileFuture } from '../services/calendarBlocks.js';
 import { runContentAutomation } from '../services/contentPlanner.js';
 
 const router = express.Router();
@@ -57,8 +56,7 @@ router.get('/', async (req, res) => {
   }
 });
 
-// PUT /api/template : enregistre les créneaux, synchronise les publications futures non rédigées,
-// puis lance une rédaction bornée dans le temps. Le reste est traité par week-jobs ou les crons.
+// PUT /api/template : enregistre le modèle, réconcilie le calendrier à venir, puis lance une rédaction bornée.
 // Corps : { days: [0, 2, 3], slots: [ { format, publish_time, brief, ... } ] }
 router.put('/', WRITE, async (req, res) => {
   const rawDays = req.body?.days;
@@ -80,7 +78,8 @@ router.put('/', WRITE, async (req, res) => {
 
   try {
     await saveTemplateDays(req.db, req.ownerId, days, slots);
-    const sync = await syncFutureFromTemplate(req.db, req.ownerId, days, parisToday());
+    // Réconciliation complète de l'horizon : le calendrier suit exactement le modèle enregistré
+    const sync = await reconcileFuture(req.db, req.ownerId, parisToday());
 
     let generation;
     const cfg = await loadAiConfig(req);
