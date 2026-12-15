@@ -126,13 +126,14 @@ const withUpload = (req, res, next) =>
     next();
   });
 
+// Calendrier de référence : stocké au niveau de l'espace (owner_id = espace actif)
 async function saveReferenceCalendar(req, content, sourceName) {
   const now = new Date().toISOString();
   const { error } = await req.db
     .from('owner_settings')
     .upsert(
       {
-        owner_id: req.user.id,
+        owner_id: req.ownerId,
         reference_calendar: { content, source_name: sourceName, updated_at: now },
         updated_at: now,
       },
@@ -141,7 +142,7 @@ async function saveReferenceCalendar(req, content, sourceName) {
   if (error) throw new Error(error.message);
 }
 
-// ---------- Profil ----------
+// ---------- Profil personnel ----------
 
 router.get('/', async (req, res) => {
   try {
@@ -153,8 +154,7 @@ router.get('/', async (req, res) => {
 
     if (error) return serverError(res, 'profile/get', error);
 
-    // Création de la fiche si elle n'existe pas encore (l'e-mail est obligatoire).
-    // ignoreDuplicates : une lecture concurrente n'écrase jamais une fiche existante.
+    // Création de la fiche si elle n'existe pas encore. ignoreDuplicates : jamais d'écrasement.
     if (!profile) {
       const { error: createErr } = await req.db
         .from('team_member')
@@ -180,13 +180,13 @@ router.get('/', async (req, res) => {
       profile = created;
     }
 
-    // Réglages de l'espace, réservés au propriétaire
+    // Réglages de l'espace actif, réservés au propriétaire de cet espace
     let settings = null;
     if (req.userRole === 'Propriétaire') {
       const { data, error: sErr } = await req.db
         .from('owner_settings')
         .select('claude_key_encrypted, reference_calendar, auto_generate, shorts_plan, updated_at')
-        .eq('owner_id', req.user.id)
+        .eq('owner_id', req.ownerId)
         .maybeSingle();
       if (sErr) return serverError(res, 'profile/settings', sErr);
       settings = {
@@ -195,15 +195,13 @@ router.get('/', async (req, res) => {
         reference_calendar_name: data?.reference_calendar?.source_name ?? null,
         reference_calendar_updated_at: data?.reference_calendar?.updated_at ?? null,
         auto_generate: Boolean(data?.auto_generate),
-        // Configuration des shorts : valeur enregistrée, ou valeur par défaut si rien n'est enregistré
         shorts_plan: data?.shorts_plan ?? DEFAULT_SHORTS_PLAN,
         shorts_plan_is_default: !data?.shorts_plan,
         updated_at: data?.updated_at ?? null,
       };
     }
 
-    // État de la rédaction automatique de l'espace, lisible par tous sauf le relecteur.
-    // Lu avec le client administrateur : la RLS de owner_settings ne laisse pas lire un membre.
+    // État de la rédaction automatique de l'espace (client administrateur : la RLS ne laisse pas lire un membre)
     let automation = null;
     if (req.userRole !== 'Relecteur / Client') {
       const { data: os, error: aErr } = await getSupabaseAdmin()
@@ -245,7 +243,7 @@ router.get('/', async (req, res) => {
 router.put('/', async (req, res) => {
   const b = req.body || {};
 
-  // L'e-mail et l'identifiant viennent toujours de la session : la colonne email est NOT NULL
+  // L'e-mail et l'identifiant viennent toujours de la session
   const update = {
     id: req.user.id,
     email: req.user.email,
@@ -270,7 +268,6 @@ router.put('/', async (req, res) => {
     update.timezone = b.timezone;
   }
 
-  // Nom par défaut à la création si rien n'est fourni
   if (update.name === undefined) update.name = defaultName(req.user);
 
   try {
@@ -287,8 +284,8 @@ router.put('/', async (req, res) => {
   }
 });
 
-// POST /api/profile/terms : enregistre l'acceptation de la version courante des CGU.
-// Route exemptée du blocage CGU dans le middleware, sinon l'utilisateur ne pourrait jamais accepter.
+// POST /api/profile/terms : acceptation de la version courante des CGU.
+// Route exemptée du blocage CGU dans le middleware.
 router.post('/terms', async (req, res) => {
   if (req.body?.accepted !== true) {
     return res.status(400).json({ success: false, error: 'Acceptation requise.' });
@@ -325,7 +322,6 @@ router.put('/password', async (req, res) => {
   const token = String(req.headers.authorization || '').slice(7).trim();
 
   try {
-    // Vérification du mot de passe actuel
     const check = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
       method: 'POST',
       headers: { apikey: SUPABASE_ANON_KEY, 'Content-Type': 'application/json' },
@@ -355,7 +351,7 @@ router.put('/password', async (req, res) => {
   }
 });
 
-// ---------- Intelligence artificielle ----------
+// ---------- Intelligence artificielle (réglages de l'espace) ----------
 
 router.put('/claude-key', requireOwner, async (req, res) => {
   const apiKey = String(req.body?.apiKey || '').trim();
@@ -370,7 +366,7 @@ router.put('/claude-key', requireOwner, async (req, res) => {
     const { error } = await req.db
       .from('owner_settings')
       .upsert(
-        { owner_id: req.user.id, claude_key_encrypted: encrypted, updated_at: new Date().toISOString() },
+        { owner_id: req.ownerId, claude_key_encrypted: encrypted, updated_at: new Date().toISOString() },
         { onConflict: 'owner_id' }
       );
     if (error) return serverError(res, 'profile/claude-key', error);
@@ -384,13 +380,12 @@ router.delete('/claude-key', requireOwner, async (req, res) => {
   const { error } = await req.db
     .from('owner_settings')
     .update({ claude_key_encrypted: null, updated_at: new Date().toISOString() })
-    .eq('owner_id', req.user.id);
+    .eq('owner_id', req.ownerId);
   if (error) return serverError(res, 'profile/claude-key delete', error);
   res.json({ success: true });
 });
 
-// Rédaction automatique de l'espace : activable par le propriétaire, l'éditeur et le community manager.
-// Écriture avec le client administrateur, sur l'espace actif (req.ownerId), et non sur l'identifiant de l'utilisateur.
+// Rédaction automatique de l'espace : propriétaire, éditeur et community manager.
 router.put('/auto-generate', requireRole(...AUTOMATION_ROLES), async (req, res) => {
   const enabled = req.body?.enabled === true;
   const { error } = await getSupabaseAdmin()
@@ -403,8 +398,7 @@ router.put('/auto-generate', requireRole(...AUTOMATION_ROLES), async (req, res) 
   res.json({ success: true, autoGenerate: enabled });
 });
 
-// Configuration des shorts : réservée au propriétaire. Validée ici, puis enregistrée.
-// Corps : { shorts_plan: { max_per_day, max_per_week, slots: [{ weekday, publish_times: {...} }] } }
+// Configuration des shorts : réservée au propriétaire de l'espace.
 router.put('/shorts-plan', requireOwner, async (req, res) => {
   let plan;
   try {
@@ -417,7 +411,7 @@ router.put('/shorts-plan', requireOwner, async (req, res) => {
     const { error } = await req.db
       .from('owner_settings')
       .upsert(
-        { owner_id: req.user.id, shorts_plan: plan, updated_at: new Date().toISOString() },
+        { owner_id: req.ownerId, shorts_plan: plan, updated_at: new Date().toISOString() },
         { onConflict: 'owner_id' }
       );
     if (error) return serverError(res, 'profile/shorts-plan', error);
@@ -427,7 +421,7 @@ router.put('/shorts-plan', requireOwner, async (req, res) => {
   }
 });
 
-// ---------- Calendrier de référence ----------
+// ---------- Calendrier de référence (espace actif) ----------
 
 router.put('/reference-calendar', requireOwner, async (req, res) => {
   const content = cleanText(String(req.body?.content || ''));
@@ -468,7 +462,7 @@ router.delete('/reference-calendar', requireOwner, async (req, res) => {
   const { error } = await req.db
     .from('owner_settings')
     .update({ reference_calendar: null, updated_at: new Date().toISOString() })
-    .eq('owner_id', req.user.id);
+    .eq('owner_id', req.ownerId);
   if (error) return serverError(res, 'profile/reference-calendar delete', error);
   res.json({ success: true });
 });
