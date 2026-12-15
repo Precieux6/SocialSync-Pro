@@ -16,7 +16,6 @@ export const TIMEZONES = [
 const input =
   'w-full bg-[#F4EFE6] border border-[#E2D5C3] rounded-xl p-3 text-xs text-stone-900 focus:outline-none focus:border-gold-500';
 
-// Le relecteur / client consulte le modèle mais ne le modifie pas
 const READ_ONLY_ROLE = 'Relecteur / Client';
 
 export default function ProfilePage({ notify }) {
@@ -34,6 +33,11 @@ export default function ProfilePage({ notify }) {
   const [confirmText, setConfirmText] = useState('');
   const [dangerBusy, setDangerBusy] = useState(false);
   const [autoBusy, setAutoBusy] = useState(false);
+  const [teamCount, setTeamCount] = useState(null);
+  const [dissolveChecked, setDissolveChecked] = useState(false);
+
+  // Une équipe existe-t-elle encore dans mon espace ? Elle conditionne la désactivation.
+  const hasTeam = Boolean(isOwner) && teamCount !== null && teamCount > 0;
 
   useEffect(() => {
     if (!myProfile && !user) return;
@@ -45,7 +49,6 @@ export default function ProfilePage({ notify }) {
     });
   }, [myProfile, user]);
 
-  // Charge les réglages : « settings » pour le propriétaire, « automation » pour tous sauf le relecteur
   const loadSettings = async () => {
     try {
       const r = await api.profile.get();
@@ -65,9 +68,20 @@ export default function ProfilePage({ notify }) {
     }
   };
 
+  const loadTeam = async () => {
+    if (!isOwner) return;
+    try {
+      const r = await api.team.members();
+      setTeamCount((r.members || []).length);
+    } catch {
+      setTeamCount(0);
+    }
+  };
+
   useEffect(() => {
     loadSettings();
     loadAccountState();
+    loadTeam();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [userRole]);
 
@@ -109,7 +123,6 @@ export default function ProfilePage({ notify }) {
     }
   };
 
-  // Active ou désactive la rédaction automatique de l'espace de travail sélectionné
   const toggleAutoGenerate = async (e) => {
     const enabled = e.target.checked;
     setAutoBusy(true);
@@ -141,10 +154,12 @@ export default function ProfilePage({ notify }) {
   const deactivate = async () => {
     setDangerBusy(true);
     try {
-      const r = await api.account.deactivate(confirmText.trim());
+      const r = await api.account.deactivate(confirmText.trim(), hasTeam && dissolveChecked);
       if (notify) notify('Compte désactivé. Suppression définitive prévue dans 30 jours.');
       setConfirmText('');
+      setDissolveChecked(false);
       setAccountState({ success: true, deactivatedAt: new Date().toISOString(), deletionScheduledFor: r.deletionScheduledFor });
+      await loadTeam();
     } catch (e) {
       if (notify) notify(e.message);
     } finally {
@@ -169,7 +184,7 @@ export default function ProfilePage({ notify }) {
     if (!window.confirm('Supprimer définitivement votre compte et toutes vos données ? Action irréversible.')) return;
     setDangerBusy(true);
     try {
-      await api.account.deleteNow(confirmText.trim());
+      await api.account.deleteNow(confirmText.trim(), hasTeam && dissolveChecked);
       await supabase.auth.signOut().catch(() => {});
       if (handleLogout) handleLogout();
     } catch (e) {
@@ -191,6 +206,8 @@ export default function ProfilePage({ notify }) {
   const isDeactivated = Boolean(accountState?.deactivatedAt);
   const confirmOk = confirmText.trim().toUpperCase() === 'SUPPRIMER'
     || confirmText.trim().toLowerCase() === (profileData.email || user?.email || '').toLowerCase();
+  // Propriétaire avec une équipe : il faut choisir une option avant toute désactivation ou suppression
+  const teamBlocks = hasTeam && !dissolveChecked;
 
   return (
     <div className="space-y-6 max-w-3xl">
@@ -238,6 +255,7 @@ export default function ProfilePage({ notify }) {
               <select className={`${input} font-bold`} value={form.timezone} onChange={(e) => setForm({ ...form, timezone: e.target.value })}>
                 {TIMEZONES.map((tz) => <option key={tz} value={tz}>{tz}</option>)}
               </select>
+              <p className="text-[10px] text-stone-500 mt-1">Les rappels de tournage et le « jour J » suivent ce fuseau.</p>
             </div>
           </div>
 
@@ -267,7 +285,6 @@ export default function ProfilePage({ notify }) {
           </div>
         </div>
 
-        {/* Rédaction automatique : visible pour tous les membres, modifiable par propriétaire, éditeur et community manager */}
         {automation && (
           <div className="pt-6 border-t border-[#E2D5C3] space-y-3">
             <h4 className="font-serif font-bold text-sm text-stone-900">Rédaction automatique de l'espace</h4>
@@ -288,7 +305,6 @@ export default function ProfilePage({ notify }) {
           </div>
         )}
 
-        {/* Call-to-action : ajoutés en fin de légende lors de la rédaction. Non visible pour le relecteur. */}
         {!isReadOnly && (
           <div className="pt-6 border-t border-[#E2D5C3] space-y-3">
             <h4 className="font-serif font-bold text-sm text-stone-900">Call-to-action des légendes</h4>
@@ -320,6 +336,10 @@ export default function ProfilePage({ notify }) {
 
         <div className="pt-6 border-t border-[#E2D5C3] space-y-3">
           <h4 className="font-serif font-bold text-sm text-stone-900">Modèle de la semaine</h4>
+          <p className="text-[11px] text-stone-500">
+            Le calendrier éditorial suit ce modèle : une modification retire ou ajoute les publications non encore validées
+            et non modifiées à la main. Les contenus validés, modifiés ou programmés sont conservés.
+          </p>
           <WeeklyTemplate notify={notify} canEdit={!isReadOnly} />
         </div>
 
@@ -336,21 +356,51 @@ export default function ProfilePage({ notify }) {
                 <button onClick={reactivate} disabled={dangerBusy} className="px-5 py-2.5 rounded-xl bg-stone-900 text-amber-200 text-xs font-bold disabled:opacity-50">
                   Réactiver mon compte
                 </button>
-                <button onClick={deleteNow} disabled={dangerBusy} className="px-5 py-2.5 rounded-xl bg-red-700 text-white text-xs font-bold disabled:opacity-50">
+                <button onClick={deleteNow} disabled={dangerBusy || teamBlocks} className="px-5 py-2.5 rounded-xl bg-red-700 text-white text-xs font-bold disabled:opacity-50">
                   Supprimer définitivement maintenant
                 </button>
               </div>
             </div>
           ) : (
-            <div className="bg-red-50 border border-red-200 rounded-2xl p-4 space-y-3">
+            <div className="bg-red-50 border border-red-200 rounded-2xl p-4 space-y-4">
               <p className="text-xs text-red-800">
                 La désactivation retire immédiatement votre accès. Votre compte est supprimé définitivement dans 30 jours, sauf réactivation.
               </p>
-              {isOwner && (
-                <p className="text-[11px] text-red-700">
-                  Propriétaire : retirez ou transférez d'abord les membres de votre équipe.
-                </p>
+
+              {hasTeam && (
+                <div className="space-y-3">
+                  <p className="text-xs font-bold text-red-900">
+                    Votre espace compte {teamCount} membre(s). Choisissez ce qu'il advient de l'équipe :
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="bg-white border border-[#E2D5C3] rounded-2xl p-4 space-y-2 opacity-70">
+                      <h5 className="text-xs font-bold text-stone-900">Transférer la propriété</h5>
+                      <p className="text-[11px] text-stone-600">
+                        Un membre devient propriétaire de l'espace. Non disponible pour le moment.
+                      </p>
+                      <button type="button" disabled className="px-3 py-1.5 rounded-lg bg-[#F4EFE6] text-stone-500 text-[11px] font-bold">
+                        Bientôt disponible
+                      </button>
+                    </div>
+                    <div className="bg-white border border-red-200 rounded-2xl p-4 space-y-2">
+                      <h5 className="text-xs font-bold text-red-800">Dissoudre l'équipe</h5>
+                      <p className="text-[11px] text-stone-600">
+                        Tous les membres perdent l'accès à cet espace immédiatement. Leurs autres espaces restent accessibles.
+                      </p>
+                      <label className="flex items-start gap-2 text-[11px] text-stone-800 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={dissolveChecked}
+                          onChange={(e) => setDissolveChecked(e.target.checked)}
+                          className="mt-0.5 w-4 h-4 shrink-0"
+                        />
+                        <span>Je comprends que l'équipe sera dissoute immédiatement.</span>
+                      </label>
+                    </div>
+                  </div>
+                </div>
               )}
+
               <input
                 className={input}
                 placeholder={`Tapez SUPPRIMER ou ${profileData.email || user?.email || ''}`}
@@ -358,8 +408,12 @@ export default function ProfilePage({ notify }) {
                 onChange={(e) => setConfirmText(e.target.value)}
               />
               <div className="flex justify-end">
-                <button onClick={deactivate} disabled={!confirmOk || dangerBusy} className="px-5 py-2.5 rounded-xl bg-red-700 text-white text-xs font-bold disabled:opacity-50">
-                  Désactiver mon compte
+                <button
+                  onClick={deactivate}
+                  disabled={!confirmOk || dangerBusy || teamBlocks}
+                  className="px-5 py-2.5 rounded-xl bg-red-700 text-white text-xs font-bold disabled:opacity-50"
+                >
+                  {hasTeam ? 'Dissoudre l\'équipe et désactiver mon compte' : 'Désactiver mon compte'}
                 </button>
               </div>
             </div>
