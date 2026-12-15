@@ -1,12 +1,14 @@
 // socialsync-pro-backend/src/services/reminders.js
+// Rappels de tournage. L'heure et le jour sont calculés dans le fuseau du propriétaire.
 import { resend } from '../config/resend.js';
 import { VIDEO_FORMATS } from '../config/formats.js';
 
 const FROM_ADDRESS = process.env.RESEND_FROM || 'SocialSync Pro <onboarding@resend.dev>';
 const APP_URL = String(process.env.APP_URL || '').trim().replace(/\/+$/, '');
-const DAYS_BEFORE = 3;                 // rappels à J-3, J-2, J-1 et le jour J
-const LEAD_HOURS = 3;                  // le jour J, rappel à partir de 3 h avant la publication
+const DAYS_BEFORE = 3;
+const LEAD_HOURS = 3;
 const DEFAULT_PUBLISH_TIME = '18:00';
+const DEFAULT_TZ = 'Europe/Paris';
 
 const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => HTML_ESCAPES[c]);
@@ -27,16 +29,31 @@ const dateFr = (iso) =>
     weekday: 'long', day: 'numeric', month: 'long', timeZone: 'UTC',
   });
 
-// Minutes écoulées depuis minuit, à Paris
-const parisMinutes = () => {
-  const parts = new Intl.DateTimeFormat('fr-FR', {
-    timeZone: 'Europe/Paris', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+// Fuseau valide, sinon Europe/Paris
+const validTz = (tz) => {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: tz });
+    return tz;
+  } catch {
+    return DEFAULT_TZ;
+  }
+};
+
+// Date du jour dans le fuseau donné (AAAA-MM-JJ)
+const todayIn = (tz) =>
+  new Intl.DateTimeFormat('en-CA', {
+    timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit',
+  }).format(new Date());
+
+// Minutes écoulées depuis minuit dans le fuseau donné
+const minutesIn = (tz) => {
+  const parts = new Intl.DateTimeFormat('en-GB', {
+    timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
   }).formatToParts(new Date());
   const v = (t) => Number(parts.find((p) => p.type === t).value);
   return v('hour') * 60 + v('minute');
 };
 
-// "18:00:00" ou "18:00" -> minutes depuis minuit
 const toMinutes = (t) => {
   const [h, m] = String(t || DEFAULT_PUBLISH_TIME).slice(0, 5).split(':').map(Number);
   return h * 60 + (m || 0);
@@ -45,8 +62,7 @@ const toMinutes = (t) => {
 const emailConfigured = () =>
   Boolean(process.env.RESEND_API_KEY) && process.env.RESEND_API_KEY !== 'votre_cle_resend';
 
-// Vérifie que chaque publication appartient bien à l'espace visé. Le client admin ignore la RLS,
-// donc ce contrôle est fait explicitement avant tout envoi.
+// Le client administrateur ignore la RLS : chaque publication doit appartenir à l'espace visé
 function assertSameOwner(posts, ownerId) {
   const foreign = (posts || []).filter((p) => p.owner_id !== ownerId);
   if (foreign.length) {
@@ -56,13 +72,29 @@ function assertSameOwner(posts, ownerId) {
   }
 }
 
-// Envoie au seul propriétaire de l'espace un e-mail listant les vidéos à tourner.
-// Un e-mail par espace et par jour. Le rappel d'une publication s'arrête dès que sa vidéo est déposée.
-export async function sendVideoReminders({ admin, ownerId, today }) {
+/**
+ * Envoie au propriétaire de l'espace un e-mail listant les vidéos à tourner.
+ * Le paramètre today est ignoré : la date est calculée dans le fuseau du propriétaire.
+ */
+export async function sendVideoReminders({ admin, ownerId }) {
   if (!APP_URL) return { skipped: 'APP_URL absente' };
   if (!emailConfigured()) return { skipped: 'Resend non configuré' };
 
-  // 1. Publications de CET espace uniquement (le client admin ignore le RLS : filtrer explicitement)
+  const { data: owner, error: oErr } = await admin
+    .from('team_member')
+    .select('id, email, name, timezone')
+    .eq('id', ownerId)
+    .maybeSingle();
+  if (oErr) throw new Error(oErr.message);
+  if (!owner?.email) return { skipped: 'e-mail du propriétaire introuvable' };
+  if (owner.id !== ownerId) {
+    throw new Error("reminders : destinataire différent du propriétaire de l'espace, envoi annulé.");
+  }
+
+  const tz = validTz(owner.timezone);
+  const today = todayIn(tz);
+  const nowMin = minutesIn(tz);
+
   const { data: posts, error } = await admin
     .from('editorial_posts')
     .select('id, owner_id, post_date, format, brief, publish_time, reminders_sent, last_reminder_on')
@@ -77,29 +109,15 @@ export async function sendVideoReminders({ admin, ownerId, today }) {
 
   assertSameOwner(posts, ownerId);
 
-  const nowMin = parisMinutes();
   const due = (posts || []).filter((p) => {
     if (p.last_reminder_on === today) return false;
     const n = daysBetween(p.post_date, today);
     if (n === 0) return nowMin >= toMinutes(p.publish_time) - LEAD_HOURS * 60;
     return true;
   });
-  if (!due.length) return { sent: 0 };
+  if (!due.length) return { sent: 0, timezone: tz };
 
-  // 2. Destinataire : le propriétaire de cet espace, et lui seul
-  const { data: owner, error: oErr } = await admin
-    .from('team_member')
-    .select('id, email, name')
-    .eq('id', ownerId)
-    .maybeSingle();
-  if (oErr) throw new Error(oErr.message);
-  if (!owner?.email) return { skipped: 'e-mail du propriétaire introuvable' };
-  if (owner.id !== ownerId) {
-    throw new Error('reminders : destinataire différent du propriétaire de l\'espace, envoi annulé.');
-  }
-
-  // 3. Verrou : on marque d'abord les publications. Une exécution concurrente
-  //    ne peut plus les réclamer, donc aucun doublon d'envoi.
+  // Verrou : marquer d'abord, pour qu'une exécution concurrente ne renvoie pas le même rappel
   const { data: locked, error: lErr } = await admin
     .from('editorial_posts')
     .update({ last_reminder_on: today })
@@ -111,7 +129,7 @@ export async function sendVideoReminders({ admin, ownerId, today }) {
 
   const lockedIds = new Set((locked || []).map((r) => r.id));
   const toSend = due.filter((p) => lockedIds.has(p.id));
-  if (!toSend.length) return { sent: 0 };
+  if (!toSend.length) return { sent: 0, timezone: tz };
 
   const items = toSend.map((p) => {
     const n = daysBetween(p.post_date, today);
@@ -126,16 +144,15 @@ export async function sendVideoReminders({ admin, ownerId, today }) {
     <p>Déposez la vidéo dans « À tourner » ou dans le calendrier éditorial : ce rappel s'arrêtera pour cette publication.</p>
     <p><a href="${esc(APP_URL)}">Ouvrir SocialSync Pro</a></p>`;
 
-  // Journal d'envoi : destinataire, espace et publications concernées (sans contenu)
   console.log(JSON.stringify({
     event: 'reminder_send',
     ownerId,
     recipient: owner.email,
+    timezone: tz,
     postIds: toSend.map((p) => p.id),
     at: new Date().toISOString(),
   }));
 
-  // 4. Envoi. En cas d'échec, on libère le verrou pour qu'un prochain passage réessaie.
   try {
     const { error: sErr } = await resend.emails.send({
       from: FROM_ADDRESS,
@@ -145,6 +162,7 @@ export async function sendVideoReminders({ admin, ownerId, today }) {
     });
     if (sErr) throw new Error(`Resend a refusé l'envoi : ${sErr.message}`);
   } catch (err) {
+    // Échec d'envoi : on libère le verrou pour qu'un prochain passage réessaie
     for (const p of toSend) {
       const { error: rbErr } = await admin
         .from('editorial_posts')
@@ -156,7 +174,6 @@ export async function sendVideoReminders({ admin, ownerId, today }) {
     throw err;
   }
 
-  // 5. Compteur d'envois (le verrou est déjà posé, un échec ici n'entraîne pas de doublon)
   for (const p of toSend) {
     const { error: cErr } = await admin
       .from('editorial_posts')
@@ -166,5 +183,5 @@ export async function sendVideoReminders({ admin, ownerId, today }) {
     if (cErr) console.error('reminders : compteur non mis à jour', p.id, cErr.message);
   }
 
-  return { sent: toSend.length };
+  return { sent: toSend.length, timezone: tz };
 }
