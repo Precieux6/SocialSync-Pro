@@ -4,19 +4,28 @@ on:
   workflow_dispatch:
     inputs:
       prefix:
-        description: 'Sous-chemin dans R2_CLIPS_BUCKET (ex: shorts/ ou shorts/UUID_OWNER/)'
+        description: 'Préfixe dans R2_CLIPS_BUCKET, toujours sous shorts/ (ex : shorts/ ou shorts/UUID_OWNER/)'
         required: true
         default: 'shorts/'
         type: string
       mode:
-        description: 'list pour vérifier, delete pour supprimer'
+        description: 'list (lecture seule) ou delete (suppression définitive)'
         required: true
         default: 'list'
+        type: choice
+        options:
+          - list
+          - delete
+      confirm:
+        description: 'Pour delete uniquement : saisir SUPPRIMER. Attention : supprimer un clip lié à un brouillon ou à une publication casse ce contenu.'
+        required: false
+        default: ''
         type: string
 
 jobs:
   cleanup:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Installer AWS CLI
         run: |
@@ -30,9 +39,29 @@ jobs:
           AWS_DEFAULT_REGION: auto
           R2_ENDPOINT: ${{ secrets.CF_R2_ENDPOINT }}
           R2_CLIPS_BUCKET: ${{ secrets.R2_CLIPS_BUCKET }}
+          PREFIX: ${{ inputs.prefix }}
+          MODE: ${{ inputs.mode }}
+          CONFIRM: ${{ inputs.confirm }}
         run: |
-          TARGET="s3://${R2_CLIPS_BUCKET}/${{ inputs.prefix }}"
-          if [ "${{ inputs.mode }}" = "delete" ]; then
+          set -eu
+
+          case "$PREFIX" in
+            shorts/*) ;;
+            *) echo "Préfixe refusé : il doit commencer par shorts/."; exit 1 ;;
+          esac
+
+          case "$PREFIX" in
+            *..*) echo "Préfixe refusé : séquence .. interdite."; exit 1 ;;
+          esac
+
+          TARGET="s3://${R2_CLIPS_BUCKET}/${PREFIX}"
+
+          if [ "$MODE" = "delete" ]; then
+            if [ "$CONFIRM" != "SUPPRIMER" ]; then
+              echo "Suppression refusée : saisir SUPPRIMER dans le champ confirm."
+              exit 1
+            fi
+            echo "Suppression de $TARGET"
             aws s3 rm "$TARGET" --recursive --endpoint-url "$R2_ENDPOINT"
           else
             aws s3 ls "$TARGET" --recursive --endpoint-url "$R2_ENDPOINT"
