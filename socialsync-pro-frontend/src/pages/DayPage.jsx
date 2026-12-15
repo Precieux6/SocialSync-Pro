@@ -2,6 +2,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { api } from '../services/api';
 import PostEditor from '../components/calendar/PostEditor';
+import ShortDeleteButton from '../components/calendar/ShortDeleteButton';
 import { FORMATS } from '../constants/formats';
 import { addDays, shortDate, startOfWeek } from '../utils/calendarGrid';
 
@@ -131,6 +132,13 @@ export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
     setFocusId(null);
   };
 
+  // Après suppression d'un short, on repart du calendrier rechargé : son état en mémoire est périmé
+  const onShortDeleted = () => {
+    setTimeout(() => {
+      window.location.replace(`${window.location.pathname}${window.location.search}`);
+    }, 700);
+  };
+
   if (!ready) return <p className="text-xs text-stone-500">Chargement...</p>;
 
   const otherNetworks = NETWORKS.filter((n) => n.id !== network);
@@ -237,6 +245,18 @@ export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
                 {n.label}
               </button>
             ))}
+          </div>
+        )}
+
+        {canEdit && current?.source_post_id && (
+          <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-[#E2D5C3]">
+            <span className="text-[11px] text-stone-500 font-semibold">Ce short (tous réseaux) :</span>
+            <ShortDeleteButton
+              postId={current.id}
+              status={current.status}
+              notify={notify}
+              onDeleted={onShortDeleted}
+            />
           </div>
         )}
       </div>
