@@ -1,16 +1,19 @@
 // socialsync-pro-backend/scripts/make-shorts.mjs
 // Traite UN job de découpe (table shorts_jobs), lancé via GitHub Actions.
-// Configuration : job.config (copie de shorts_plan au lancement). Repli si absente : mercredi et samedi à 18:00.
-// Répartition :
-//   1. Version légère (360p, 1 image/s, audio mono) pour Gemini. Même chronologie que la source.
-//   2. Gemini propose N passages de 45 à 90 secondes, N = nombre de créneaux configurés.
+// Configuration : job.config (copie de shorts_plan au lancement). Repli : mercredi et samedi à 18:00.
+// Déroulement :
+//   1. Version légère (360p, 1 image/s, audio mono) pour Gemini.
+//   2. Gemini propose N passages, N = nombre de créneaux configurés.
 //   3. ffmpeg découpe chaque passage en 9:16 sur la source pleine qualité, avec une marge.
-//   4. faster-whisper horodate chaque mot (source unique des temps).
-//   5. Le script ajuste début et fin sur des phrases complètes, puis vérifie la durée.
-//   6. Claude corrige des mots par position, rédige les légendes et choisit les mots à mettre en valeur.
-//      Une correction douteuse est ignorée : elle ne fait jamais échouer le job.
-//   7. Les sous-titres sont générés au format ASS (karaoké, mots en valeur) et incrustés.
+//   4. faster-whisper donne le début de chaque mot (source unique des temps).
+//   5. Le script ajuste début et fin sur des phrases complètes, entre 45 et 90 secondes.
+//   6. Claude corrige des mots par position, rédige la légende, les hashtags et le titre,
+//      et choisit les mots à mettre en valeur. Une correction douteuse est ignorée.
+//   7. Sous-titres ASS : un mot apparaît à l'instant où il est prononcé ; les mots en valeur
+//      sont en script cyan.
 //   8. Le clip est envoyé sur R2, son adresse publique est vérifiée, puis les publications sont créées.
+//      Le champ script reçoit le texte corrigé ; le champ caption reçoit la légende, l'appel à l'action
+//      et les hashtags.
 import 'dotenv/config';
 import fs from 'fs';
 import os from 'os';
@@ -59,9 +62,8 @@ const WEEKDAYS = ['lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi', '
 
 // ---------- Durée des shorts ----------
 
-// Un short dure entre 45 et 90 secondes et commence et finit sur une phrase complète.
-const MIN_SHORT_SEC = 45;
-const MAX_SHORT_SEC = 90;
+const MIN_SHORT_SEC = 90;
+const MAX_SHORT_SEC = 120;
 const MIN_SEGMENT_SEC = MIN_SHORT_SEC;
 const MAX_SEGMENT_SEC = MAX_SHORT_SEC;
 
@@ -73,24 +75,35 @@ const TAIL_SEC = 0.25;
 const SNAP_SCAN_WORDS = 8;
 const SNAP_PAUSE_SEC = 0.6;
 
-// ---------- Sous-titres ----------
+// ---------- Sous-titres animés ----------
 
-const SUB_FONT = 'Montserrat';
-const SUB_FONT_SIZE = 78;
-const SUB_MARGIN_V = 560;
-const SUB_OUTLINE = 6;
-// Format ASS : &HAABBGGRR. Cyan #5CE1FF pour le mot prononcé, blanc pour les mots à venir.
-const SUB_HIGHLIGHT = '&H00FFE15C';
-const SUB_BASE = '&H00FFFFFF';
-const SUB_OUTLINE_COLOUR = '&H00000000';
-const SUB_BACK = '&H80000000';
-const EMPHASIS_SCALE = 118;
-const MAX_LINE_CHARS = 18;
+// Polices téléchargées par le workflow dans le dossier FONT_DIR
+const FONT_DIR = path.resolve(process.env.FONT_DIR || 'fonts');
+const FONT_FILES = ['Poppins-Bold.ttf', 'Yellowtail-Regular.ttf'];
+const BASE_FONT = 'Poppins';
+const ACCENT_FONT = 'Yellowtail';
+
+const SUB_BASE_SIZE = 72;
+const SUB_ACCENT_SIZE = 108;
+const SUB_MARGIN_V = 440;
+const TITLE_SIZE = 96;
+const TITLE_MARGIN_V = 170;
+// Format ASS : &HAABBGGRR. Cyan #5CE1FF.
+const SUB_ACCENT_COLOUR = '&H00FFE15C';
+
+// Découpage des blocs : au plus 20 caractères par ligne, deux lignes, six mots au maximum
+const MAX_LINE_CHARS = 20;
 const MAX_LINES = 2;
-const AUTO_MAX_WORDS = 6;
+const MAX_TOKENS_PER_CUE = 6;
 const AUTO_PAUSE_SEC = 0.45;
-const CUE_TAIL_SEC = 0.3;
+const CUE_TAIL_SEC = 0.35;
+const MIN_WORD_SEC = 0.08;
+// Décalage appliqué à tous les temps de sous-titres, en secondes (positif = affichage plus tardif)
+const LATENCY_SHIFT_SEC = 0;
+
 const RAW_SNIPPET_CHARS = 1000;
+const HASHTAG_MIN = 6;
+const HASHTAG_MAX = 8;
 
 // ---------- Gemini, Claude, version légère ----------
 
@@ -180,6 +193,16 @@ function formatErrorMessage(err) {
   );
   const summary = usefulLines.length ? usefulLines.slice(-4).join(' | ') : raw.slice(-450);
   return summary.slice(0, 500);
+}
+
+// Vérifie que les polices sont présentes. Sans elles, le job s'arrête au lieu de changer de police.
+function assertFonts() {
+  for (const file of FONT_FILES) {
+    const full = path.join(FONT_DIR, file);
+    if (!fs.existsSync(full) || fs.statSync(full).size < 10_000) {
+      throw new Error(`police absente ou invalide : ${full}. Le workflow doit la télécharger avant le script.`);
+    }
+  }
 }
 
 function isTransientGeminiError(err) {
@@ -350,10 +373,13 @@ function pickCta(ctas, ctaId) {
   return ctas.find((c) => c.id === ctaId) || ctas[0];
 }
 
-function composeShortCaption(body, cta, max) {
+// Légende finale : corps, puis appel à l'action, puis hashtags en bas
+function composeShortCaption(body, cta, hashtags, max) {
   const text = String(body ?? '').trim();
   if (!text) return { error: 'légende vide' };
-  const full = cta ? `${text}\n\n${cta.texte}` : text;
+  let full = text;
+  if (cta) full += `\n\n${cta.texte}`;
+  if (hashtags.length) full += `\n\n${hashtags.map((h) => `#${h}`).join(' ')}`;
   const length = Array.from(full).length;
   if (length > max) return { error: `légende trop longue (${length} caractères, ${max} maximum)` };
   return { caption: full };
@@ -361,7 +387,6 @@ function composeShortCaption(body, cta, max) {
 
 // ---------- Version légère pour Gemini ----------
 
-// Même chronologie que la source : les temps renvoyés par Gemini restent valables pour la découpe.
 async function makeGeminiProxy(sourcePath, proxyPath) {
   progress.event('info', `Version légère pour Gemini : ${GEMINI_PROXY_HEIGHT}p, ${GEMINI_FPS} image/s, audio mono`);
   await runFfmpeg([
@@ -458,7 +483,6 @@ async function analyzeWithGemini(localPath, scriptHint, sourceDuration, count) {
         return d >= MIN_SEGMENT_SEC && d <= MAX_SEGMENT_SEC;
       });
 
-    // Passages retenus dans l'ordre proposé par Gemini, sans chevauchement
     const chosen = [];
     for (const s of valid) {
       if (chosen.length >= count) break;
@@ -474,7 +498,7 @@ async function analyzeWithGemini(localPath, scriptHint, sourceDuration, count) {
   }
 }
 
-// ---------- Extraction 9:16 avec marge ----------
+// ---------- Extraction 9:16 ----------
 
 function cropFilter(cropX, { width, height }) {
   if (width / height <= 9 / 16 + 0.001) {
@@ -486,7 +510,6 @@ function cropFilter(cropX, { width, height }) {
   return `crop=${cropW}:${height}:${x}:0,scale=1080:1920`;
 }
 
-// Découpe 9:16 sur la source pleine qualité. start et end sont déjà bornés à la durée de la source.
 async function cutWide(src, { start, end, cropX }, size, outPath) {
   await runFfmpeg([
     '-y',
@@ -533,9 +556,6 @@ const TERMINAL_RE = /[.!?…][»"”')\]]*$/;
 const CAPITAL_RE = /^[«"“(]?[A-ZÀ-ÖØ-Þ]/;
 const isTerminal = (text) => TERMINAL_RE.test(String(text).trim());
 
-// Cherche le début (premier mot qui ouvre une phrase) et la fin (dernier mot qui clôt une phrase)
-// de façon que la durée reste entre MIN_SHORT_SEC et MAX_SHORT_SEC.
-// Repli si la ponctuation manque : une pause d'au moins SNAP_PAUSE_SEC sert de fin.
 function snapToSentences(words, wideDuration) {
   const n = words.length;
   if (!n) throw new Error('aucune parole détectée dans ce passage');
@@ -604,7 +624,7 @@ async function extractFrame(videoPath, timeSec, outPath) {
   return fs.readFileSync(outPath).toString('base64');
 }
 
-// ---------- Claude : corrections par position, mots à mettre en valeur, légendes ----------
+// ---------- Claude : corrections, mots en valeur, titre, légende, hashtags ----------
 
 const CAPTION_SYSTEM = `
 Tu travailles sur un short vidéo en français, au format vertical. Tu reçois :
@@ -617,17 +637,18 @@ Tâche 1 : corrections.
 - Une correction est un seul mot, sans espace. N'ajoute, ne supprime, ne fusionne ni ne sépare aucun mot.
 - Ne renvoie rien pour un mot déjà correct. Si tu hésites, ne corrige pas.
 
-Tâche 2 : mots à mettre en valeur.
-- "mots_forts" : liste d'index de mots à afficher en valeur à l'écran (notions centrales, mots-clés du propos).
-- Au plus un mot sur dix. Choisis uniquement des index présents dans la liste.
+Tâche 2 : mise en valeur et titre.
+- "mots_forts" : liste d'index de mots à afficher en script cyan à l'écran (notions centrales du propos). Au plus un mot sur dix, uniquement des index présents dans la liste.
+- "titre_haut" : titre court de 1 à 3 mots, affiché en haut de l'écran. Chaîne vide si rien ne convient.
 
-Tâche 3 : aperçu et légendes.
+Tâche 3 : aperçu, légende et hashtags.
 - cover_ok : true si l'image est exploitable comme aperçu, sinon false, avec une explication brève dans note. Si aucune image n'est fournie, cover_ok vaut false.
-- Une légende par réseau, SANS phrase d'appel à l'action finale : elle sera ajoutée automatiquement.
+- Une légende par réseau. Elle ne contient NI appel à l'action final, NI hashtag : ceux-ci sont ajoutés automatiquement.
   - instagram : 500 à 600 caractères, emojis, invitation à commenter.
   - facebook : ton plus posé, 300 à 500 caractères.
   - tiktok : 120 caractères maximum, une question.
   - youtube : la première ligne est le titre (70 caractères maximum), puis deux ou trois phrases.
+- hashtags : entre 6 et 8 mots-clés pertinents, sans le symbole #, sans espace, sans accent, en minuscules.
 - cta_id : l'identifiant du call-to-action le plus adapté au sujet, ou null si la liste est vide.
 - Chaque texte se termine par une phrase complète.
 
@@ -636,7 +657,7 @@ Règles communes :
 - N'ajoute aucun fait absent de l'audio.
 - N'utilise jamais le guillemet droit ("). Utilise « et ».
 - Réponds uniquement avec un objet JSON valide, sans texte ni balises autour, de la forme :
-{"corrections":{"3":"l'intention"},"mots_forts":[12,40],"cover_ok":true,"note":"","cta_id":null,"captions":{"instagram":"...","facebook":"...","tiktok":"...","youtube":"..."}}
+{"corrections":{"3":"l'intention"},"mots_forts":[12,40],"titre_haut":"PAIX INTÉRIEURE","cover_ok":true,"note":"","cta_id":null,"hashtags":["paix","meditation","..."],"captions":{"instagram":"...","facebook":"...","tiktok":"...","youtube":"..."}}
 `;
 
 function parseJson(text) {
@@ -651,19 +672,41 @@ function parseJson(text) {
   }
 }
 
-// Seules les légendes sont validées strictement : une légende coupée doit toujours être refusée.
-function validateCaptions(data) {
+// Hashtags : sans #, sans accents, minuscules, lettres et chiffres uniquement, sans doublon
+function sanitizeHashtags(list) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of Array.isArray(list) ? list : []) {
+    const tag = String(raw ?? '')
+      .replace(/^#+/, '')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase()
+      .replace(/[^a-z0-9_]/g, '');
+    if (tag.length < 2 || seen.has(tag)) continue;
+    seen.add(tag);
+    out.push(tag);
+    if (out.length === HASHTAG_MAX) break;
+  }
+  return out;
+}
+
+// Seules les légendes et les hashtags sont validés strictement : une légende coupée ou une liste
+// de hashtags trop courte doit toujours être refusée.
+function validateAnswer(data) {
   if (!data || typeof data !== 'object') return 'réponse non exploitable';
   for (const net of NETWORKS) {
     const text = String(data.captions?.[net] ?? '').trim();
     if (!text) return `légende ${net} absente`;
     if (!looksComplete(text)) return `légende ${net} coupée en fin de texte`;
+    if (text.includes('#')) return `légende ${net} contient des hashtags : les retirer`;
+  }
+  if (sanitizeHashtags(data.hashtags).length < HASHTAG_MIN) {
+    return `hashtags insuffisants (${HASHTAG_MIN} à ${HASHTAG_MAX} attendus)`;
   }
   return null;
 }
 
-// Corrections valides : index entier présent dans la liste, texte d'un seul mot.
-// Mots en valeur : index valides, au plus un sur dix. Les valeurs incorrectes sont ignorées.
 function normalizeAnalysis(data, words, ctas) {
   const corrections = new Map();
   let rejectedCorrections = 0;
@@ -700,6 +743,8 @@ function normalizeAnalysis(data, words, ctas) {
     corrections,
     rejectedCorrections,
     emphasis,
+    title: clip(String(data.titre_haut || '').toUpperCase(), 40),
+    hashtags: sanitizeHashtags(data.hashtags).slice(0, HASHTAG_MAX),
     coverOkRaw: data.cover_ok === true,
     note: clip(data.note, 300),
     ctaId,
@@ -748,7 +793,7 @@ async function analyzeClip({ apiKey, reference, hook, words, durationSec, frameB
       lastText = response.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
       try {
         const data = parseJson(lastText);
-        feedback = validateCaptions(data);
+        feedback = validateAnswer(data);
         if (!feedback) return normalizeAnalysis(data, words, ctas);
       } catch (err) {
         feedback = err.message;
@@ -767,7 +812,6 @@ async function analyzeClip({ apiKey, reference, hook, words, durationSec, frameB
 
 // ---------- Texte affiché : mot par mot, temps toujours issus de Whisper ----------
 
-// Une correction remplace le mot seulement si elle en est une variante plausible.
 function chooseWord(raw, claude) {
   const a = normalizeWord(raw);
   const b = normalizeWord(claude);
@@ -795,34 +839,61 @@ function applyCorrections(words, corrections, warnings) {
   return { display, stats: { corrected, rejected, total: words.length } };
 }
 
+// Fusion des mots élidés : « l' » + « intention » deviennent une seule unité, jamais séparée
+// par un saut de ligne. Le temps de début est celui du premier fragment.
+function buildTokens(rel, display, emphasis) {
+  const tokens = [];
+  let i = 0;
+  while (i < rel.length) {
+    const idx = [i];
+    let text = display[i];
+    let e = rel[i].e;
+    while (/['’]$/.test(text) && i + 1 < rel.length) {
+      i += 1;
+      idx.push(i);
+      text += display[i];
+      e = rel[i].e;
+    }
+    const s = rel[idx[0]].s;
+    tokens.push({
+      text,
+      s,
+      e: Math.max(e, s + MIN_WORD_SEC),
+      idx,
+      emph: idx.some((k) => emphasis.has(k)),
+    });
+    i += 1;
+  }
+  return tokens;
+}
+
 // ---------- Blocs de sous-titres ----------
 
-// Découpage des blocs : déterministe, sur les pauses de la voix et les fins de phrase
-function autoGroups(words) {
+function autoGroups(tokens) {
   const groups = [];
   let start = 0;
-  for (let i = 0; i < words.length; i++) {
+  for (let i = 0; i < tokens.length; i++) {
     const count = i - start + 1;
-    const next = words[i + 1];
-    const pause = next ? next.s - words[i].e : 0;
-    const endsSentence = /[.!?…]$/.test(words[i].w);
-    if (count >= AUTO_MAX_WORDS || (next && (pause >= AUTO_PAUSE_SEC || (endsSentence && count >= 3)))) {
+    const next = tokens[i + 1];
+    const pause = next ? next.s - tokens[i].e : 0;
+    const endsSentence = isTerminal(tokens[i].text);
+    if (count >= MAX_TOKENS_PER_CUE || (next && (pause >= AUTO_PAUSE_SEC || (endsSentence && count >= 2)))) {
       groups.push({ from: start, to: i });
       start = i + 1;
     }
   }
-  if (start < words.length) groups.push({ from: start, to: words.length - 1 });
+  if (start < tokens.length) groups.push({ from: start, to: tokens.length - 1 });
   return groups;
 }
 
-// Répartit les mots d'un bloc en lignes. Retourne des index locaux, ou null si le bloc dépasse MAX_LINES.
+// Répartit des unités de texte en lignes. Retourne des index locaux, ou null si le bloc dépasse MAX_LINES.
 function wrapLines(texts) {
   if (!texts.length) return [];
   const lines = [];
   let cur = [];
   let curLen = 0;
   texts.forEach((t, i) => {
-    const len = assWord(t).length;
+    const len = Array.from(t).length;
     if (!cur.length) {
       cur.push(i);
       curLen = len;
@@ -841,32 +912,29 @@ function wrapLines(texts) {
   return lines.length <= MAX_LINES ? lines : null;
 }
 
-// Découpe récursive d'un bloc trop long. Retourne des sous-blocs avec des index absolus.
-function cueLayout(from, to, display) {
-  const lines = wrapLines(display.slice(from, to + 1));
+// Découpe récursive d'un bloc trop long. Retourne des sous-blocs avec des index de jetons absolus.
+function cueLayout(from, to, tokens) {
+  const lines = wrapLines(tokens.slice(from, to + 1).map((t) => t.text));
   if (lines) return [{ from, to, lines: lines.map((l) => l.map((i) => i + from)) }];
   if (from === to) return [{ from, to, lines: [[from]] }];
   const mid = from + Math.ceil((to - from + 1) / 2) - 1;
-  return [...cueLayout(from, mid, display), ...cueLayout(mid + 1, to, display)];
+  return [...cueLayout(from, mid, tokens), ...cueLayout(mid + 1, to, tokens)];
 }
 
-// Chaque sous-titre prend ses temps dans ses propres mots. Pas de chevauchement avec le bloc suivant.
-function buildCues(groups, display, rel, clipLength) {
+function buildCues(groups, tokens, clipLength) {
   const layout = [];
-  for (const g of groups) layout.push(...cueLayout(g.from, g.to, display));
-
-  return layout
-    .map((c) => {
-      const start = rel[c.from].s;
-      const nextStart = c.to + 1 < rel.length ? rel[c.to + 1].s : Number.POSITIVE_INFINITY;
-      let end = Math.min(rel[c.to].e + CUE_TAIL_SEC, nextStart, clipLength);
-      if (end <= start + 0.1) end = Math.min(clipLength, start + 0.4);
-      return { ...c, start, end };
-    })
-    .filter((c) => c.end > c.start);
+  for (const g of groups) layout.push(...cueLayout(g.from, g.to, tokens));
+  return layout.map((c, i) => ({
+    ...c,
+    cueEnd: Math.min(
+      clipLength,
+      i + 1 < layout.length ? tokens[layout[i + 1].from].s : Number.POSITIVE_INFINITY,
+      tokens[c.to].e + CUE_TAIL_SEC
+    ),
+  }));
 }
 
-// ---------- Sous-titres ASS : karaoké, zoom et mots en valeur ----------
+// ---------- Sous-titres ASS : apparition mot par mot, script cyan pour les mots forts ----------
 
 function assTime(sec) {
   const cs = Math.max(0, Math.round(sec * 100));
@@ -878,31 +946,48 @@ function assTime(sec) {
   return `${h}:${p(m)}:${p(s)}.${p(c)}`;
 }
 
-// Un mot affiché : majuscules, sans caractères réservés au format ASS
-function assWord(text) {
-  return String(text || '').toUpperCase().replace(/[{}\\\r\n]/g, '').trim() || '-';
+// Texte affiché : retire les caractères réservés au format ASS
+function assText(text) {
+  return String(text || '').replace(/[{}\\\r\n]/g, '').trim() || '-';
 }
 
-// Texte d'un sous-titre : zoom à l'apparition, puis un tag \k par mot (le mot passe en cyan quand il est prononcé)
-function assCueText(cue, rel, display, emphasis) {
-  let out = '{\\fscx85\\fscy85\\t(0,140,\\fscx100\\fscy100)}';
-  cue.lines.forEach((line, li) => {
-    line.forEach((g, k) => {
-      const nextS = g < cue.to ? rel[g + 1].s : rel[g].e;
-      const cs = Math.max(1, Math.round((nextS - rel[g].s) * 100));
-      const word = assWord(display[g]);
-      const token = emphasis.has(g)
-        ? `{\\fscx${EMPHASIS_SCALE}\\fscy${EMPHASIS_SCALE}}${word}{\\fscx100\\fscy100}`
-        : word;
-      const sep = k < line.length - 1 ? ' ' : '';
-      out += `{\\k${cs}}${token}${sep}`;
-    });
-    if (li < cue.lines.length - 1) out += '\\N';
-  });
+// Un jeton dans une ligne. Le jeton en cours apparaît avec un léger zoom ; un jeton fort est en script cyan.
+function tokenAss(tok, current) {
+  const word = assText(tok.text);
+  if (tok.emph) {
+    const pop = current ? '\\fscx70\\fscy70\\t(0,160,\\fscx100\\fscy100)' : '';
+    return `{\\fn${ACCENT_FONT}\\fs${SUB_ACCENT_SIZE}\\c${SUB_ACCENT_COLOUR}${pop}}${word}{\\r}`;
+  }
+  if (current) return `{\\fscx70\\fscy70\\t(0,160,\\fscx100\\fscy100)}${word}`;
+  return word;
+}
+
+// Texte d'un événement : seuls les jetons déjà prononcés sont affichés, le dernier étant en cours
+function cueText(cue, k, tokens) {
+  return cue.lines
+    .map((line) => {
+      const shown = line.filter((t) => t <= k);
+      if (!shown.length) return '';
+      return shown.map((t) => tokenAss(tokens[t], t === k)).join(' ');
+    })
+    .filter(Boolean)
+    .join('\\N');
+}
+
+// Un événement par jeton : le texte se construit au rythme de la voix
+function cueEvents(cue, tokens, clipLength) {
+  const out = [];
+  for (let k = cue.from; k <= cue.to; k++) {
+    const start = Math.max(0, tokens[k].s + LATENCY_SHIFT_SEC);
+    const rawEnd = k < cue.to ? tokens[k + 1].s + LATENCY_SHIFT_SEC : cue.cueEnd;
+    const end = Math.min(clipLength, Math.max(start, rawEnd));
+    if (end - start < 0.05) continue;
+    out.push(`Dialogue: 0,${assTime(start)},${assTime(end)},Base,,0,0,0,,${cueText(cue, k, tokens)}`);
+  }
   return out;
 }
 
-function buildAss(cues, rel, display, emphasis) {
+function buildAss(cues, tokens, clipLength, title) {
   const header = `[Script Info]
 ScriptType: v4.00+
 PlayResX: 1080
@@ -912,14 +997,18 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Base,${SUB_FONT},${SUB_FONT_SIZE},${SUB_HIGHLIGHT},${SUB_BASE},${SUB_OUTLINE_COLOUR},${SUB_BACK},-1,0,0,0,100,100,0,0,1,${SUB_OUTLINE},2,2,60,60,${SUB_MARGIN_V},1
+Style: Base,${BASE_FONT},${SUB_BASE_SIZE},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,5,2,2,60,60,${SUB_MARGIN_V},1
+Style: Title,${BASE_FONT},${TITLE_SIZE},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,6,2,8,60,60,${TITLE_MARGIN_V},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`;
 
-  const events = cues.map((c) =>
-    `Dialogue: 0,${assTime(c.start)},${assTime(c.end)},Base,,0,0,0,,${assCueText(c, rel, display, emphasis)}`
-  );
+  const events = [];
+  if (title) {
+    events.push(`Dialogue: 0,${assTime(0)},${assTime(clipLength)},Title,,0,0,0,,{\\fad(250,0)}${assText(title)}`);
+  }
+  for (const cue of cues) events.push(...cueEvents(cue, tokens, clipLength));
+
   return [header, ...events, ''].join('\n');
 }
 
@@ -929,7 +1018,7 @@ async function burnClip(widePath, offset, length, assPath, outPath) {
     '-ss', offset.toFixed(3),
     '-i', widePath,
     '-t', length.toFixed(3),
-    '-vf', `subtitles='${escapeFilterPath(assPath)}'`,
+    '-vf', `subtitles='${escapeFilterPath(assPath)}':fontsdir='${escapeFilterPath(FONT_DIR)}'`,
     '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21',
     '-c:a', 'aac', '-b:a', '128k',
     '-movflags', '+faststart',
@@ -940,10 +1029,17 @@ async function burnClip(widePath, offset, length, assPath, outPath) {
   }
 }
 
+// Texte à lire : les jetons corrigés, une phrase par ligne
+function scriptFromTokens(tokens) {
+  return tokens
+    .map((t) => t.text)
+    .join(' ')
+    .replace(/([.!?…])\s+/g, '$1\n')
+    .trim();
+}
+
 // ---------- Envoi et vérification ----------
 
-// Vérifie que le clip est lisible à son adresse publique. Quatre essais, car le domaine peut
-// mettre quelques secondes à diffuser un nouvel objet.
 async function verifyPublicUrl(url) {
   let last = null;
   for (let attempt = 1; attempt <= 4; attempt++) {
@@ -1020,7 +1116,6 @@ async function processLongPost(post, reference, ctas, claudeKey, plan) {
   costs.geminiCalls = 0;
   costs.claudeCalls = 0;
 
-  // Dates des shorts, calculées à partir de la date de la vidéo source et du jour courant
   const shorts = planShorts(post.post_date, plan.slots, parisToday());
   progress.setSegments(shorts.length);
 
@@ -1031,7 +1126,6 @@ async function processLongPost(post, reference, ctas, claudeKey, plan) {
   const diagnostics = [];
 
   try {
-    // Préparation : téléchargement et contrôle de la source
     await progress.start('preparation', 'Téléchargement de la vidéo source depuis Cloudflare R2');
     const m = /^r2:\/\/([^/]+)\/(.+)$/.exec(post.video_url || '');
     if (!m) throw new Error('vidéo non stockée sur R2 (référence r2:// attendue)');
@@ -1043,7 +1137,6 @@ async function processLongPost(post, reference, ctas, claudeKey, plan) {
     progress.event('info', `Source : ${formatBytes(fs.statSync(src).size)}, ${round(sourceDuration || 0, 0)} s, ${size.width}x${size.height}`);
     await progress.finish('Source prête');
 
-    // Gemini : version légère, puis passages
     await progress.start('gemini', 'Gemini : préparation de la version légère');
     const scriptHint = clip(post.script, MAX_SCRIPT_HINT_CHARS);
     await makeGeminiProxy(src, geminiProxy);
@@ -1064,7 +1157,6 @@ async function processLongPost(post, reference, ctas, claudeKey, plan) {
       const outPath = path.join(dir, `short-${i}.mp4`);
       const framePath = path.join(dir, `short-${i}.jpg`);
 
-      // Découpe 9:16 avec marge, sur la source pleine qualité
       await progress.start('cut', `${label} : découpe 9:16 autour du visage`);
       const cutStart = Math.max(0, seg.start - CUT_MARGIN_START_SEC);
       const cutEnd = Math.min(sourceDuration || Number.POSITIVE_INFINITY, seg.end + CUT_MARGIN_END_SEC);
@@ -1072,7 +1164,6 @@ async function processLongPost(post, reference, ctas, claudeKey, plan) {
       const wideDuration = (await getMediaDuration(widePath)) || (cutEnd - cutStart);
       await progress.finish(`${label} : extrait découpé`);
 
-      // Reconnaissance vocale, puis ajustement sur des phrases complètes
       await progress.start('transcription', `${label} : reconnaissance vocale (Whisper)`);
       await extractAudio(widePath, audioPath);
       const words = await transcribeWords(audioPath);
@@ -1085,8 +1176,7 @@ async function processLongPost(post, reference, ctas, claudeKey, plan) {
       );
       await progress.finish(`${label} : phrases complètes repérées`);
 
-      // Claude : corrections, mots en valeur et légendes
-      await progress.start('analysis', `${label} : Claude corrige le texte et rédige les légendes`);
+      await progress.start('analysis', `${label} : Claude corrige, rédige la légende et les hashtags`);
       const frameB64 = await extractFrame(widePath, snap.offset + snap.length / 2, framePath);
       if (!frameB64) progress.event('warn', `${label} : aperçu indisponible, contrôle de l'image ignoré`);
       const analysis = await analyzeClip({
@@ -1107,20 +1197,19 @@ async function processLongPost(post, reference, ctas, claudeKey, plan) {
       for (const w of warnings) progress.event('warn', `${label} : ${w}`);
       progress.event(
         'info',
-        `${label} : ${corrected.stats.corrected} mot(s) corrigé(s) sur ${corrected.stats.total}, ${analysis.emphasis.size} mot(s) mis en valeur`
+        `${label} : ${corrected.stats.corrected} mot(s) corrigé(s) sur ${corrected.stats.total}, ${analysis.emphasis.size} mot(s) en valeur, ${analysis.hashtags.length} hashtags`
       );
       await progress.finish(`${label} : texte validé`);
 
-      // Sous-titres animés, puis contrôle de couverture
-      const groups = autoGroups(rel);
-      const cues = buildCues(groups, corrected.display, rel, snap.length);
-      const covered = cues.reduce((n, c) => n + c.lines.flat().length, 0);
+      // Jetons (mots élidés fusionnés), blocs de sous-titres, puis contrôle de couverture
+      const tokens = buildTokens(rel, corrected.display, analysis.emphasis);
+      const covered = tokens.reduce((n, t) => n + t.idx.length, 0);
       if (covered !== rel.length) {
-        throw new Error(`couverture incomplète : ${covered} mots affichés sur ${rel.length} reconnus`);
+        throw new Error(`couverture incomplète : ${covered} mots couverts sur ${rel.length} reconnus`);
       }
-      fs.writeFileSync(assPath, buildAss(cues, rel, corrected.display, analysis.emphasis), 'utf8');
+      const cues = buildCues(autoGroups(tokens), tokens, snap.length);
+      fs.writeFileSync(assPath, buildAss(cues, tokens, snap.length, analysis.title), 'utf8');
 
-      // Incrustation des sous-titres
       await progress.start('burn', `${label} : incrustation de ${cues.length} blocs de sous-titres animés`);
       await burnClip(widePath, snap.offset, snap.length, assPath, outPath);
       await progress.finish(`${label} : clip sous-titré`);
@@ -1139,19 +1228,21 @@ async function processLongPost(post, reference, ctas, claudeKey, plan) {
         mots_reconnus: rel.length,
         mots_corriges: corrected.stats.corrected,
         mots_en_valeur: analysis.emphasis.size,
+        hashtags: analysis.hashtags.length,
         corrections_ignorees: analysis.rejectedCorrections + corrected.stats.rejected,
         blocs_sous_titres: cues.length,
         debut_clip_s: round(snap.offset),
       });
 
-      // Envoi sur R2, vérification de l'adresse publique, puis enregistrement sur les quatre réseaux
       await progress.start('delivery', `${label} : envoi vers Cloudflare R2`);
       const cta = pickCta(ctas, analysis.ctaId);
       const url = await uploadClip(post.owner_id, outPath);
       progress.event('info', `${label} : clip envoyé et accessible publiquement, enregistrement pour le ${slot.date}`);
 
+      const scriptText = scriptFromTokens(tokens);
+
       for (const platform of NETWORKS) {
-        const composed = composeShortCaption(analysis.captions[platform], cta, CAPTION_LIMITS[platform]);
+        const composed = composeShortCaption(analysis.captions[platform], cta, analysis.hashtags, CAPTION_LIMITS[platform]);
         if (composed.error) {
           counts.tropLong += 1;
           progress.event('warn', `Ligne non créée : ${platform} le ${slot.date} — ${composed.error}`);
@@ -1167,6 +1258,7 @@ async function processLongPost(post, reference, ctas, claudeKey, plan) {
           platform,
           publish_time: slot.publish_times[platform],
           brief,
+          script: scriptText,
           caption: composed.caption,
           first_comment: '',
           tags: [],
@@ -1207,7 +1299,6 @@ async function processLongPost(post, reference, ctas, claudeKey, plan) {
 
 // ---------- Point d'entrée ----------
 
-// Configuration du job : copie de shorts_plan au lancement. Repli si absente (ancien job).
 function jobPlan(config) {
   if (!config) return DEFAULT_SHORTS_PLAN;
   const plan = normalizeShortsPlan(config);
@@ -1224,6 +1315,9 @@ async function main() {
     if (!job) return;
     claimedHere = true;
     progress.event('info', `Job ${JOB_ID} pris en charge`);
+
+    assertFonts();
+    progress.event('info', `Polices présentes dans ${FONT_DIR}`);
 
     const plan = jobPlan(job.config);
     progress.event(
