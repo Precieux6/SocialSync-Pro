@@ -1,4 +1,9 @@
 // socialsync-pro-backend/src/routes/account.js
+// Gestion du compte de l'utilisateur connecté.
+// Règle centrale : seules les données de l'espace dont l'utilisateur est encore le propriétaire
+// peuvent être purgées. Un espace transféré porte l'identifiant de l'ancien propriétaire :
+// il n'est jamais purgé depuis le compte de celui-ci.
+// Ces routes travaillent uniquement sur req.user.id : l'en-tête X-Owner-Id est ignoré.
 import express from 'express';
 import { S3Client, DeleteObjectCommand } from '@aws-sdk/client-s3';
 import { getSupabaseAdmin } from '../utils/supabaseAdmin.js';
@@ -6,6 +11,7 @@ import { getSupabaseAdmin } from '../utils/supabaseAdmin.js';
 const router = express.Router();
 
 const GRACE_DAYS = 30;
+const OWNER_ROLE = 'Propriétaire';
 const MEDIA_BUCKET = process.env.SUPABASE_MEDIA_BUCKET || 'media';
 const AVATAR_BUCKET = 'avatars';
 const R2_BUCKET = process.env.R2_BUCKET;
@@ -13,8 +19,8 @@ const R2_CLIPS_BUCKET = process.env.R2_CLIPS_BUCKET;
 const R2_PUBLIC_BASE = String(process.env.R2_PUBLIC_BASE || '').replace(/\/+$/, '');
 const SUPABASE_PUBLIC_RE = /\/storage\/v1\/object\/(?:public|sign|authenticated)\/([^/]+)\/(.+)$/;
 
-// Tables à purger, enfants avant parents (clés étrangères).
-const TABLES = [
+// Tables de l'espace, enfants avant parents. Ne sont purgées que pour un espace détenu.
+const SPACE_TABLES = [
   ['shorts_jobs', 'owner_id'],
   ['team_media_cache', 'owner_id'],
   ['media_library', 'owner_id'],
@@ -30,8 +36,12 @@ const TABLES = [
   ['invitations', 'owner_id'],
   ['incident_reports', 'owner_id'],
   ['owner_settings', 'owner_id'],
-  ['memberships', 'user_id'],
   ['memberships', 'owner_id'],
+];
+
+// Données personnelles : toujours purgées avec le compte
+const PERSONAL_TABLES = [
+  ['memberships', 'user_id'],
   ['team_member', 'id'],
 ];
 
@@ -54,20 +64,40 @@ const must = (error, label) => {
   if (error) throw new Error(`${label} : ${error.message}`);
 };
 
-// Membres actifs rattachés à mon espace (propriétaire)
-async function activeMembersOf(ownerId) {
-  const { data, error } = await getSupabaseAdmin()
+// Situation de l'espace qui porte l'identifiant de l'utilisateur.
+// transferredTo : identifiant du nouveau propriétaire si l'espace a été transféré, sinon null.
+// memberCount : membres actifs (uniquement pour un espace détenu).
+async function spaceContextOf(userId) {
+  const admin = getSupabaseAdmin();
+
+  const { data: holder, error: hErr } = await admin
     .from('memberships')
     .select('user_id')
-    .eq('owner_id', ownerId)
-    .eq('status', 'active')
-    .neq('user_id', ownerId);
-  if (error) throw new Error(error.message);
-  return data || [];
+    .eq('owner_id', userId)
+    .eq('role', OWNER_ROLE)
+    .neq('user_id', userId)
+    .limit(1)
+    .maybeSingle();
+  must(hErr, 'contrôle de la propriété');
+
+  const transferredTo = holder?.user_id ?? null;
+  let memberCount = 0;
+
+  if (!transferredTo) {
+    const { count, error } = await admin
+      .from('memberships')
+      .select('user_id', { count: 'exact', head: true })
+      .eq('owner_id', userId)
+      .eq('status', 'active')
+      .neq('user_id', userId);
+    must(error, 'comptage des membres');
+    memberCount = count ?? 0;
+  }
+
+  return { transferredTo, ownsSpace: !transferredTo, memberCount };
 }
 
-// Dissolution de l'équipe : les membres perdent l'accès à CET espace uniquement.
-// Leurs autres espaces restent accessibles. Les invitations en attente sont supprimées.
+// Dissolution de l'équipe de l'espace détenu. Les membres perdent l'accès à cet espace uniquement.
 async function dissolveTeam(ownerId) {
   const admin = getSupabaseAdmin();
   const { error: mErr } = await admin
@@ -85,15 +115,36 @@ async function dissolveTeam(ownerId) {
   must(iErr, 'suppression des invitations');
 }
 
-// Contrôle commun au propriétaire qui quitte son espace avec une équipe
-async function checkTeamOrDissolve(req, dissolve) {
-  if (!(req.userRole === 'Propriétaire' && req.ownerId === req.user.id)) return null;
-  const members = await activeMembersOf(req.user.id);
-  if (members.length === 0) return null;
-  if (!dissolve) {
-    return `Votre équipe compte ${members.length} membre(s). Dissolvez l'équipe ou retirez les membres avant de continuer.`;
+/**
+ * Contrôle préalable à la désactivation ou à la suppression.
+ * - Espace transféré : la désactivation reste possible ; la suppression est refusée.
+ * - Espace détenu avec équipe : refus, sauf si l'utilisateur choisit de dissoudre l'équipe.
+ * Retourne null si l'opération peut continuer, sinon { status, error }.
+ */
+async function guardSpace(userId, { dissolve, forDeletion }) {
+  const ctx = await spaceContextOf(userId);
+
+  if (ctx.transferredTo) {
+    if (forDeletion) {
+      return {
+        status: 409,
+        error: "Votre espace a été transféré à un autre propriétaire et porte encore votre identifiant. "
+          + "Le compte ne peut pas être supprimé tant que l'espace n'a pas été rattaché au nouveau propriétaire. "
+          + 'Vous pouvez désactiver le compte, ou contacter le support.',
+      };
+    }
+    return null;
   }
-  await dissolveTeam(req.user.id);
+
+  if (ctx.memberCount > 0) {
+    if (!dissolve) {
+      return {
+        status: 409,
+        error: `Votre équipe compte ${ctx.memberCount} membre(s). Transférez la propriété, ou dissolvez l'équipe avant de continuer.`,
+      };
+    }
+    await dissolveTeam(userId);
+  }
   return null;
 }
 
@@ -117,7 +168,7 @@ router.get('/status', async (req, res) => {
 });
 
 // POST /api/account/deactivate : suppression programmée dans 30 jours.
-// Corps : { confirm, dissolveTeam? } ; dissolveTeam = true dissout l'équipe avant la désactivation.
+// Corps : { confirm, dissolveTeam? }
 router.post('/deactivate', async (req, res) => {
   const confirm = String(req.body?.confirm || '').trim();
   const email = String(req.user.email || '').toLowerCase();
@@ -126,8 +177,11 @@ router.post('/deactivate', async (req, res) => {
   }
 
   try {
-    const blocked = await checkTeamOrDissolve(req, req.body?.dissolveTeam === true);
-    if (blocked) return res.status(409).json({ success: false, error: blocked });
+    const blocked = await guardSpace(req.user.id, {
+      dissolve: req.body?.dissolveTeam === true,
+      forDeletion: false,
+    });
+    if (blocked) return res.status(blocked.status).json({ success: false, error: blocked.error });
 
     const now = new Date();
     const scheduled = new Date(now.getTime() + GRACE_DAYS * 24 * 60 * 60 * 1000);
@@ -184,8 +238,11 @@ router.delete('/', async (req, res) => {
   }
 
   try {
-    const blocked = await checkTeamOrDissolve(req, req.body?.dissolveTeam === true);
-    if (blocked) return res.status(409).json({ success: false, error: blocked });
+    const blocked = await guardSpace(req.user.id, {
+      dissolve: req.body?.dissolveTeam === true,
+      forDeletion: true,
+    });
+    if (blocked) return res.status(blocked.status).json({ success: false, error: blocked.error });
 
     await purgeUserData(req.user.id);
 
@@ -197,7 +254,7 @@ router.delete('/', async (req, res) => {
   }
 });
 
-// Collecte les fichiers de stockage rattachés à l'utilisateur
+// Fichiers de stockage de l'espace détenu, plus l'avatar personnel
 async function collectOwnedFiles(admin, userId) {
   const supabase = new Map();
   const r2Keys = new Set();
@@ -261,6 +318,7 @@ async function collectOwnedFiles(admin, userId) {
   must(lErr, 'liste des médias');
   for (const f of files || []) addSupabase(MEDIA_BUCKET, `${userId}/${f.name}`);
 
+  // Avatar : donnée personnelle, supprimée dans tous les cas
   addSupabase(AVATAR_BUCKET, `${userId}/avatar`);
 
   return { supabase, r2Keys, clipKeys };
@@ -294,7 +352,7 @@ async function deleteOwnedFiles(admin, userId) {
   }
 }
 
-// Anonymise les traces laissées dans les espaces d'autrui (meilleur effort)
+// Anonymise les traces laissées dans les espaces d'autrui (meilleur effort, rien n'est supprimé)
 async function anonymizeTraces(admin, userId) {
   const steps = [
     ['incident_reports', { reporter_id: null, reporter_name: 'Compte supprimé' }, 'reporter_id'],
@@ -309,13 +367,29 @@ async function anonymizeTraces(admin, userId) {
   }
 }
 
+/**
+ * Purge les données de l'utilisateur.
+ * Garde-fou : refuse de purger un espace qui n'appartient plus à l'utilisateur,
+ * même si la fonction est appelée directement.
+ */
 export async function purgeUserData(userId) {
+  const ctx = await spaceContextOf(userId);
+  if (ctx.transferredTo) {
+    throw new Error('purge refusée : l\'espace a été transféré à un autre propriétaire');
+  }
+
   const admin = getSupabaseAdmin();
 
+  // 1. Fichiers et données de l'espace détenu
   await deleteOwnedFiles(admin, userId);
   await anonymizeTraces(admin, userId);
+  for (const [table, col] of SPACE_TABLES) {
+    const { error } = await admin.from(table).delete().eq(col, userId);
+    must(error, `purge ${table}`);
+  }
 
-  for (const [table, col] of TABLES) {
+  // 2. Données personnelles
+  for (const [table, col] of PERSONAL_TABLES) {
     const { error } = await admin.from(table).delete().eq(col, userId);
     must(error, `purge ${table}`);
   }
