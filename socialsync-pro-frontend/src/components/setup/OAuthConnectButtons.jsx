@@ -4,21 +4,18 @@ import { api } from '../../services/api';
 
 const EDIT_ROLES = ['Propriétaire', 'Éditeur', 'Community Manager'];
 
-// Plateformes connectables en OAuth. « start » est la méthode d'api.oauth correspondante.
+// Facebook et Instagram partagent une seule autorisation Meta : une seule carte, deux états
 const PLATFORMS = [
   {
-    id: 'facebook',
-    label: 'Facebook',
-    hint: 'Publication sur la Page Facebook administrée par votre compte.',
+    id: 'meta',
+    label: 'Facebook et Instagram',
+    hint: 'Une seule autorisation Meta : la Page Facebook et le compte Instagram professionnel lié.',
     start: () => api.oauth.metaStart(),
     group: 'meta',
-  },
-  {
-    id: 'instagram',
-    label: 'Instagram',
-    hint: 'Compte Instagram professionnel relié à la Page Facebook.',
-    start: () => api.oauth.metaStart(),
-    group: 'meta',
+    subs: [
+      { id: 'facebook', label: 'Facebook' },
+      { id: 'instagram', label: 'Instagram' },
+    ],
   },
   {
     id: 'youtube',
@@ -42,7 +39,6 @@ const RETURN_MESSAGES = {
   tiktok: 'Compte TikTok connecté.',
 };
 
-// Lit le retour d'une plateforme : le backend renvoie vers « /#oauth=ok&platform=... » (ou error)
 function readReturnState() {
   const hash = window.location.hash.replace(/^#/, '');
   if (!hash.includes('oauth=')) return null;
@@ -68,12 +64,9 @@ const btnClass = (connected) =>
   }`;
 
 /**
- * Boutons de connexion OAuth pour Facebook, Instagram, YouTube et TikTok.
- * Props :
- * - userRole : seuls les rôles d'édition peuvent connecter un compte
- * - configured : { meta, youtube, tiktok } indique si chaque connexion est activée sur le serveur
- * - connected : { facebook, instagram, youtube, tiktok } indique l'état réel enregistré
- * - onConnected : rappel après un retour réussi (rechargement de l'état)
+ * Boutons de connexion OAuth.
+ * - configured : { meta, youtube, tiktok } (connexion activée sur le serveur)
+ * - connected : { facebook, instagram, youtube, tiktok } (état réel enregistré)
  */
 export default function OAuthConnectButtons({ notify, userRole, configured = {}, connected = {}, onConnected }) {
   const [busy, setBusy] = useState(null);
@@ -81,7 +74,6 @@ export default function OAuthConnectButtons({ notify, userRole, configured = {},
 
   const canConnect = EDIT_ROLES.includes(userRole);
 
-  // Au retour d'une plateforme : afficher le résultat une fois, puis nettoyer l'URL
   useEffect(() => {
     const state = readReturnState();
     if (!state || !RETURN_MESSAGES[state.platform] && state.platform !== 'meta') return;
@@ -101,7 +93,6 @@ export default function OAuthConnectButtons({ notify, userRole, configured = {},
     setBusy(platform.id);
     try {
       const r = await platform.start();
-      // Redirection complète vers la plateforme : la page courante est quittée
       window.location.href = r.url;
     } catch (e) {
       notify(e.message || `Connexion ${platform.label} impossible pour le moment.`);
@@ -110,7 +101,7 @@ export default function OAuthConnectButtons({ notify, userRole, configured = {},
   };
 
   const isConfigured = (p) => Boolean(configured[p.group]);
-  const isConnected = (p) => Boolean(connected[p.id]);
+  const isConnected = (p) => (p.subs ? p.subs.some((s) => connected[s.id]) : Boolean(connected[p.id]));
 
   return (
     <div className="space-y-3">
@@ -120,27 +111,43 @@ export default function OAuthConnectButtons({ notify, userRole, configured = {},
         </p>
       )}
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         {PLATFORMS.map((p) => {
           const enabled = canConnect && isConfigured(p) && busy === null;
+          const linked = isConnected(p);
           return (
-            <div key={p.id} className="bg-[#FAF7F2] border border-[#E2D5C3] rounded-2xl p-4 space-y-2">
-              <div className="flex items-center justify-between">
+            <div key={p.id} className="bg-[#FAF7F2] border border-[#E2D5C3] rounded-2xl p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
                 <h4 className="font-bold text-stone-900 text-sm">{p.label}</h4>
                 <span
                   className={`text-[10px] px-2 py-0.5 rounded font-bold ${
-                    isConnected(p) ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
+                    linked ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
                   }`}
                 >
-                  {isConnected(p) ? 'Connecté' : 'Non connecté'}
+                  {linked ? 'Connecté' : 'Non connecté'}
                 </span>
               </div>
+
+              {p.subs && (
+                <ul className="space-y-1">
+                  {p.subs.map((s) => (
+                    <li key={s.id} className="text-[11px] text-stone-700 flex items-center justify-between">
+                      <span>{s.label}</span>
+                      <span className={connected[s.id] ? 'font-bold text-emerald-700' : 'text-stone-400'}>
+                        {connected[s.id] ? '✓ relié' : 'non relié'}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+
               <p className="text-[11px] text-stone-500">{p.hint}</p>
+
               <button
                 type="button"
                 onClick={() => connect(p)}
                 disabled={!enabled}
-                className={btnClass(isConnected(p))}
+                className={btnClass(linked)}
                 title={
                   !canConnect ? 'Réservé aux rôles d’édition'
                     : !isConfigured(p) ? 'Connexion non activée sur le serveur'
@@ -149,7 +156,9 @@ export default function OAuthConnectButtons({ notify, userRole, configured = {},
               >
                 {busy === p.id
                   ? 'Redirection...'
-                  : `Connecter ${p.label} · ${isConnected(p) ? 'Reconnecter' : 'Connecter'}`}
+                  : linked
+                    ? `Reconnecter ${p.label}`
+                    : `Connecter ${p.label}`}
               </button>
               {!isConfigured(p) && (
                 <p className="text-[10px] text-stone-400">Non activée sur le serveur : utilisez la saisie manuelle.</p>
