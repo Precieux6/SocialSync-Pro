@@ -14,6 +14,15 @@ export const NETWORKS = [
 ];
 
 const NONE = 'none';
+const labelOf = (id) => NETWORKS.find((n) => n.id === id)?.label || id;
+
+// Une publication principale et ses déclinaisons forment un groupe
+const groupRoot = (p) => p.source_post_id || p.id;
+const needsValidation = (p) =>
+  p.status !== 'publie'
+  && Boolean(p.ai_generated_at)
+  && !p.reviewed_at
+  && String(p.caption || '').trim().length > 0;
 
 const sameContent = (a, b) =>
   a.source_post_id
@@ -56,9 +65,13 @@ export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
     ? null
     : focused || dayPosts.find((p) => p.platform === platform) || null;
   const network = current ? current.platform : platform;
-  const netLabel = NETWORKS.find((n) => n.id === network)?.label || network;
+  const netLabel = labelOf(network);
   const theme = themes[startOfWeek(date)] || 'Thème à définir';
   const postsForNetwork = dayPosts.filter((p) => p.platform === network);
+
+  // Groupe de la publication courante : la source et toutes ses déclinaisons
+  const group = current ? dayPosts.filter((p) => groupRoot(p) === groupRoot(current)) : [];
+  const toValidate = group.filter(needsValidation);
 
   const switchNetwork = (net) => {
     setPlatform(net);
@@ -115,12 +128,30 @@ export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
       await load();
       setPlatform(targetNet);
       setFocusId(r.post?.id || null);
-      const targetLabel = NETWORKS.find((n) => n.id === targetNet)?.label || targetNet;
-      notify(`Contenu décliné sur ${targetLabel}.`);
+      notify(`Contenu décliné sur ${labelOf(targetNet)}.`);
     } catch (e) {
       notify(e.message);
     } finally {
       setBusy(false);
+    }
+  };
+
+  // Validation de toutes les versions du groupe, une par une, puis rechargement
+  const validateGroup = async () => {
+    if (!toValidate.length || busy) return;
+    setBusy(true);
+    const done = [];
+    try {
+      for (const p of toValidate) {
+        await api.calendar.validate(p.id);
+        done.push(labelOf(p.platform));
+      }
+      notify(`Validé : ${done.join(', ')}.`);
+    } catch (e) {
+      notify(e.message);
+    } finally {
+      setBusy(false);
+      await load();
     }
   };
 
@@ -132,8 +163,6 @@ export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
     setFocusId(null);
   };
 
-  // Après suppression d'un short, retour au calendrier par navigation interne.
-  // CalendarPage recharge alors ses données : pas de rechargement complet de l'application.
   const onShortDeleted = () => onBack();
 
   if (!ready) return <p className="text-xs text-stone-500">Chargement...</p>;
@@ -224,6 +253,25 @@ export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
                 </button>
               );
             })}
+          </div>
+        )}
+
+        {canEdit && current && group.length > 1 && (
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-[#E2D5C3]">
+            <div className="text-[11px] text-stone-600">
+              <span className="font-bold text-stone-800">Même publication sur :</span>{' '}
+              {group.map((g) => `${labelOf(g.platform)} (${g.reviewed_at ? 'validé' : g.ai_generated_at ? 'à valider' : 'à rédiger'})`).join(' · ')}
+            </div>
+            {toValidate.length > 0 && (
+              <button
+                type="button"
+                onClick={validateGroup}
+                disabled={busy}
+                className="px-4 py-2 rounded-xl bg-emerald-700 text-white text-xs font-bold shadow hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
+              >
+                {busy ? 'Validation...' : `Valider les ${toValidate.length} version(s)`}
+              </button>
+            )}
           </div>
         )}
 
