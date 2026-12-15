@@ -3,12 +3,13 @@ name: SocialSync jobs
 on:
   schedule:
     - cron: '*/10 * * * *'   # publication et rédaction des semaines
-    - cron: '5 * * * *'      # rappels de tournage, purge du cache média (> 10 j) et des clips (> 14 j)
+    - cron: '5 * * * *'      # rappels de tournage, purge du cache média et des clips
     - cron: '15 * * * *'     # import des commentaires (Facebook, Instagram, YouTube)
     - cron: '0 4 * * *'      # agent stratégique
     - cron: '30 3 * * *'     # renouvellement des jetons Meta
     - cron: '30 4 * * *'     # statistiques
     - cron: '30 5 * * *'     # rédaction automatique quotidienne
+    - cron: '45 2 * * *'     # réconciliation du stockage des sources (UTC)
   workflow_dispatch:
     inputs:
       job:
@@ -43,6 +44,7 @@ jobs:
               "30 3 * * *")   echo "paths=oauth-refresh" >> "$GITHUB_OUTPUT" ;;
               "30 4 * * *")   echo "paths=stats-job" >> "$GITHUB_OUTPUT" ;;
               "30 5 * * *")   echo "paths=content-job scripts-job" >> "$GITHUB_OUTPUT" ;;
+              "45 2 * * *")   echo "paths=storage-janitor" >> "$GITHUB_OUTPUT" ;;
               *)              echo "paths=publish-due week-jobs reminders" >> "$GITHUB_OUTPUT" ;;
             esac
           fi
@@ -66,13 +68,14 @@ jobs:
           # Délai maximal côté client, par tâche. Doit rester supérieur au délai serveur.
           timeout_for() {
             case "$1" in
-              scripts-job)   echo 290 ;;
-              content-job)   echo 230 ;;
-              week-jobs)     echo 90 ;;
-              publish-due)   echo 280 ;;
-              reminders)     echo 280 ;;
-              comments-sync) echo 120 ;;
-              *)             echo 120 ;;
+              scripts-job)       echo 290 ;;
+              content-job)       echo 230 ;;
+              week-jobs)         echo 90 ;;
+              publish-due)       echo 280 ;;
+              reminders)         echo 280 ;;
+              storage-janitor)   echo 280 ;;
+              comments-sync)     echo 120 ;;
+              *)                 echo 120 ;;
             esac
           }
 
@@ -96,19 +99,38 @@ jobs:
             [ "$(jq -r '.success // false' "$RESP" 2>/dev/null)" = "true" ]
           }
 
-          # Écrit le bilan de la purge dans le résumé de l'exécution GitHub
+          # Écrit le bilan des purges dans le résumé de l'exécution GitHub
           summarize_reminders() {
             [ -n "${GITHUB_STEP_SUMMARY:-}" ] || return 0
             {
               echo "### Rappels et purge du stockage"
               jq -r '
-                "- Médias purgés : \(.purgedMedia // "non renseigné")",
+                "- Sources purgées : \(.purgedMedia // "non renseigné") (erreurs : \(.mediaErrors // 0))",
+                "- Publications dissociées des sources : \(.detachedPosts // "non renseigné")",
                 "- Clips purgés : \(.purgedClips // "non renseigné")",
-                "- Clips conservés : \(.clipsKept // "non renseigné")",
-                "- Clips dissociés : \(.clipsUnlinked // "non renseigné")",
-                "- Erreur purge des clips : \(.clipsError // "aucune")",
-                "- Rappels envoyés : \(.sent // "non renseigné")",
-                "- Espaces en erreur : \(.errors // "non renseigné")"
+                "- Clips conservés (brouillon ou non publié) : \(.clipsKept // "non renseigné")",
+                "- Clips dissociés des publications publiées : \(.clipsUnlinked // "non renseigné")",
+                "- Erreurs clips : \(.clipsErrors // 0)",
+                "- Erreur configuration ou purge des clips : \(.clipsError // "aucune")",
+                "- Erreur purge des sources : \(.mediaError // "aucune")",
+                "- Rappels envoyés : \(.sent // "non renseigné")"
+              ' "$RESP" 2>/dev/null || echo "- Réponse non lisible"
+            } >> "$GITHUB_STEP_SUMMARY"
+          }
+
+          # Bilan de la réconciliation dans le résumé
+          summarize_janitor() {
+            [ -n "${GITHUB_STEP_SUMMARY:-}" ] || return 0
+            {
+              echo "### Réconciliation du stockage des sources"
+              jq -r '
+                "- Mode simulation : \(.dryRun // false)",
+                "- Objets listés : \(.listed // 0)",
+                "- Objets référencés : \(.referenced // 0)",
+                "- Objets orphelins trop récents (ignorés) : \(.young // 0)",
+                "- Orphelins trouvés : \(.orphans // 0)",
+                "- Orphelins supprimés : \(.deleted // 0)",
+                "- Erreurs : \(.errors // 0)"
               ' "$RESP" 2>/dev/null || echo "- Réponse non lisible"
             } >> "$GITHUB_STEP_SUMMARY"
           }
@@ -158,9 +180,10 @@ jobs:
                 echo "Échec de $job (success = false)"
                 failed=1
               fi
-              if [ "$job" = "reminders" ]; then
-                summarize_reminders
-              fi
+              case "$job" in
+                reminders)       summarize_reminders ;;
+                storage-janitor) summarize_janitor ;;
+              esac
             fi
             echo
           done
