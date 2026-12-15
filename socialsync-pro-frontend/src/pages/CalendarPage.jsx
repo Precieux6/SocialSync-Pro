@@ -169,9 +169,10 @@ export default function CalendarPage({ notify }) {
     }
   }, [from, to]);
 
+  // Données rechargées au montage, puis à chaque retour du détail d'un jour (la grille reflète alors l'état réel)
   useEffect(() => {
-    load();
-  }, [load]);
+    if (!route) load();
+  }, [load, route]);
 
   useEffect(() => {
     if (scrollToToday && todayRef.current) {
