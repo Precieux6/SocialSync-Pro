@@ -2,29 +2,33 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../../services/api';
 
-const POLL_MS = 5000;
+const POLL_MS = 3000;
 
 const STATUS = {
   queued: { label: 'En file d\'attente', style: 'bg-amber-100 text-amber-800 border-amber-200' },
-  running: { label: 'Découpe en cours', style: 'bg-amber-100 text-amber-800 border-amber-200' },
+  running: { label: 'En cours', style: 'bg-amber-100 text-amber-800 border-amber-200' },
   done: { label: 'Terminé', style: 'bg-emerald-100 text-emerald-800 border-emerald-200' },
   failed: { label: 'Échec', style: 'bg-red-100 text-red-700 border-red-200' },
 };
 
-const formatDuration = (sec) => {
-  if (!Number.isFinite(sec) || sec <= 0) return '';
-  if (sec < 60) return `${Math.round(sec)} s`;
-  return `${Math.floor(sec / 60)} min ${String(Math.round(sec % 60)).padStart(2, '0')} s`;
+const LEVEL_STYLE = {
+  info: 'text-stone-600',
+  warn: 'text-amber-700',
+  error: 'text-red-700 font-bold',
 };
 
 const formatDateTime = (iso) => {
   if (!iso) return '';
   const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return '';
-  return d.toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' });
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'medium' });
 };
 
-// Résumé lisible du résultat d'un job terminé. Tolère un résultat absent ou partiel.
+const formatTime = (iso) => {
+  if (!iso) return '';
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? '' : d.toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+};
+
 const summaryOf = (result) => {
   if (!result || typeof result !== 'object') return null;
   const parts = [
@@ -32,18 +36,17 @@ const summaryOf = (result) => {
     `${result.replaced ?? 0} remplacé(s)`,
     `${result.alreadyDone ?? 0} déjà présent(s)`,
   ];
-  if (result.conflicts > 0) parts.push(`${result.conflicts} conflit(s) ignoré(s)`);
-  const duration = formatDuration(result.durationSec);
-  if (duration) parts.push(duration);
+  if (result.conflicts > 0) parts.push(`${result.conflicts} ignoré(s)`);
   return parts.join(' · ');
 };
 
-// Découpe d'une « Vidéo long format » en deux shorts. Visible pour tous les membres de l'espace.
+// Découpe d'une « Vidéo long format » en deux shorts, avec progression en direct.
 export default function ShortsPanel({ postId, hasVideo, canEdit, notify, onFinished }) {
   const [data, setData] = useState(null);
   const [loadError, setLoadError] = useState(null);
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState(null);
+  const [showLog, setShowLog] = useState(false);
   const wasActive = useRef(false);
 
   const load = useCallback(async () => {
@@ -64,14 +67,14 @@ export default function ShortsPanel({ postId, hasVideo, canEdit, notify, onFinis
 
   const active = Boolean(data?.active);
 
-  // Rafraîchissement automatique tant qu'un job est en cours
+  // Relecture du statut toutes les 3 secondes tant qu'un job est en cours
   useEffect(() => {
     if (!active) return undefined;
     const timer = setInterval(load, POLL_MS);
     return () => clearInterval(timer);
   }, [active, load]);
 
-  // Quand un job passe de « en cours » à « terminé », on recharge la publication parente
+  // Fin d'un job : rechargement de la publication parente
   useEffect(() => {
     if (wasActive.current && !active && onFinished) onFinished();
     wasActive.current = active;
@@ -83,7 +86,7 @@ export default function ShortsPanel({ postId, hasVideo, canEdit, notify, onFinis
     setStartError(null);
     try {
       await api.shorts.start(postId);
-      notify('Découpe lancée. Les shorts apparaîtront en brouillon à valider.');
+      notify('Découpe lancée. La progression s\'affiche ci-dessous.');
       await load();
     } catch (e) {
       setStartError(e.message);
@@ -97,11 +100,7 @@ export default function ShortsPanel({ postId, hasVideo, canEdit, notify, onFinis
     return (
       <div className="p-3 bg-red-50 border border-red-200 text-red-700 text-xs rounded-xl flex items-center justify-between gap-3">
         <span>Découpe indisponible : {loadError}</span>
-        <button
-          type="button"
-          onClick={load}
-          className="px-3 py-1.5 rounded-lg bg-white border border-red-200 font-bold"
-        >
+        <button type="button" onClick={load} className="px-3 py-1.5 rounded-lg bg-white border border-red-200 font-bold">
           Réessayer
         </button>
       </div>
@@ -110,9 +109,14 @@ export default function ShortsPanel({ postId, hasVideo, canEdit, notify, onFinis
 
   if (!data) return <p className="text-xs text-stone-500">Chargement des découpes...</p>;
 
+  const current = data.current || null;
   const latest = data.jobs?.[0] || null;
   const disabled = !canEdit || !hasVideo || active || starting;
-  const summary = latest?.status === 'done' ? summaryOf(latest.result) : null;
+  const percent = current ? Math.max(0, Math.min(100, Number(current.progress) || 0)) : 0;
+  const isFailed = latest?.status === 'failed';
+  const isDone = latest?.status === 'done';
+  const barColor = isFailed ? 'bg-red-600' : isDone ? 'bg-emerald-600' : 'bg-stone-900';
+  const lastEvent = current?.events?.length ? current.events[current.events.length - 1] : null;
 
   return (
     <section className="rounded-2xl border border-[#E2D5C3] bg-[#F4EFE6]/70 p-4 space-y-3">
@@ -122,7 +126,7 @@ export default function ShortsPanel({ postId, hasVideo, canEdit, notify, onFinis
             Shorts depuis cette vidéo
           </label>
           <span className="text-[10px] text-stone-500">
-            Deux temps forts choisis par l'IA, créés en brouillon (mercredi et samedi), sur les 4 réseaux.
+            Deux temps forts choisis par l'IA (mercredi et samedi), créés en brouillon sur les 4 réseaux.
           </span>
         </div>
 
@@ -143,34 +147,74 @@ export default function ShortsPanel({ postId, hasVideo, canEdit, notify, onFinis
         )}
       </div>
 
-      {startError && (
-        <p className="text-[11px] text-red-700">Lancement impossible : {startError}</p>
-      )}
+      {startError && <p className="text-[11px] text-red-700">Lancement impossible : {startError}</p>}
 
       {latest && (
-        <div className="space-y-1.5">
+        <div className="space-y-2">
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <span className={`px-2 py-0.5 rounded-full border font-bold ${STATUS[latest.status]?.style || 'bg-stone-100 text-stone-700 border-stone-200'}`}>
               {STATUS[latest.status]?.label || latest.status}
             </span>
             <span className="text-stone-500">{formatDateTime(latest.created_at)}</span>
-            {summary && <span className="text-stone-700">{summary}</span>}
+            {isDone && latest.result && <span className="text-stone-700">{summaryOf(latest.result)}</span>}
           </div>
 
-          {latest.status === 'failed' && latest.error && (
-            <p className="text-[11px] text-red-700">{latest.error}</p>
+          {(active || isFailed) && (
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] font-bold text-stone-800">
+                <span>Progression</span>
+                <span className="tabular-nums">{percent} %</span>
+              </div>
+              <div className="w-full h-2.5 bg-[#E8DFC9] rounded-full overflow-hidden">
+                <div
+                  className={`h-full transition-all duration-500 ease-out ${barColor}`}
+                  style={{ width: `${percent}%` }}
+                />
+              </div>
+            </div>
           )}
 
           {active && (
-            <p className="text-[11px] text-stone-600">
-              Le traitement prend plusieurs minutes (analyse, découpe, rédaction). Cette page se met à jour seule.
+            <p className="text-[12px] text-stone-800 bg-white border border-[#E2D5C3] rounded-lg px-3 py-2">
+              <strong>En cours :</strong> {current?.step || 'préparation'}
+              {lastEvent && (
+                <span className="block text-[10px] text-stone-500 mt-0.5">
+                  {formatTime(lastEvent.at)} · {lastEvent.message}
+                </span>
+              )}
             </p>
           )}
-        </div>
-      )}
 
-      {loadError && (
-        <p className="text-[11px] text-red-700">Mise à jour impossible : {loadError}</p>
+          {isFailed && (
+            <div className="p-2.5 bg-red-50 border border-red-200 rounded-lg text-[11px] text-red-800 space-y-1">
+              <p><strong>Échec à l'étape :</strong> {latest.failed_step || current?.failedStep || 'inconnue'}</p>
+              <p>{latest.error}</p>
+              <p className="text-[10px] text-red-700">Corrigez la cause, puis relancez la découpe.</p>
+            </div>
+          )}
+
+          {current?.events?.length > 0 && (
+            <div>
+              <button
+                type="button"
+                onClick={() => setShowLog((v) => !v)}
+                className="text-[11px] font-bold text-stone-700 hover:text-stone-900 underline underline-offset-2"
+              >
+                {showLog ? 'Masquer le journal' : `Voir le journal (${current.events.length})`}
+              </button>
+              {showLog && (
+                <ol className="mt-2 max-h-56 overflow-y-auto bg-white border border-[#E2D5C3] rounded-lg divide-y divide-[#E2D5C3]">
+                  {current.events.map((e, i) => (
+                    <li key={`${e.at}-${i}`} className={`px-3 py-1.5 text-[11px] ${LEVEL_STYLE[e.level] || 'text-stone-600'}`}>
+                      <span className="text-stone-400 tabular-nums mr-2">{formatTime(e.at)}</span>
+                      {e.message}
+                    </li>
+                  ))}
+                </ol>
+              )}
+            </div>
+          )}
+        </div>
       )}
 
       {!hasVideo && (
