@@ -84,7 +84,7 @@ async function request(path, { method = 'GET', body, space, timeoutMs } = {}) {
   // Garde-fou : une écriture dans un espace exige un espace explicite
   const isWrite = method !== 'GET';
   if (spaceScoped && isWrite && !activeSpaceId) {
-    throw new ApiError("Aucun espace sélectionné. Rechargez la page avant de modifier des données.");
+    throw new ApiError('Aucun espace sélectionné. Rechargez la page avant de modifier des données.');
   }
 
   const { headers } = await authHeaders({ space: spaceScoped });
@@ -126,7 +126,7 @@ export function uploadFileWithProgress(bucket, path, file, onProgress) {
   return (async () => {
     onProgress?.({ percent: 3, stage: 'Préparation et vérification du quota...' });
 
-    // Pour les vidéos, demande au backend si Cloudflare R2 est sélectionné (> 50 Mo)
+    // Pour les vidéos, demande au backend si Cloudflare R2 est sélectionné
     if (bucket === 'videos' || file.type?.startsWith('video/')) {
       const presign = await request('/media/presign-upload', {
         method: 'POST',
@@ -252,9 +252,11 @@ export const api = {
 
   account: {
     status: () => request('/account/status', { space: false }),
-    deactivate: (confirm) => request('/account/deactivate', { method: 'POST', body: { confirm }, space: false }),
+    deactivate: (confirm, dissolveTeam = false) =>
+      request('/account/deactivate', { method: 'POST', body: { confirm, dissolveTeam }, space: false }),
     reactivate: () => request('/account/reactivate', { method: 'POST', space: false }),
-    deleteNow: (confirm) => request('/account', { method: 'DELETE', body: { confirm }, space: false }),
+    deleteNow: (confirm, dissolveTeam = false) =>
+      request('/account', { method: 'DELETE', body: { confirm, dissolveTeam }, space: false }),
   },
 
   team: {
@@ -266,6 +268,8 @@ export const api = {
     setMemberRole: (userId, role) =>
       request(`/team/members/${userId}/role`, { method: 'POST', body: { role } }),
     removeMember: (userId) => request(`/team/members/${userId}`, { method: 'DELETE' }),
+    transfer: (userId, oldRole) =>
+      request('/team/transfer', { method: 'POST', body: { userId, oldRole } }),
     acceptInvitations: () => request('/team/accept', { method: 'POST', space: false }),
   },
 
