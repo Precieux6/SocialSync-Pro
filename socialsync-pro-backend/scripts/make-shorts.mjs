@@ -51,7 +51,7 @@ const NETWORKS = ['instagram', 'facebook', 'tiktok', 'youtube'];
 const SLOTS = [{ name: 'temps_fort_1', offset: 2 }, { name: 'temps_fort_2', offset: 5 }];
 const SHORT_PUBLISH_TIME = process.env.SHORT_PUBLISH_TIME || '18:00';
 
-const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
 const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || 'gemini-3.5-flash-lite';
 const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
 const CLAUDE_MAX_ATTEMPTS = 2;
