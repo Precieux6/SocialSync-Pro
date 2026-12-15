@@ -1,8 +1,8 @@
 // socialsync-pro-backend/scripts/progress.js
 // Suivi de progression d'une découpe de shorts.
 // Chaque étape a un poids : la progression globale est la somme des étapes terminées
-// et de la fraction de l'étape en cours. Les écritures sont regroupées : au plus une
-// écriture toutes les 1,5 s, sauf pour les événements importants (début, fin, erreur).
+// et de la fraction de l'étape en cours. Les écritures sont espacées d'au moins 1,5 s,
+// sauf pour les événements importants (début, fin, erreur), écrits immédiatement.
 const STEP_WEIGHTS = {
   preparation: 5,
   gemini: 10,
@@ -13,17 +13,16 @@ const STEP_WEIGHTS = {
   delivery: 10,
 };
 
-const ORDER = Object.keys(STEP_WEIGHTS);
 const MAX_EVENTS = 200;
 const MIN_WRITE_INTERVAL_MS = 1500;
 
 export function createProgress({ db, jobId }) {
-  let completed = 0;          // poids cumulé des étapes terminées
-  let current = null;         // { name, fraction }
-  let label = 'En file d\'attente';
+  let completed = 0;     // poids cumulé des étapes terminées
+  let current = null;    // { name, fraction } : étape en cours
+  let label = "En file d'attente";
   let events = [];
   let lastWrite = 0;
-  let pending = null;
+  let pendingTimer = null;
 
   const percent = () => {
     const partial = current ? (STEP_WEIGHTS[current.name] || 0) * (current.fraction || 0) : 0;
@@ -32,16 +31,21 @@ export function createProgress({ db, jobId }) {
 
   const persist = async ({ force = false, failedStep = null } = {}) => {
     const now = Date.now();
+
+    // Écriture différée : une seule écriture en attente à la fois
     if (!force && now - lastWrite < MIN_WRITE_INTERVAL_MS) {
-      pending = pending || setTimeout(() => {
-        pending = null;
-        persist({ force: true });
-      }, MIN_WRITE_INTERVAL_MS);
+      if (!pendingTimer) {
+        pendingTimer = setTimeout(() => {
+          pendingTimer = null;
+          persist({ force: true });
+        }, MIN_WRITE_INTERVAL_MS);
+      }
       return;
     }
-    if (pending) {
-      clearTimeout(pending);
-      pending = null;
+
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      pendingTimer = null;
     }
     lastWrite = now;
 
@@ -57,9 +61,9 @@ export function createProgress({ db, jobId }) {
   };
 
   return {
-    // Démarre une étape. fraction est fixé à 0 ; utiliser advance() pour avancer dans l'étape.
+    // Démarre une étape. Le poids de l'étape est ajouté à la progression à sa fin.
     start(name, text) {
-      if (!STEP_WEIGHTS[name]) throw new Error(`étape de progression inconnue : ${name}`);
+      if (!(name in STEP_WEIGHTS)) throw new Error(`étape de progression inconnue : ${name}`);
       current = { name, fraction: 0 };
       label = text;
       this.event('info', text);
@@ -98,16 +102,21 @@ export function createProgress({ db, jobId }) {
       return persist({ force: true, failedStep });
     },
 
-    // Écrit immédiatement l'état courant (utilisé en fin de traitement).
+    // Écrit immédiatement l'état courant.
     flush() {
       return persist({ force: true });
     },
 
     percent,
+
+    // Journal lisible par main() au moment de l'enregistrement final.
+    get events() {
+      return events.slice(-MAX_EVENTS);
+    },
+
+    // Nom de l'étape en cours, ou null.
     get step() {
       return current?.name || null;
     },
   };
 }
-
-export const PROGRESS_ORDER = ORDER;
