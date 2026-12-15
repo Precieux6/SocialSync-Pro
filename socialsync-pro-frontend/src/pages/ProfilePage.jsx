@@ -6,6 +6,7 @@ import { supabase } from '../supabaseClient';
 import { ClaudeKeyForm, ReferenceCalendarForm } from '../components/setup/SetupForms';
 import CallToActionsManager from '../components/setup/CallToActionsManager';
 import ShortsPlanForm from '../components/setup/ShortsPlanForm';
+import OwnershipTransfer from '../components/setup/OwnershipTransfer';
 import WeeklyTemplate from '../components/template/WeeklyTemplate';
 
 export const TIMEZONES = [
@@ -36,7 +37,7 @@ export default function ProfilePage({ notify }) {
   const [teamCount, setTeamCount] = useState(null);
   const [dissolveChecked, setDissolveChecked] = useState(false);
 
-  // Une équipe existe-t-elle encore dans mon espace ? Elle conditionne la désactivation.
+  // Propriétaire d'un espace qui compte encore des membres
   const hasTeam = Boolean(isOwner) && teamCount !== null && teamCount > 0;
 
   useEffect(() => {
@@ -69,7 +70,10 @@ export default function ProfilePage({ notify }) {
   };
 
   const loadTeam = async () => {
-    if (!isOwner) return;
+    if (!isOwner) {
+      setTeamCount(0);
+      return;
+    }
     try {
       const r = await api.team.members();
       setTeamCount((r.members || []).length);
@@ -206,7 +210,7 @@ export default function ProfilePage({ notify }) {
   const isDeactivated = Boolean(accountState?.deactivatedAt);
   const confirmOk = confirmText.trim().toUpperCase() === 'SUPPRIMER'
     || confirmText.trim().toLowerCase() === (profileData.email || user?.email || '').toLowerCase();
-  // Propriétaire avec une équipe : il faut choisir une option avant toute désactivation ou suppression
+  // Avec une équipe, la case de dissolution est obligatoire avant toute désactivation ou suppression
   const teamBlocks = hasTeam && !dissolveChecked;
 
   return (
@@ -346,6 +350,30 @@ export default function ProfilePage({ notify }) {
         <div className="pt-6 border-t-2 border-red-200 space-y-4">
           <h4 className="font-serif font-bold text-sm text-red-700">Zone de danger</h4>
 
+          {isOwner && hasTeam && !isDeactivated && (
+            <div className="space-y-3">
+              <p className="text-xs font-bold text-red-900">
+                Votre espace compte {teamCount} membre(s). Transférez la propriété avant de quitter, ou dissolvez l'équipe.
+              </p>
+              <OwnershipTransfer notify={notify} />
+              <div className="bg-white border border-red-200 rounded-2xl p-4 space-y-2">
+                <h5 className="text-xs font-bold text-red-800">Dissoudre l'équipe</h5>
+                <p className="text-[11px] text-stone-600">
+                  Tous les membres perdent l'accès à cet espace immédiatement. Leurs autres espaces restent accessibles.
+                </p>
+                <label className="flex items-start gap-2 text-[11px] text-stone-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={dissolveChecked}
+                    onChange={(e) => setDissolveChecked(e.target.checked)}
+                    className="mt-0.5 w-4 h-4 shrink-0"
+                  />
+                  <span>Je comprends que l'équipe sera dissoute immédiatement.</span>
+                </label>
+              </div>
+            </div>
+          )}
+
           {isDeactivated ? (
             <div className="bg-amber-50 border border-amber-200 rounded-2xl p-4 space-y-3">
               <p className="text-xs text-amber-900">
@@ -366,48 +394,20 @@ export default function ProfilePage({ notify }) {
               <p className="text-xs text-red-800">
                 La désactivation retire immédiatement votre accès. Votre compte est supprimé définitivement dans 30 jours, sauf réactivation.
               </p>
-
-              {hasTeam && (
-                <div className="space-y-3">
-                  <p className="text-xs font-bold text-red-900">
-                    Votre espace compte {teamCount} membre(s). Choisissez ce qu'il advient de l'équipe :
-                  </p>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <div className="bg-white border border-[#E2D5C3] rounded-2xl p-4 space-y-2 opacity-70">
-                      <h5 className="text-xs font-bold text-stone-900">Transférer la propriété</h5>
-                      <p className="text-[11px] text-stone-600">
-                        Un membre devient propriétaire de l'espace. Non disponible pour le moment.
-                      </p>
-                      <button type="button" disabled className="px-3 py-1.5 rounded-lg bg-[#F4EFE6] text-stone-500 text-[11px] font-bold">
-                        Bientôt disponible
-                      </button>
-                    </div>
-                    <div className="bg-white border border-red-200 rounded-2xl p-4 space-y-2">
-                      <h5 className="text-xs font-bold text-red-800">Dissoudre l'équipe</h5>
-                      <p className="text-[11px] text-stone-600">
-                        Tous les membres perdent l'accès à cet espace immédiatement. Leurs autres espaces restent accessibles.
-                      </p>
-                      <label className="flex items-start gap-2 text-[11px] text-stone-800 cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={dissolveChecked}
-                          onChange={(e) => setDissolveChecked(e.target.checked)}
-                          className="mt-0.5 w-4 h-4 shrink-0"
-                        />
-                        <span>Je comprends que l'équipe sera dissoute immédiatement.</span>
-                      </label>
-                    </div>
-                  </div>
-                </div>
-              )}
-
               <input
                 className={input}
                 placeholder={`Tapez SUPPRIMER ou ${profileData.email || user?.email || ''}`}
                 value={confirmText}
                 onChange={(e) => setConfirmText(e.target.value)}
               />
-              <div className="flex justify-end">
+              <div className="flex flex-wrap justify-end gap-2">
+                <button
+                  onClick={deleteNow}
+                  disabled={!confirmOk || dangerBusy || teamBlocks}
+                  className="px-5 py-2.5 rounded-xl bg-red-900 text-white text-xs font-bold disabled:opacity-50"
+                >
+                  Supprimer définitivement
+                </button>
                 <button
                   onClick={deactivate}
                   disabled={!confirmOk || dangerBusy || teamBlocks}
