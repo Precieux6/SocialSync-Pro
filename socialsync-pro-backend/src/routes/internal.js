@@ -1,12 +1,7 @@
 // socialsync-pro-backend/src/routes/internal.js
 import express from 'express';
 import crypto from 'crypto';
-import {
-  S3Client,
-  GetObjectCommand,
-  DeleteObjectCommand,
-  HeadObjectCommand,
-} from '@aws-sdk/client-s3';
+import { GetObjectCommand, ListObjectsV2Command } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { getSupabaseAdmin } from '../utils/supabaseAdmin.js';
 import { decryptSecret } from '../utils/crypto.js';
@@ -27,6 +22,7 @@ import { syncTikTokStats } from '../services/tiktokInsights.js';
 import { sendVideoReminders } from '../services/reminders.js';
 import { purgeExpiredClips } from '../services/clipPurge.js';
 import { syncComments } from '../services/commentsSync.js';
+import { deleteR2Object, getR2Client, objectExists } from '../services/r2Storage.js';
 
 const router = express.Router();
 
@@ -48,41 +44,13 @@ const VIDEO_BUCKET = process.env.SUPABASE_VIDEO_BUCKET || 'videos';
 const SIGNED_PUBLISH_URL_TTL_SEC = 1800; // 30 minutes pour le téléchargement par le réseau social
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-const R2_ENDPOINT = process.env.R2_ENDPOINT;
-const R2_BUCKET = process.env.R2_BUCKET;
-const R2_ACCESS_KEY_ID = process.env.R2_ACCESS_KEY_ID;
-const R2_SECRET_ACCESS_KEY = process.env.R2_SECRET_ACCESS_KEY;
-
-let cachedR2Client = null;
-
-function getR2Client() {
-  if (!(R2_ENDPOINT && R2_BUCKET && R2_ACCESS_KEY_ID && R2_SECRET_ACCESS_KEY)) {
-    return null;
-  }
-  if (!cachedR2Client) {
-    cachedR2Client = new S3Client({
-      region: 'auto',
-      endpoint: R2_ENDPOINT,
-      credentials: {
-        accessKeyId: R2_ACCESS_KEY_ID,
-        secretAccessKey: R2_SECRET_ACCESS_KEY,
-      },
-    });
-  }
-  return cachedR2Client;
-}
-
-function parseR2Uri(rawUrl) {
-  const str = String(rawUrl || '').trim();
-  if (!str.startsWith('r2://')) return null;
-  const withoutScheme = str.slice(5);
-  const slashIdx = withoutScheme.indexOf('/');
-  if (slashIdx <= 0) return null;
-  return {
-    bucket: withoutScheme.slice(0, slashIdx),
-    key: withoutScheme.slice(slashIdx + 1),
-  };
-}
+// Purge du cache des sources : lots bornés pour rester dans le temps d'une fonction
+const MEDIA_PURGE_BATCH = 100;
+// Réconciliation : objets sources de plus de 12 jours (rétention 10 jours + marge) sans référence
+const JANITOR_GRACE_DAYS = 12;
+const JANITOR_PAGE_SIZE = 1000;
+const JANITOR_MAX_PAGES = 20;
+const JANITOR_BUDGET_MS = 45_000;
 
 const PUBLISHERS = {
   instagram: publishInstagram,
@@ -117,6 +85,33 @@ function describeError(err) {
   return parts.join(' · ');
 }
 
+// Référence « r2://bucket/cle » -> { bucket, key }, ou null
+function parseR2Uri(rawUrl) {
+  const str = String(rawUrl || '').trim();
+  if (!str.startsWith('r2://')) return null;
+  const withoutScheme = str.slice(5);
+  const slashIdx = withoutScheme.indexOf('/');
+  if (slashIdx <= 0) return null;
+  return {
+    bucket: withoutScheme.slice(0, slashIdx),
+    key: withoutScheme.slice(slashIdx + 1),
+  };
+}
+
+// Lit toutes les lignes d'une requête paginée par tranches de 1000
+async function collectAll(buildQuery) {
+  const out = [];
+  let from = 0;
+  for (;;) {
+    const { data, error } = await buildQuery().range(from, from + 999);
+    if (error) throw new Error(error.message);
+    out.push(...(data || []));
+    if (!data || data.length < 1000) break;
+    from += 1000;
+  }
+  return out;
+}
+
 // Identifiants réseau d'un espace, déchiffrés uniquement côté serveur
 async function loadCredentials(admin, ownerId) {
   const { data, error } = await admin
@@ -129,20 +124,6 @@ async function loadCredentials(admin, ownerId) {
   const raw = decryptSecret(data?.social_accounts_encrypted);
   if (!raw) throw new Error('Comptes réseaux absents ou illisibles pour cet espace.');
   return JSON.parse(raw);
-}
-
-// Vérifie qu'un objet R2 existe. Retourne true/false ; une autre erreur (réseau, droits) est relancée.
-async function r2ObjectExists(bucket, key) {
-  const r2 = getR2Client();
-  if (!r2) throw new Error('Cloudflare R2 non configuré pour vérifier la vidéo.');
-  try {
-    await r2.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
-    return true;
-  } catch (err) {
-    const status = err?.$metadata?.httpStatusCode;
-    if (err?.name === 'NotFound' || err?.name === 'NoSuchKey' || status === 404) return false;
-    throw err;
-  }
 }
 
 // Erreur dédiée : la vidéo référencée n'existe plus dans le stockage. Traitée sans échec réseau.
@@ -161,14 +142,10 @@ async function resolvePublishablePost(admin, post) {
 
   const r2Target = parseR2Uri(post.video_url);
   if (r2Target) {
-    const r2 = getR2Client();
-    if (!r2) {
-      throw new Error('Cloudflare R2 non configuré pour signer la vidéo.');
-    }
-    const exists = await r2ObjectExists(r2Target.bucket, r2Target.key);
+    const exists = await objectExists(r2Target);
     if (!exists) throw new VideoMissingError();
     const signedUrl = await getSignedUrl(
-      r2,
+      getR2Client(),
       new GetObjectCommand({ Bucket: r2Target.bucket, Key: r2Target.key }),
       { expiresIn: SIGNED_PUBLISH_URL_TTL_SEC }
     );
@@ -234,65 +211,162 @@ async function recoverStuckPosts(admin, nowIso) {
   if (error) console.error('publish-due : récupération des posts bloqués :', error.message);
 }
 
-// Purge les entrées expirées (> 10 jours) de team_media_cache et supprime les objets associés
+// Supprime un objet de la source (R2 ou Supabase). Une suppression R2 d'un objet absent réussit.
+async function removeStoredObject(admin, bucket, path) {
+  if (bucket === process.env.R2_BUCKET) {
+    await deleteR2Object({ bucket, key: path });
+    return;
+  }
+  const { error } = await admin.storage.from(bucket).remove([path]);
+  if (error) throw new Error(`suppression ${bucket} : ${error.message}`);
+}
+
+// Retire le lien vers une source expirée des publications qui ne sont pas encore parties.
+// Les publications programmées ou en cours gardent leur lien : elles échoueront proprement à la publication.
+async function detachPosts(admin, row) {
+  const refs = [`r2://${row.bucket_name}/${row.storage_path}`, row.storage_path];
+  const { data, error } = await admin
+    .from('editorial_posts')
+    .update({ video_url: null, updated_at: new Date().toISOString() })
+    .eq('owner_id', row.owner_id)
+    .in('video_url', refs)
+    .not('status', 'in', '(programme,en_cours)')
+    .select('id');
+  if (error) throw new Error(`détachement des publications : ${error.message}`);
+  return (data || []).length;
+}
+
+// Purge les sources expirées (> 10 j). Chaque ligne est traitée seule : une erreur n'arrête pas les autres.
+// La ligne ne passe à « expired » qu'après suppression du fichier ET détachement des publications.
 async function purgeExpiredMediaCache(admin, nowIso) {
-  const { data: expiredRows, error } = await admin
+  const report = { purged: 0, detached: 0, errors: 0 };
+
+  const { data: rows, error } = await admin
     .from('team_media_cache')
-    .select('id, bucket_name, storage_path')
+    .select('id, owner_id, bucket_name, storage_path')
     .eq('status', 'active')
     .lte('expires_at', nowIso)
-    .limit(200);
+    .limit(MEDIA_PURGE_BATCH);
+  if (error) throw new Error(`lecture du cache expiré : ${error.message}`);
 
-  if (error) {
-    console.error('purge-media-cache : lecture impossible :', error.message);
-    return { purged: 0 };
-  }
-  if (!expiredRows || expiredRows.length === 0) {
-    return { purged: 0 };
-  }
-
-  const r2 = getR2Client();
-  const byBucket = new Map();
-  const failedIds = new Set();
-
-  for (const row of expiredRows) {
+  for (const row of rows || []) {
     if (!row.bucket_name || !row.storage_path) continue;
-    if (r2 && R2_BUCKET && row.bucket_name === R2_BUCKET) {
-      try {
-        await r2.send(new DeleteObjectCommand({ Bucket: row.bucket_name, Key: row.storage_path }));
-      } catch (err) {
-        // Objet non supprimé : la ligne reste « active » pour une nouvelle tentative
-        failedIds.add(row.id);
-        console.error('purge-media-cache : R2 non supprimé :', row.storage_path, err.message);
-      }
-    } else {
-      if (!byBucket.has(row.bucket_name)) byBucket.set(row.bucket_name, []);
-      byBucket.get(row.bucket_name).push({ id: row.id, path: row.storage_path });
+    try {
+      await removeStoredObject(admin, row.bucket_name, row.storage_path);
+      report.detached += await detachPosts(admin, row);
+
+      const { error: uErr } = await admin
+        .from('team_media_cache')
+        .update({ status: 'expired', deleted_at: nowIso })
+        .eq('id', row.id);
+      if (uErr) throw new Error(`mise à jour du cache : ${uErr.message}`);
+      report.purged += 1;
+    } catch (err) {
+      report.errors += 1;
+      console.error('purge-media-cache :', row.storage_path, describeError(err));
     }
   }
+  return report;
+}
 
-  for (const [bucket, items] of byBucket.entries()) {
-    const { error: rErr } = await admin.storage.from(bucket).remove(items.map((i) => i.path));
-    if (rErr) {
-      console.error(`purge-media-cache : suppression ${bucket} impossible :`, rErr.message);
-      items.forEach((i) => failedIds.add(i.id));
-    }
-  }
+// Clés R2 encore référencées : cache actif et publications vers des sources privées.
+async function referencedR2Keys(admin) {
+  const bucket = process.env.R2_BUCKET;
+  const keys = new Set();
 
-  const ids = expiredRows.map((r) => r.id).filter((id) => !failedIds.has(id));
-  if (ids.length === 0) return { purged: 0 };
-
-  const { error: uErr } = await admin
+  const cache = await collectAll(() => admin
     .from('team_media_cache')
-    .update({ status: 'expired', deleted_at: nowIso })
-    .in('id', ids);
+    .select('id, storage_path')
+    .eq('bucket_name', bucket)
+    .eq('status', 'active')
+    .order('id', { ascending: true }));
+  for (const row of cache) keys.add(row.storage_path);
 
-  if (uErr) {
-    console.error('purge-media-cache : mise à jour impossible :', uErr.message);
-    return { purged: 0 };
+  const posts = await collectAll(() => admin
+    .from('editorial_posts')
+    .select('id, video_url')
+    .like('video_url', `r2://${bucket}/%`)
+    .order('id', { ascending: true }));
+  for (const row of posts) {
+    const target = parseR2Uri(row.video_url);
+    if (target) keys.add(target.key);
   }
+  return keys;
+}
 
-  return { purged: ids.length };
+// GET|POST /api/internal/storage-janitor : supprime les objets sources orphelins (sans ligne active
+// ni publication), plus vieux que la marge de sécurité. ?dry=1 (ou dryRun dans le corps) : simulation.
+async function storageJanitorJob(req, res) {
+  if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
+
+  const dryRun = req.query?.dry === '1' || req.body?.dryRun === true;
+  const t0 = Date.now();
+
+  try {
+    const admin = getSupabaseAdmin();
+    const r2 = getR2Client();
+    const bucket = process.env.R2_BUCKET;
+    const referenced = await referencedR2Keys(admin);
+    const cutoff = Date.now() - JANITOR_GRACE_DAYS * 86_400_000;
+
+    const report = {
+      dryRun,
+      referenced: referenced.size,
+      listed: 0,
+      young: 0,
+      orphans: 0,
+      deleted: 0,
+      errors: 0,
+      budgetReached: false,
+      details: [],
+    };
+
+    let token;
+    let pages = 0;
+    do {
+      if (Date.now() - t0 > JANITOR_BUDGET_MS) {
+        report.budgetReached = true;
+        break;
+      }
+
+      const page = await r2.send(new ListObjectsV2Command({
+        Bucket: bucket,
+        Prefix: 'spaces/',
+        MaxKeys: JANITOR_PAGE_SIZE,
+        ContinuationToken: token,
+      }));
+      pages += 1;
+
+      for (const obj of page.Contents || []) {
+        report.listed += 1;
+        if (!obj.Key || referenced.has(obj.Key)) continue;
+        if (!obj.LastModified || obj.LastModified.getTime() > cutoff) {
+          report.young += 1;
+          continue;
+        }
+
+        report.orphans += 1;
+        if (dryRun) continue;
+
+        try {
+          await deleteR2Object({ bucket, key: obj.Key });
+          report.deleted += 1;
+        } catch (err) {
+          report.errors += 1;
+          if (report.details.length < MAX_DETAILS) {
+            report.details.push(`${obj.Key} : ${describeError(err)}`);
+          }
+        }
+      }
+
+      token = page.IsTruncated ? page.NextContinuationToken : undefined;
+    } while (token && pages < JANITOR_MAX_PAGES);
+
+    res.json({ success: true, ...report });
+  } catch (err) {
+    console.error('storage-janitor :', describeError(err));
+    res.status(500).json({ success: false, error: 'Erreur interne du job.', detail: describeError(err) });
+  }
 }
 
 // Vérifie qu'une publication est toujours prête à partir : validée et non modifiée depuis.
@@ -866,8 +940,9 @@ async function commentsSyncJob(req, res) {
 }
 
 // GET|POST /api/internal/reminders : rappels de tournage, purge du cache média expiré (> 10 j),
-// purge des clips de shorts expirés (> 14 j).
+// purge des clips de shorts expirés (> 14 j, hors brouillons).
 // Coupure d'urgence : REMINDERS_ENABLED=false désactive l'envoi des rappels (les purges restent actives).
+// Chaque purge est isolée : son erreur est rapportée dans le résumé, sans bloquer les autres.
 async function remindersJob(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
 
@@ -877,13 +952,19 @@ async function remindersJob(req, res) {
     const nowIso = new Date().toISOString();
     const remindersEnabled = String(process.env.REMINDERS_ENABLED ?? 'true').trim().toLowerCase() !== 'false';
 
-    const purge = await purgeExpiredMediaCache(admin, nowIso);
+    let media = { purged: 0, detached: 0, errors: 0 };
+    let mediaError = null;
+    try {
+      media = await purgeExpiredMediaCache(admin, nowIso);
+    } catch (err) {
+      mediaError = describeError(err);
+      console.error('reminders : purge des sources :', mediaError);
+    }
 
-    // La purge des clips ne doit jamais bloquer les rappels : son erreur est seulement signalée
-    let clips = { deleted: 0 };
+    let clips = null;
     let clipsError = null;
     try {
-      clips = await purgeExpiredClips({ admin, r2: getR2Client() });
+      clips = await purgeExpiredClips({ admin });
     } catch (err) {
       clipsError = describeError(err);
       console.error('reminders : purge des clips :', clipsError);
@@ -894,10 +975,14 @@ async function remindersJob(req, res) {
       spaces: 0,
       sent: 0,
       errors: 0,
-      purgedMedia: purge.purged,
-      purgedClips: clips.deleted ?? 0,
-      clipsKept: clips.kept ?? 0,
-      clipsUnlinked: clips.unlinked ?? 0,
+      purgedMedia: media.purged,
+      detachedPosts: media.detached,
+      mediaErrors: media.errors,
+      mediaError,
+      purgedClips: clips?.deleted ?? 0,
+      clipsKept: clips?.kept ?? 0,
+      clipsUnlinked: clips?.unlinked ?? 0,
+      clipsErrors: clips?.errors ?? 0,
       clipsError,
     };
 
@@ -946,5 +1031,7 @@ router.get('/comments-sync', commentsSyncJob);
 router.post('/comments-sync', commentsSyncJob);
 router.get('/reminders', remindersJob);
 router.post('/reminders', remindersJob);
+router.get('/storage-janitor', storageJanitorJob);
+router.post('/storage-janitor', storageJanitorJob);
 
 export default router;
