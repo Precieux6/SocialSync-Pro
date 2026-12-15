@@ -1,88 +1,101 @@
 // socialsync-pro-backend/src/services/r2Storage.js
-// Gestion unifiée des objets Cloudflare R2 (bucket privé R2_BUCKET et bucket public R2_CLIPS_BUCKET).
+// Accès unifié aux objets Cloudflare R2 : bucket privé (R2_BUCKET, vidéos sources)
+// et bucket public (R2_CLIPS_BUCKET, clips de shorts).
+// Règle : une erreur de configuration ou de suppression n'est jamais avalée.
+// Seule l'absence de l'objet (déjà supprimé) compte comme un succès.
 import { DeleteObjectCommand, HeadObjectCommand, S3Client } from '@aws-sdk/client-s3';
 
-const r2Client = new S3Client({
-  region: 'auto',
-  endpoint: process.env.R2_ENDPOINT,
-  credentials: {
-    accessKeyId: process.env.R2_ACCESS_KEY_ID,
-    secretAccessKey: process.env.R2_SECRET_ACCESS_KEY,
-  },
-});
-
-/**
- * Résout le bucket et la clé R2 à partir d'une référence `r2://bucket/key`,
- * d'une URL publique `https://.../shorts/...`, ou d'une clé relative `shorts/...`.
- */
-export function resolveR2Target(videoUrl) {
-  const raw = String(videoUrl || '').trim();
-  if (!raw) return null;
-
-  // Format interne privé : r2://bucket/key
-  const r2Proto = /^r2:\/\/([^/]+)\/(.+)$/.exec(raw);
-  if (r2Proto) {
-    return { bucket: r2Proto[1], key: r2Proto[2] };
+export class R2ConfigError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'R2ConfigError';
   }
-
-  // Format URL publique : https://pub-xxx.r2.dev/shorts/<owner>/<id>.mp4
-  if (/^https?:\/\//i.test(raw)) {
-    try {
-      const parsed = new URL(raw);
-      const key = parsed.pathname.replace(/^\/+/, '');
-      if (!key) return null;
-      const bucket = key.startsWith('shorts/')
-        ? process.env.R2_CLIPS_BUCKET
-        : process.env.R2_BUCKET;
-      return { bucket, key };
-    } catch {
-      return null;
-    }
-  }
-
-  // Format clé relative : shorts/<owner>/<id>.mp4
-  const cleanKey = raw.replace(/^\/+/, '');
-  const bucket = cleanKey.startsWith('shorts/')
-    ? process.env.R2_CLIPS_BUCKET
-    : process.env.R2_BUCKET;
-  return { bucket, key: cleanKey };
 }
 
-/**
- * Supprime un fichier sur Cloudflare R2 sans échouer s'il est déjà absent (NoSuchKey / 404).
- */
-export async function deleteR2VideoSafe(videoUrl) {
-  const target = resolveR2Target(videoUrl);
-  if (!target || !target.bucket || !target.key) {
-    return { deleted: false, reason: 'invalid_url' };
+let cachedClient = null;
+
+function requireEnv(name) {
+  const value = String(process.env[name] || '').trim();
+  if (!value) {
+    throw new R2ConfigError(`Cloudflare R2 mal configuré : ${name} absent sur le serveur.`);
+  }
+  return value;
+}
+
+export function getR2Client() {
+  if (!cachedClient) {
+    cachedClient = new S3Client({
+      region: 'auto',
+      endpoint: requireEnv('R2_ENDPOINT'),
+      credentials: {
+        accessKeyId: requireEnv('R2_ACCESS_KEY_ID'),
+        secretAccessKey: requireEnv('R2_SECRET_ACCESS_KEY'),
+      },
+    });
+  }
+  return cachedClient;
+}
+
+function publicBase() {
+  return String(process.env.R2_PUBLIC_BASE || '').trim().replace(/\/+$/, '');
+}
+
+// Référence stockée -> { bucket, key }, ou null si la forme n'est pas reconnue.
+// Formes acceptées : r2://bucket/cle (sources privées), URL publique R2_PUBLIC_BASE/cle (clips),
+// ou clé relative commençant par shorts/ ou spaces/.
+export function resolveR2Target(rawUrl) {
+  const str = String(rawUrl || '').trim();
+  if (!str) return null;
+
+  const proto = /^r2:\/\/([^/]+)\/(.+)$/.exec(str);
+  if (proto) return { bucket: proto[1], key: proto[2] };
+
+  const base = publicBase();
+  if (base && str.startsWith(`${base}/`)) {
+    const key = str.slice(base.length + 1).split('?')[0];
+    return key ? { bucket: requireEnv('R2_CLIPS_BUCKET'), key } : null;
   }
 
+  const relative = str.replace(/^\/+/, '');
+  if (relative.startsWith('shorts/')) return { bucket: requireEnv('R2_CLIPS_BUCKET'), key: relative };
+  if (relative.startsWith('spaces/')) return { bucket: requireEnv('R2_BUCKET'), key: relative };
+  return null;
+}
+
+// Refuse toute suppression hors des dossiers de l'espace demandé.
+export function assertOwnedKey(target, ownerId) {
+  const allowed = [`shorts/${ownerId}/`, `spaces/${ownerId}/`];
+  if (!allowed.some((prefix) => target.key.startsWith(prefix))) {
+    throw Object.assign(
+      new Error("Suppression refusée : ce fichier n'appartient pas à cet espace."),
+      { status: 403 }
+    );
+  }
+}
+
+function isNotFound(err) {
+  return err?.name === 'NoSuchKey'
+    || err?.name === 'NotFound'
+    || err?.$metadata?.httpStatusCode === 404;
+}
+
+// Supprime un objet. Un objet absent est considéré comme déjà supprimé : l'opération est idempotente.
+export async function deleteR2Object(target) {
   try {
-    await r2Client.send(new DeleteObjectCommand({
-      Bucket: target.bucket,
-      Key: target.key,
-    }));
-    return { deleted: true, bucket: target.bucket, key: target.key };
+    await getR2Client().send(new DeleteObjectCommand({ Bucket: target.bucket, Key: target.key }));
+    return { deleted: true };
   } catch (err) {
-    const code = err?.name || err?.Code || '';
-    const status = err?.$metadata?.httpStatusCode;
-    if (code === 'NoSuchKey' || code === 'NotFound' || status === 404) {
-      return { deleted: true, alreadyMissing: true, bucket: target.bucket, key: target.key };
-    }
+    if (isNotFound(err)) return { deleted: true, alreadyMissing: true };
     throw err;
   }
 }
 
-export async function existsOnR2(videoUrl) {
-  const target = resolveR2Target(videoUrl);
-  if (!target || !target.bucket || !target.key) return false;
+export async function objectExists(target) {
   try {
-    await r2Client.send(new HeadObjectCommand({
-      Bucket: target.bucket,
-      Key: target.key,
-    }));
+    await getR2Client().send(new HeadObjectCommand({ Bucket: target.bucket, Key: target.key }));
     return true;
-  } catch {
-    return false;
+  } catch (err) {
+    if (isNotFound(err)) return false;
+    throw err;
   }
 }
