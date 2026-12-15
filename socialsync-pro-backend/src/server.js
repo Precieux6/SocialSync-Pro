@@ -1,30 +1,10 @@
 // socialsync-pro-backend/src/server.js
+// Chaque route est chargée à sa première requête (voir lazyRoute) : un module défaillant
+// ne fait plus tomber toute l'API. Seule sa route répond 503, avec les en-têtes CORS.
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
 import dotenv from 'dotenv';
-
-import calendarRoutes from './routes/calendar.js';
-import videosRoutes from './routes/videos.js';
-import commentsRoutes from './routes/comments.js';
-import teamRoutes from './routes/team.js';
-import aiRoutes from './routes/ai.js';
-import mediaRoutes from './routes/media.js';
-import analyticsRoutes from './routes/analytics.js';
-import profileRoutes from './routes/profile.js';
-import setupRoutes from './routes/setup.js';
-import accountRoutes from './routes/account.js';
-import internalRoutes from './routes/internal.js';
-import examplesRoutes from './routes/examples.js';
-import remindersRoutes from './routes/reminders.js';
-import shortsRoutes from './routes/shorts.js';
-import shortsDeleteRoutes from './routes/shortsDelete.js';
-import authRoutes from './routes/auth.js';
-import incidentsRoutes from './routes/incidents.js';
-import templateRoutes from './routes/template.js';
-import ctasRoutes from './routes/ctas.js';
-import oauthRoutes, { internalRouter as oauthInternalRoutes } from './routes/oauth.js';
-
 import { requireAuth } from './middleware/auth.js';
 import { createLimiter } from './config/rateLimit.js';
 
@@ -33,6 +13,7 @@ dotenv.config();
 const app = express();
 const PORT = process.env.PORT || 5000;
 const IS_PROD = process.env.NODE_ENV === 'production';
+const ON_VERCEL = Boolean(process.env.VERCEL);
 
 // Vercel place l'application derrière un proxy : sans ce réglage, toutes les
 // requêtes partagent la même IP et les limiteurs bloquent tout le monde à la fois.
@@ -52,7 +33,37 @@ const allowedOrigins = Array.from(new Set([
   ...(!IS_PROD ? ['http://localhost:3000', 'http://localhost:5173'] : []),
 ]));
 
-if (!IS_PROD) console.log('allowedOrigins :', allowedOrigins);
+// Journalisé à chaque démarrage : permet de vérifier la liste réellement utilisée
+console.log('Origines autorisées (CORS) :', allowedOrigins.join(', '));
+
+// Charge une route à la première requête qui la concerne. En cas d'échec, seule cette route répond 503.
+// match permet de ne charger le module que pour certaines requêtes (ex. méthode DELETE).
+function lazyRoute(name, load, match = () => true) {
+  let router = null;
+  let failure = null;
+
+  return async (req, res, next) => {
+    if (!match(req)) return next();
+
+    if (!router && !failure) {
+      try {
+        router = await load();
+        if (typeof router !== 'function') throw new Error('export par défaut absent');
+      } catch (err) {
+        failure = err;
+        console.error(`Route « ${name} » non chargée :`, err?.message || err);
+      }
+    }
+
+    if (failure) {
+      return res.status(503).json({
+        success: false,
+        error: `Service temporairement indisponible (${name}). Consultez les journaux du serveur.`,
+      });
+    }
+    return router(req, res, next);
+  };
+}
 
 app.use(helmet());
 
@@ -105,38 +116,50 @@ app.use(['/api/team/invite', '/api/team/invitations'], createLimiter({
   message: "Trop d'invitations envoyées. Réessayez plus tard.",
 }));
 
+// Ne dépend d'aucun module métier : sert au diagnostic
 app.get('/api/health', (req, res) => {
   res.json({ status: 'OK', timestamp: new Date().toISOString() });
 });
 
-// Routes publiques, sans authentification utilisateur, donc avant requireAuth
-app.use('/api/auth', authRoutes);
-app.use('/api/reminders', remindersRoutes);
+// Routes publiques, sans authentification utilisateur
+app.use('/api/auth', lazyRoute('auth', () => import('./routes/auth.js').then((m) => m.default)));
+app.use('/api/reminders', lazyRoute('rappels', () => import('./routes/reminders.js').then((m) => m.default)));
 
 // OAuth : le démarrage applique requireAuth lui-même, le retour de Meta est protégé par le « state » signé
-app.use('/api/oauth', oauthRoutes);
+app.use('/api/oauth', lazyRoute('oauth', () => import('./routes/oauth.js').then((m) => m.default)));
 
 // Routes internes : protégées par CRON_SECRET, sans authentification utilisateur
-app.use('/api/internal', oauthInternalRoutes);
-app.use('/api/internal', internalRoutes);
+app.use('/api/internal', lazyRoute(
+  'oauth-refresh',
+  () => import('./routes/oauth.js').then((m) => m.internalRouter),
+  (req) => req.path === '/oauth-refresh'
+));
+app.use('/api/internal', lazyRoute('jobs', () => import('./routes/internal.js').then((m) => m.default)));
 
-// Les limites IA sont appliquées par utilisateur, à l'intérieur de aiRoutes
-app.use('/api/calendar', requireAuth, calendarRoutes);
-app.use('/api/videos', requireAuth, videosRoutes);
-app.use('/api/comments', requireAuth, commentsRoutes);
-app.use('/api/media', requireAuth, mediaRoutes);
-app.use('/api/analytics', requireAuth, analyticsRoutes);
-app.use('/api/team', requireAuth, teamRoutes);
-app.use('/api/ai', requireAuth, aiRoutes);
-app.use('/api/profile', requireAuth, profileRoutes);
-app.use('/api/setup', requireAuth, setupRoutes);
-app.use('/api/account', requireAuth, accountRoutes);
-app.use('/api/examples', requireAuth, examplesRoutes);
-app.use('/api/template', requireAuth, templateRoutes);
-app.use('/api/incidents', requireAuth, incidentsRoutes);
-app.use('/api/ctas', requireAuth, ctasRoutes);
-app.use('/api/shorts', requireAuth, shortsRoutes);
-app.use('/api/shorts', requireAuth, shortsDeleteRoutes);
+// Routes authentifiées. requireAuth s'applique une seule fois par requête.
+app.use('/api/calendar', requireAuth, lazyRoute('calendrier', () => import('./routes/calendar.js').then((m) => m.default)));
+app.use('/api/videos', requireAuth, lazyRoute('vidéos', () => import('./routes/videos.js').then((m) => m.default)));
+app.use('/api/comments', requireAuth, lazyRoute('commentaires', () => import('./routes/comments.js').then((m) => m.default)));
+app.use('/api/media', requireAuth, lazyRoute('médiathèque', () => import('./routes/media.js').then((m) => m.default)));
+app.use('/api/analytics', requireAuth, lazyRoute('statistiques', () => import('./routes/analytics.js').then((m) => m.default)));
+app.use('/api/team', requireAuth, lazyRoute('équipe', () => import('./routes/team.js').then((m) => m.default)));
+app.use('/api/ai', requireAuth, lazyRoute('ia', () => import('./routes/ai.js').then((m) => m.default)));
+app.use('/api/profile', requireAuth, lazyRoute('profil', () => import('./routes/profile.js').then((m) => m.default)));
+app.use('/api/setup', requireAuth, lazyRoute('configuration', () => import('./routes/setup.js').then((m) => m.default)));
+app.use('/api/account', requireAuth, lazyRoute('compte', () => import('./routes/account.js').then((m) => m.default)));
+app.use('/api/examples', requireAuth, lazyRoute('exemples', () => import('./routes/examples.js').then((m) => m.default)));
+app.use('/api/template', requireAuth, lazyRoute('modèle', () => import('./routes/template.js').then((m) => m.default)));
+app.use('/api/incidents', requireAuth, lazyRoute('signalements', () => import('./routes/incidents.js').then((m) => m.default)));
+app.use('/api/ctas', requireAuth, lazyRoute('call-to-action', () => import('./routes/ctas.js').then((m) => m.default)));
+
+// Shorts : la découpe (POST, GET) et la suppression (DELETE) sont deux modules distincts,
+// pour qu'une panne de l'un n'empêche pas l'autre.
+app.use(
+  '/api/shorts',
+  requireAuth,
+  lazyRoute('découpe des shorts', () => import('./routes/shorts.js').then((m) => m.default), (req) => req.method !== 'DELETE'),
+  lazyRoute('suppression des shorts', () => import('./routes/shortsDelete.js').then((m) => m.default), (req) => req.method === 'DELETE')
+);
 
 app.use((req, res) => {
   res.status(404).json({ success: false, error: 'Route introuvable.' });
@@ -147,6 +170,11 @@ app.use((err, req, res, next) => {
   res.status(500).json({ success: false, error: 'Erreur interne.' });
 });
 
-app.listen(PORT, () => {
-  console.log(`Serveur SocialSync Pro en écoute sur le port ${PORT}`);
-});
+// Sur Vercel, la plateforme gère l'écoute du port : on n'appelle listen qu'en local.
+if (!ON_VERCEL) {
+  app.listen(PORT, () => {
+    console.log(`Serveur SocialSync Pro en écoute sur le port ${PORT}`);
+  });
+}
+
+export default app;
