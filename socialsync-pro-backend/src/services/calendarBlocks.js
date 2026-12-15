@@ -1,7 +1,7 @@
 // socialsync-pro-backend/src/services/calendarBlocks.js
-// Dates du calendrier et réconciliation avec le modèle hebdomadaire.
-// Le modèle fait foi pour le réseau principal ; chaque publication principale reçoit
-// ses déclinaisons sur les autres réseaux. Une ligne déjà travaillée n'est jamais supprimée.
+// Calendrier : dates, et réconciliation avec le modèle hebdomadaire.
+// Une publication est identifiée par (propriétaire, date, réseau, format, slot_index).
+// slot_index numérote les publications d'un même format, sur un même réseau, un même jour.
 import { loadTemplate } from './weeklyTemplate.js';
 import {
   NETWORK_TIME_SHIFT_MIN,
@@ -16,6 +16,8 @@ const PARIS_TZ = 'Europe/Paris';
 const UNIQUE_VIOLATION = '23505';
 const CHUNK = 200;
 const FUTURE_DAYS = 90;
+const SELECT_COLUMNS =
+  'id, owner_id, post_date, format, platform, publish_time, slot_index, source_post_id, status, is_adhoc, reviewed_at, manual_edited_at, video_url, media_urls, caption, ai_generated_at';
 
 export const isValidIsoDate = (s) =>
   DATE_RE.test(String(s || '')) && !Number.isNaN(Date.parse(`${s}T00:00:00Z`));
@@ -54,7 +56,9 @@ export function monthRange(year, monthIndex) {
   return { from, to };
 }
 
-// Une ligne peut être retirée par le modèle seulement si personne n'a encore travaillé dessus
+const hhmm = (t) => String(t || '').slice(0, 5);
+
+// Une ligne peut être modifiée ou retirée par le modèle seulement si personne n'y a travaillé
 export const isRemovable = (r) =>
   r.status === 'brouillon'
   && !r.is_adhoc
@@ -62,9 +66,6 @@ export const isRemovable = (r) =>
   && !r.manual_edited_at
   && !r.video_url
   && !(Array.isArray(r.media_urls) && r.media_urls.length > 0);
-
-const SELECT_COLUMNS =
-  'id, post_date, format, platform, publish_time, source_post_id, status, is_adhoc, reviewed_at, manual_edited_at, video_url, media_urls, caption, ai_generated_at';
 
 async function selectRange(db, ownerId, from, to, onlyPrimary) {
   let q = db
@@ -80,12 +81,32 @@ async function selectRange(db, ownerId, from, to, onlyPrimary) {
   return data || [];
 }
 
+// Insère par tranches. En cas de collision sur une tranche, on insère ligne par ligne :
+// une seule collision ne fait plus disparaître les autres lignes.
 async function insertRows(db, rows) {
+  let inserted = 0;
   for (let i = 0; i < rows.length; i += CHUNK) {
-    const { error } = await db.from('editorial_posts').insert(rows.slice(i, i + CHUNK));
-    if (error && error.code !== UNIQUE_VIOLATION) throw new Error(`création : ${error.message}`);
+    const chunk = rows.slice(i, i + CHUNK);
+    const { data, error } = await db.from('editorial_posts').insert(chunk).select('id');
+    if (!error) {
+      inserted += data?.length ?? chunk.length;
+      continue;
+    }
+    if (error.code !== UNIQUE_VIOLATION) throw new Error(`création : ${error.message}`);
+
+    for (const row of chunk) {
+      const { data: one, error: e1 } = await db.from('editorial_posts').insert(row).select('id');
+      if (e1) {
+        if (e1.code === UNIQUE_VIOLATION) {
+          console.warn('calendrier : créneau déjà occupé, ligne ignorée', row.platform, row.post_date, row.format);
+          continue;
+        }
+        throw new Error(`création : ${e1.message}`);
+      }
+      inserted += one?.length ?? 1;
+    }
   }
-  return rows.length;
+  return inserted;
 }
 
 async function deleteRows(db, ownerId, ids) {
@@ -100,173 +121,143 @@ async function deleteRows(db, ownerId, ids) {
   return ids.length;
 }
 
-// Détache les déclinaisons conservées (travaillées) des publications supprimées : elles deviennent autonomes
-async function detachFrom(db, ownerId, ids) {
+async function clearSources(db, ownerId, ids) {
   for (let i = 0; i < ids.length; i += CHUNK) {
     const { error } = await db
       .from('editorial_posts')
       .update({ source_post_id: null })
       .eq('owner_id', ownerId)
-      .in('source_post_id', ids.slice(i, i + CHUNK));
+      .in('id', ids.slice(i, i + CHUNK));
     if (error) throw new Error(`détachement : ${error.message}`);
   }
 }
 
-// Créneaux du modèle pour une date : format -> liste des heures, dans l'ordre
-function templateSlots(template, date) {
-  const map = new Map();
-  for (const slot of template.days[dayIndexOf(date)] || []) {
-    if (!map.has(slot.format)) map.set(slot.format, []);
-    map.get(slot.format).push(slot.publish_time);
+// Avant de supprimer des publications principales : les déclinaisons libres sont retirées,
+// les déclinaisons travaillées deviennent autonomes (elles ne sont jamais perdues).
+async function releaseMirrors(db, ownerId, sourceIds) {
+  for (let i = 0; i < sourceIds.length; i += CHUNK) {
+    const { data, error } = await db
+      .from('editorial_posts')
+      .select(SELECT_COLUMNS)
+      .eq('owner_id', ownerId)
+      .in('source_post_id', sourceIds.slice(i, i + CHUNK));
+    if (error) throw new Error(`lecture des déclinaisons : ${error.message}`);
+
+    const rows = data || [];
+    await deleteRows(db, ownerId, rows.filter(isRemovable).map((r) => r.id));
+    await clearSources(db, ownerId, rows.filter((r) => !isRemovable(r)).map((r) => r.id));
   }
-  return map;
 }
 
-// Décide quelles publications principales libres retirer, et quelles heures réaligner
-function planPrimaries(template, primaries) {
+// Créneaux attendus pour une date et un format : { slot, time }
+function desiredSlots(template, date, format) {
+  const day = template.days[dayIndexOf(date)] || [];
+  return day
+    .filter((s) => s.format === format)
+    .map((s, i) => ({ slot: i, time: hhmm(s.publish_time) }));
+}
+
+// Compare les lignes existantes (un format, un jour) au modèle.
+// Une ligne libre n'est gardée que si son créneau et son heure correspondent ; les autres sont retirées.
+// Les lignes travaillées restent en place et occupent leur créneau.
+function planDay(template, date, format, rows) {
+  const desired = desiredSlots(template, date, format);
+  const locked = rows.filter((r) => !isRemovable(r));
+  const free = rows.filter(isRemovable);
+  const lockedSlots = new Set(locked.map((r) => r.slot_index));
+  const matched = new Set();
+  const deleteIds = [];
+
+  for (const row of free) {
+    const hit = desired.find((d) =>
+      d.slot === row.slot_index
+      && d.time === hhmm(row.publish_time)
+      && !lockedSlots.has(d.slot)
+      && !matched.has(d.slot));
+    if (hit) matched.add(hit.slot);
+    else deleteIds.push(row.id);
+  }
+
+  const inserts = desired.filter((d) => !lockedSlots.has(d.slot) && !matched.has(d.slot));
+  return { deleteIds, inserts };
+}
+
+function primaryRow(ownerId, date, format, slot, time) {
+  return {
+    owner_id: ownerId,
+    post_date: date,
+    week_num: isoWeekNumber(date),
+    day_index: dayIndexOf(date),
+    format,
+    platform: PRIMARY_NETWORK,
+    slot_index: slot,
+    publish_time: time,
+    brief: '',
+    status: 'brouillon',
+    is_adhoc: false,
+  };
+}
+
+// Aligne les publications principales de la plage sur le modèle
+async function reconcilePrimaries(db, ownerId, template, from, to) {
+  const rows = await selectRange(db, ownerId, from, to, true);
   const groups = new Map();
-  for (const p of primaries) {
-    const key = `${p.post_date}|${p.format}`;
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(p);
+  const keyOf = (date, format) => `${date}|${format}`;
+
+  for (const r of rows) {
+    const k = keyOf(r.post_date, r.format);
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k).push(r);
+  }
+  // Formats attendus par le modèle, même sans ligne existante
+  for (let date = from; date <= to; date = addDays(date, 1)) {
+    for (const s of template.days[dayIndexOf(date)] || []) {
+      const k = keyOf(date, s.format);
+      if (!groups.has(k)) groups.set(k, []);
+    }
   }
 
   const deleteIds = [];
+  const inserts = [];
+  for (const [k, list] of groups) {
+    const [date, format] = k.split('|');
+    const plan = planDay(template, date, format, list);
+    deleteIds.push(...plan.deleteIds);
+    for (const ins of plan.inserts) {
+      inserts.push(primaryRow(ownerId, date, format, ins.slot, ins.time));
+    }
+  }
+
+  await releaseMirrors(db, ownerId, deleteIds);
+  const removed = await deleteRows(db, ownerId, deleteIds);
+  const added = await insertRows(db, inserts);
+  return { added, removed };
+}
+
+// Retire les déclinaisons libres dont la source a disparu ou dont le format ne correspond plus,
+// et aligne l'heure des déclinaisons libres sur celle de la source.
+async function reconcileMirrors(db, ownerId, from, to) {
+  const primaries = await selectRange(db, ownerId, from, to, true);
+  const byId = new Map(primaries.map((p) => [p.id, p]));
+  const mirrors = await selectRange(db, ownerId, from, to, false);
+
+  const deleteIds = [];
   const timeFixes = [];
-  for (const [key, rows] of groups) {
-    const [date, format] = key.split('|');
-    const times = templateSlots(template, date).get(format) || [];
-    const locked = rows.filter((r) => !isRemovable(r));
-    const free = rows
-      .filter(isRemovable)
-      .sort((a, b) => String(a.publish_time).localeCompare(String(b.publish_time)));
-
-    const keep = Math.max(0, times.length - locked.length);
-    free.slice(keep).forEach((r) => deleteIds.push(r.id));
-    free.slice(0, keep).forEach((r, i) => {
-      const wanted = times[locked.length + i];
-      if (wanted && String(r.publish_time || '').slice(0, 5) !== wanted) {
-        timeFixes.push({ id: r.id, publish_time: wanted });
-      }
-    });
-  }
-  return { deleteIds, timeFixes };
-}
-
-// Crée les publications principales manquantes
-async function insertPrimaries(db, ownerId, template, survivors, from, to) {
-  const have = new Map();
-  for (const p of survivors) {
-    const k = `${p.post_date}|${p.format}`;
-    have.set(k, (have.get(k) || 0) + 1);
-  }
-
-  const rows = [];
-  for (let date = from; date <= to; date = addDays(date, 1)) {
-    const d = dayIndexOf(date);
-    const seen = new Map();
-    for (const slot of template.days[d] || []) {
-      const k = `${date}|${slot.format}`;
-      const occ = (seen.get(k) || 0) + 1;
-      seen.set(k, occ);
-      if (occ <= (have.get(k) || 0)) continue;
-      rows.push({
-        owner_id: ownerId,
-        post_date: date,
-        week_num: isoWeekNumber(date),
-        day_index: d,
-        format: slot.format,
-        platform: PRIMARY_NETWORK,
-        publish_time: slot.publish_time,
-        brief: '',
-        status: 'brouillon',
-        is_adhoc: false,
-      });
-    }
-  }
-  return insertRows(db, rows);
-}
-
-// Crée la déclinaison de chaque publication principale sur chaque autre réseau compatible.
-// Une publication déjà déclinée (par source) ou une déclinaison manuelle du même format ne sont jamais doublées.
-async function ensureDeclinations(db, ownerId, from, to) {
-  const primaries = await selectRange(db, ownerId, from, to, true);
-  const mirrors = await selectRange(db, ownerId, from, to, false);
-
-  const bySource = new Set();
-  const manual = new Map();
   for (const m of mirrors) {
-    if (m.source_post_id) {
-      bySource.add(`${m.source_post_id}|${m.platform}`);
-    } else {
-      const k = `${m.post_date}|${m.platform}|${m.format}`;
-      manual.set(k, (manual.get(k) || 0) + 1);
+    if (!m.source_post_id) continue;
+    const src = byId.get(m.source_post_id);
+    const stale = !src || targetFormatFor(src.format, m.platform) !== m.format;
+    if (stale) {
+      if (isRemovable(m)) deleteIds.push(m.id);
+      continue;
+    }
+    if (isRemovable(m)) {
+      const wanted = shiftTime(src.publish_time, NETWORK_TIME_SHIFT_MIN[m.platform]);
+      if (hhmm(m.publish_time) !== wanted) timeFixes.push({ id: m.id, publish_time: wanted });
     }
   }
 
-  const rows = [];
-  for (const s of primaries) {
-    for (const [net, fmt] of declinationTargets(s.format)) {
-      if (bySource.has(`${s.id}|${net}`)) continue;
-
-      const mk = `${s.post_date}|${net}|${fmt}`;
-      if ((manual.get(mk) || 0) > 0) {
-        manual.set(mk, manual.get(mk) - 1);
-        continue;
-      }
-
-      rows.push({
-        owner_id: ownerId,
-        post_date: s.post_date,
-        week_num: isoWeekNumber(s.post_date),
-        day_index: dayIndexOf(s.post_date),
-        format: fmt,
-        platform: net,
-        publish_time: shiftTime(s.publish_time, NETWORK_TIME_SHIFT_MIN[net]),
-        brief: '',
-        status: 'brouillon',
-        is_adhoc: false,
-        source_post_id: s.id,
-      });
-      bySource.add(`${s.id}|${net}`);
-    }
-  }
-  return insertRows(db, rows);
-}
-
-/**
- * Réconcilie la plage avec le modèle hebdomadaire :
- * 1. retire les publications principales libres qui ne sont plus dans le modèle ;
- * 2. retire les déclinaises libres dont la source a disparu ou dont le format ne correspond plus ;
- * 3. réaligne les heures des publications libres ;
- * 4. crée les publications principales manquantes puis leurs déclinaisons.
- * Retourne { added, removed }.
- */
-export async function ensureRange(db, ownerId, from, to) {
-  const template = await loadTemplate(db, ownerId);
-  const primaries = await selectRange(db, ownerId, from, to, true);
-  const mirrors = await selectRange(db, ownerId, from, to, false);
-
-  const { deleteIds: primaryDeletes, timeFixes } = planPrimaries(template, primaries);
-  const dropped = new Set(primaryDeletes);
-  const survivors = primaries.filter((p) => !dropped.has(p.id));
-  const survivorById = new Map(survivors.map((p) => [p.id, p]));
-
-  // Seules les déclinaisons issues d'une source sont concernées : les déclinaisons manuelles sont conservées
-  const mirrorDeletes = mirrors
-    .filter((m) => {
-      if (!m.source_post_id || !isRemovable(m)) return false;
-      const src = survivorById.get(m.source_post_id);
-      return !src || targetFormatFor(src.format, m.platform) !== m.format;
-    })
-    .map((m) => m.id);
-
-  await deleteRows(db, ownerId, mirrorDeletes);
-  if (primaryDeletes.length) {
-    await detachFrom(db, ownerId, primaryDeletes);
-    await deleteRows(db, ownerId, primaryDeletes);
-  }
-
+  await deleteRows(db, ownerId, deleteIds);
   for (const t of timeFixes) {
     const { error } = await db
       .from('editorial_posts')
@@ -275,13 +266,80 @@ export async function ensureRange(db, ownerId, from, to) {
       .eq('owner_id', ownerId);
     if (error) throw new Error(`heure : ${error.message}`);
   }
+  return deleteIds.length;
+}
 
-  const added = await insertPrimaries(db, ownerId, template, survivors, from, to);
+// Crée la déclinaison de chaque publication principale sur chaque réseau compatible.
+// Le créneau de la déclinaison est le premier libre pour ce réseau, ce jour et ce format :
+// deux sources de même format ne se disputent donc jamais la même case.
+async function ensureDeclinations(db, ownerId, from, to) {
+  const primaries = (await selectRange(db, ownerId, from, to, true)).sort((a, b) => {
+    if (a.post_date !== b.post_date) return a.post_date < b.post_date ? -1 : 1;
+    return hhmm(a.publish_time).localeCompare(hhmm(b.publish_time));
+  });
+  const mirrors = await selectRange(db, ownerId, from, to, false);
+
+  const bySource = new Set();
+  const used = new Map();
+  const slotKey = (date, net, fmt) => `${date}|${net}|${fmt}`;
+
+  for (const m of mirrors) {
+    if (m.source_post_id) bySource.add(`${m.source_post_id}|${m.platform}`);
+    const k = slotKey(m.post_date, m.platform, m.format);
+    if (!used.has(k)) used.set(k, new Set());
+    used.get(k).add(m.slot_index);
+  }
+
+  const takeSlot = (date, net, fmt) => {
+    const k = slotKey(date, net, fmt);
+    if (!used.has(k)) used.set(k, new Set());
+    const taken = used.get(k);
+    let slot = 0;
+    while (taken.has(slot)) slot += 1;
+    taken.add(slot);
+    return slot;
+  };
+
+  const rows = [];
+  for (const s of primaries) {
+    for (const [net, fmt] of declinationTargets(s.format)) {
+      if (bySource.has(`${s.id}|${net}`)) continue;
+      const slot = takeSlot(s.post_date, net, fmt);
+      bySource.add(`${s.id}|${net}`);
+      rows.push({
+        owner_id: ownerId,
+        post_date: s.post_date,
+        week_num: isoWeekNumber(s.post_date),
+        day_index: dayIndexOf(s.post_date),
+        format: fmt,
+        platform: net,
+        slot_index: slot,
+        publish_time: shiftTime(s.publish_time, NETWORK_TIME_SHIFT_MIN[net]),
+        brief: '',
+        status: 'brouillon',
+        is_adhoc: false,
+        source_post_id: s.id,
+      });
+    }
+  }
+  return insertRows(db, rows);
+}
+
+/**
+ * Réconcilie la plage avec le modèle hebdomadaire.
+ * 1. aligne les publications principales (ajout, retrait des libres, heures) ;
+ * 2. retire les déclinaisons devenues obsolètes ;
+ * 3. crée les déclinaisons manquantes.
+ * Retourne { added, removed }.
+ */
+export async function ensureRange(db, ownerId, from, to) {
+  const template = await loadTemplate(db, ownerId);
+  const primary = await reconcilePrimaries(db, ownerId, template, from, to);
+  const mirrorsRemoved = await reconcileMirrors(db, ownerId, from, to);
   const declined = await ensureDeclinations(db, ownerId, from, to);
-
   return {
-    added: added + declined,
-    removed: mirrorDeletes.length + primaryDeletes.length,
+    added: primary.added + declined,
+    removed: primary.removed + mirrorsRemoved,
   };
 }
 
