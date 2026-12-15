@@ -8,10 +8,7 @@ const AuthContext = createContext(null);
 
 const OWNER_ROLE = 'Propriétaire';
 const RELOAD_EVENTS = ['SIGNED_IN', 'SIGNED_OUT', 'USER_UPDATED'];
-// Message renvoyé quand les CGU ne sont pas encore acceptées : géré par l'écran TermsGate, pas une erreur d'invitation
 const TERMS_MESSAGE = /Acceptez les Conditions/;
-
-// Clés de stockage local utilisées par l'onboarding et les anciennes versions
 const LEGACY_KEYS = ['onboarding_current_step', 'social_accounts_draft', 'claude_key_draft'];
 
 export function AuthProvider({ children }) {
@@ -58,7 +55,6 @@ export function AuthProvider({ children }) {
       await api.team.acceptInvitations();
       setInvitationError(null);
     } catch (err) {
-      // Les CGU non acceptées sont traitées par l'écran d'acceptation, pas comme une erreur d'invitation
       if (!TERMS_MESSAGE.test(err.message)) {
         console.warn('Acceptation des invitations :', err.message);
         setInvitationError(err.message);
@@ -74,10 +70,8 @@ export function AuthProvider({ children }) {
         .eq('status', 'active');
       if (linksErr) throw new Error(linksErr.message);
 
-      // Un rattachement à son propre espace est ignoré : l'espace propre est toujours ajouté ci-dessous
+      // 3. Noms des propriétaires des espaces partagés (hors mon propre espace)
       const sharedLinks = (links || []).filter((l) => l.owner_id !== user.id);
-
-      // 3. Noms des propriétaires des espaces partagés
       const ownerIds = sharedLinks.map((l) => l.owner_id);
       const { data: owners, error: ownersErr } = ownerIds.length
         ? await supabase.from('team_member').select('id, name').in('id', ownerIds)
@@ -85,10 +79,14 @@ export function AuthProvider({ children }) {
       if (ownersErr) throw new Error(ownersErr.message);
       const names = Object.fromEntries((owners || []).map((o) => [o.id, o.name]));
 
+      // Le rôle de mon propre espace vient de l'appartenance : après un transfert,
+      // l'ancien propriétaire n'a plus le rôle « Propriétaire » sur son propre espace.
+      const ownLink = (links || []).find((l) => l.owner_id === user.id);
+
       const ownSpace = {
         ownerId: user.id,
         ownerName: 'Mon espace',
-        role: OWNER_ROLE,
+        role: ownLink?.role ?? OWNER_ROLE,
         isOwn: true,
       };
 
@@ -102,9 +100,7 @@ export function AuthProvider({ children }) {
       const list = [ownSpace, ...sharedSpaces];
 
       // 4. Choix de l'espace actif : toujours explicite.
-      //    - Sans espace enregistré, ou si l'espace enregistré n'est plus accessible : l'espace propre.
-      //    - Un espace partagé n'est utilisé que s'il a été choisi explicitement (enregistré par l'utilisateur).
-      //    Aucun espace n'est jamais choisi « au premier de la liste » sans que l'utilisateur le voie.
+      //    Sans espace enregistré, ou si l'espace enregistré n'est plus accessible : l'espace propre.
       const savedId = getActiveSpaceId();
       const chosen = list.find((s) => s.ownerId === savedId) ?? ownSpace;
 
@@ -115,7 +111,6 @@ export function AuthProvider({ children }) {
 
       await Promise.all([loadOwnerProfile(chosen.ownerId), loadMyProfile(user.id)]);
     } catch (err) {
-      // Erreur visible : l'application affiche un message et un bouton « Réessayer » au lieu de tourner indéfiniment
       console.error('Chargement des espaces :', err);
       setSpacesError(err.message || 'Impossible de charger vos espaces.');
     }
@@ -195,7 +190,6 @@ export function AuthProvider({ children }) {
   }, [session, activeSpace, loadOwnerProfile, loadMyProfile]);
 
   const handleLogout = async () => {
-    // Brouillons de secrets effacés de la mémoire et anciennes clés du localStorage supprimées
     clearSecretDrafts();
     LEGACY_KEYS.forEach((key) => localStorage.removeItem(key));
 
@@ -207,7 +201,6 @@ export function AuthProvider({ children }) {
   const isOwnSpace = Boolean(session && activeSpace?.isOwn);
   const ownerName = ownerProfile?.name || ownerProfile?.email || activeSpace?.ownerName || '';
 
-  // Identité de la personne connectée (affichée dans la barre latérale)
   const user = session?.user ?? null;
   const myName =
     myProfile?.name ||
