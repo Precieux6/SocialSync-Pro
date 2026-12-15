@@ -8,6 +8,11 @@ on:
         required: true
         type: string
 
+# Une seule découpe à la fois pour un même job
+concurrency:
+  group: shorts-${{ inputs.job_id }}
+  cancel-in-progress: false
+
 jobs:
   shorts:
     runs-on: ubuntu-latest
@@ -21,19 +26,23 @@ jobs:
         with:
           node-version: 22
 
-      - name: Installer ffmpeg
+      - name: Installer ffmpeg et vérifier le filtre subtitles
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg
+          if ! ffmpeg -hide_banner -filters 2>/dev/null | grep -qE '^\s*\S+\s+subtitles\s'; then
+            echo "ffmpeg installé sans le filtre subtitles (libass) : impossible d'incruster les sous-titres."
+            exit 1
+          fi
 
       - name: Installer les dépendances du backend
         working-directory: socialsync-pro-backend
         run: |
-          if [ -f package-lock.json ]; then
-            npm ci
-          else
-            npm install --no-audit --no-fund
+          if [ ! -f package-lock.json ]; then
+            echo "package-lock.json absent du dépôt : le générer et le committer avant de lancer les shorts."
+            exit 1
           fi
+          npm ci --no-audit --no-fund
 
       - name: Générer les shorts du job
         working-directory: socialsync-pro-backend
@@ -41,9 +50,9 @@ jobs:
           JOB_ID: ${{ inputs.job_id }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-          ENCRYPTION_KEY: ${{ secrets.ENCRYPTION_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          CLAUDE_MODEL: ${{ secrets.CLAUDE_MODEL }}
+          GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
+          GEMINI_FALLBACK_MODEL: ${{ secrets.GEMINI_FALLBACK_MODEL }}
           SHORT_PUBLISH_TIME: '18:00'
           R2_ENDPOINT: ${{ secrets.CF_R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.CF_R2_ACCESS_KEY_ID }}
