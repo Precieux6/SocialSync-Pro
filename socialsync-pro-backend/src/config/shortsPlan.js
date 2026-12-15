@@ -1,6 +1,10 @@
 // socialsync-pro-backend/src/config/shortsPlan.js
-// Règles de découpe en shorts, par espace. Source unique de validation (route, lancement, script).
+// Règles de découpe en shorts, par espace. Source unique (route, lancement, script).
 // Un short = un créneau (slot) : un jour de la semaine et une heure par réseau.
+// Plafonds : 2 shorts par jour, 10 par semaine. Les créneaux d'un même jour sont autorisés
+// jusqu'à ce plafond.
+import { addDays, startOfWeek } from '../services/calendarBlocks.js';
+
 export const SHORTS_NETWORKS = ['instagram', 'facebook', 'tiktok', 'youtube'];
 export const SHORTS_MAX_PER_DAY = 2;
 export const SHORTS_MAX_PER_WEEK = 10;
@@ -64,4 +68,20 @@ export function normalizeShortsPlan(raw) {
   }
 
   return { max_per_day: maxPerDay, max_per_week: SHORTS_MAX_PER_WEEK, slots };
+}
+
+// Dates de chaque short, à partir de la date de la vidéo source (AAAA-MM-JJ) et de la date du jour.
+// Règle : le jour du créneau dans la semaine de la source. Si ce jour précède la source, semaine suivante.
+// Si la date est déjà passée, première occurrence future.
+// Retourne les créneaux triés par date, chacun avec sa date.
+export function planShorts(sourceDate, slots, today) {
+  const sourceWeek = startOfWeek(sourceDate);
+  return slots
+    .map((slot) => {
+      let date = addDays(sourceWeek, slot.weekday);
+      if (date < sourceDate) date = addDays(date, 7);
+      while (date < today) date = addDays(date, 7);
+      return { ...slot, date };
+    })
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
 }
