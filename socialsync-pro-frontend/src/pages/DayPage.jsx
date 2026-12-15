@@ -132,12 +132,9 @@ export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
     setFocusId(null);
   };
 
-  // Après suppression d'un short, on repart du calendrier rechargé : son état en mémoire est périmé
-  const onShortDeleted = () => {
-    setTimeout(() => {
-      window.location.replace(`${window.location.pathname}${window.location.search}`);
-    }, 700);
-  };
+  // Après suppression d'un short, retour au calendrier par navigation interne.
+  // CalendarPage recharge alors ses données : pas de rechargement complet de l'application.
+  const onShortDeleted = () => onBack();
 
   if (!ready) return <p className="text-xs text-stone-500">Chargement...</p>;
 
