@@ -536,8 +536,9 @@ router.put('/posts/:id', async (req, res) => {
     }
 
     // Découpe automatique en shorts : dès qu'une vidéo R2 est liée à une « Vidéo long format ».
-    // Le lien est enregistré en base avant le déclenchement. La configuration de l'espace
-    // (shorts_plan) est lue et figée par startShortsJob.
+    // Le lien est enregistré en base avant le déclenchement. startShortsJob lit la configuration
+    // de l'espace (shorts_plan), la valide et la copie dans le job : les dates des shorts sont
+    // calculées à partir de la date de la vidéo source (voir services/shortsPlan.js).
     let shorts = null;
     const videoLinked = 'video_url' in patch
       && Boolean(patch.video_url)
