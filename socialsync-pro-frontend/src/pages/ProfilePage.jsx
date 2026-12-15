@@ -5,6 +5,7 @@ import { useAuth } from '../context/AuthContext';
 import { supabase } from '../supabaseClient';
 import { ClaudeKeyForm, ReferenceCalendarForm } from '../components/setup/SetupForms';
 import CallToActionsManager from '../components/setup/CallToActionsManager';
+import ShortsPlanForm from '../components/setup/ShortsPlanForm';
 import WeeklyTemplate from '../components/template/WeeklyTemplate';
 
 export const TIMEZONES = [
@@ -309,6 +310,10 @@ export default function ProfilePage({ notify }) {
                 onSaved={loadSettings}
                 notify={notify}
               />
+            </div>
+            <div className="space-y-3">
+              <h4 className="font-serif font-bold text-sm text-stone-900">Shorts extraits des vidéos long format</h4>
+              <ShortsPlanForm notify={notify} />
             </div>
           </div>
         )}
