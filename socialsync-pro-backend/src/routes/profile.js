@@ -7,6 +7,7 @@ import { requireOwner, requireRole } from '../middleware/auth.js';
 import { encryptSecret } from '../utils/crypto.js';
 import { getSupabaseAdmin } from '../utils/supabaseAdmin.js';
 import { TERMS_VERSION } from '../config/legal.js';
+import { normalizeShortsPlan, DEFAULT_SHORTS_PLAN } from '../config/shortsPlan.js';
 
 dotenv.config();
 const router = express.Router();
@@ -184,7 +185,7 @@ router.get('/', async (req, res) => {
     if (req.userRole === 'Propriétaire') {
       const { data, error: sErr } = await req.db
         .from('owner_settings')
-        .select('claude_key_encrypted, reference_calendar, auto_generate, updated_at')
+        .select('claude_key_encrypted, reference_calendar, auto_generate, shorts_plan, updated_at')
         .eq('owner_id', req.user.id)
         .maybeSingle();
       if (sErr) return serverError(res, 'profile/settings', sErr);
@@ -194,6 +195,9 @@ router.get('/', async (req, res) => {
         reference_calendar_name: data?.reference_calendar?.source_name ?? null,
         reference_calendar_updated_at: data?.reference_calendar?.updated_at ?? null,
         auto_generate: Boolean(data?.auto_generate),
+        // Configuration des shorts : valeur enregistrée, ou valeur par défaut si rien n'est enregistré
+        shorts_plan: data?.shorts_plan ?? DEFAULT_SHORTS_PLAN,
+        shorts_plan_is_default: !data?.shorts_plan,
         updated_at: data?.updated_at ?? null,
       };
     }
@@ -397,6 +401,30 @@ router.put('/auto-generate', requireRole(...AUTOMATION_ROLES), async (req, res) 
     );
   if (error) return serverError(res, 'profile/auto-generate', error);
   res.json({ success: true, autoGenerate: enabled });
+});
+
+// Configuration des shorts : réservée au propriétaire. Validée ici, puis enregistrée.
+// Corps : { shorts_plan: { max_per_day, max_per_week, slots: [{ weekday, publish_times: {...} }] } }
+router.put('/shorts-plan', requireOwner, async (req, res) => {
+  let plan;
+  try {
+    plan = normalizeShortsPlan(req.body?.shorts_plan);
+  } catch (err) {
+    return res.status(400).json({ success: false, error: `Configuration invalide : ${err.message}` });
+  }
+
+  try {
+    const { error } = await req.db
+      .from('owner_settings')
+      .upsert(
+        { owner_id: req.user.id, shorts_plan: plan, updated_at: new Date().toISOString() },
+        { onConflict: 'owner_id' }
+      );
+    if (error) return serverError(res, 'profile/shorts-plan', error);
+    res.json({ success: true, shorts_plan: plan, message: 'Configuration des shorts enregistrée.' });
+  } catch (err) {
+    serverError(res, 'profile/shorts-plan (global)', err);
+  }
 });
 
 // ---------- Calendrier de référence ----------
