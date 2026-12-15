@@ -15,7 +15,6 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const MAX_NAME = 120;
 
 // Expéditeur : doit appartenir à un domaine vérifié dans Resend.
-// onboarding@resend.dev ne fonctionne que pour l'adresse du compte Resend.
 const FROM_ADDRESS = process.env.RESEND_FROM || 'SocialSync Pro <onboarding@resend.dev>';
 
 const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
@@ -41,11 +40,9 @@ async function sendInvitationEmail(invitation, ownerName) {
   if (!APP_URL) {
     return { sent: false, reason: "APP_URL absente sur le serveur : lien d'invitation impossible." };
   }
-
   if (!emailConfigured()) {
     return { sent: false, reason: 'Envoi e-mail non configuré : RESEND_API_KEY absente sur le serveur.' };
   }
-
   if (FROM_ADDRESS === 'SocialSync Pro <onboarding@resend.dev>') {
     console.warn('RESEND_FROM absent : seul le propriétaire du compte Resend recevra les e-mails.');
   }
@@ -70,7 +67,6 @@ async function sendInvitationEmail(invitation, ownerName) {
       console.error('Resend (refus) :', error);
       return { sent: false, reason: `Resend a refusé l'envoi : ${error.message}` };
     }
-
     return { sent: true, id: data?.id ?? null };
   } catch (err) {
     console.error('Resend (exception) :', err);
@@ -203,7 +199,7 @@ router.delete('/invitations/:id', requireOwner, async (req, res) => {
 router.post('/members/:userId/role', requireOwner, async (req, res) => {
   const { userId } = req.params;
   if (!UUID_RE.test(userId)) return invalidId(res);
-  if (userId === req.ownerId) {
+  if (userId === req.user.id) {
     return res.status(400).json({ success: false, error: 'Vous ne pouvez pas modifier votre propre rôle.' });
   }
   if (!ROLES.includes(req.body?.role)) {
@@ -211,6 +207,7 @@ router.post('/members/:userId/role', requireOwner, async (req, res) => {
   }
 
   const { error } = await req.db.rpc('owner_set_member_role', {
+    p_owner: req.ownerId,
     p_user: userId,
     p_role: req.body.role,
   });
@@ -223,18 +220,43 @@ router.post('/members/:userId/role', requireOwner, async (req, res) => {
 router.delete('/members/:userId', requireOwner, async (req, res) => {
   const { userId } = req.params;
   if (!UUID_RE.test(userId)) return invalidId(res);
-  if (userId === req.ownerId) {
+  if (userId === req.user.id) {
     return res.status(400).json({ success: false, error: 'Vous ne pouvez pas vous retirer de votre propre espace.' });
   }
 
-  const { error } = await req.db.rpc('owner_remove_member', { p_user: userId });
+  const { error } = await req.db.rpc('owner_remove_member', {
+    p_owner: req.ownerId,
+    p_user: userId,
+  });
+  if (error) return res.status(400).json({ success: false, error: error.message });
+  res.json({ success: true });
+});
+
+// Transfert de la propriété de l'espace à un membre actif.
+// L'ancien propriétaire devient membre avec le rôle choisi. Vérifications dans la fonction SQL.
+router.post('/transfer', requireOwner, async (req, res) => {
+  const userId = String(req.body?.userId || '');
+  const oldRole = String(req.body?.oldRole || 'Éditeur');
+
+  if (!UUID_RE.test(userId)) return invalidId(res);
+  if (userId === req.user.id) {
+    return res.status(400).json({ success: false, error: 'Vous êtes déjà propriétaire de cet espace.' });
+  }
+  if (!['Éditeur', 'Community Manager', 'Relecteur / Client'].includes(oldRole)) {
+    return res.status(400).json({ success: false, error: 'Rôle invalide.' });
+  }
+
+  const { error } = await req.db.rpc('transfer_space_ownership', {
+    p_space: req.ownerId,
+    p_new_owner: userId,
+    p_old_role: oldRole,
+  });
   if (error) return res.status(400).json({ success: false, error: error.message });
   res.json({ success: true });
 });
 
 // Acceptation des invitations par le membre connecté.
 // Ne passe pas par requireOwner : tout utilisateur authentifié peut accepter.
-// Doit être appelée SANS en-tête X-Owner-Id (l'espace par défaut est le sien).
 router.post('/accept', async (req, res) => {
   const { data, error } = await req.db.rpc('accept_my_invitation');
   if (error) return res.status(400).json({ success: false, error: error.message });
