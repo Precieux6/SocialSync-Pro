@@ -46,6 +46,15 @@ jobs:
             exit 1
           fi
 
+      - name: Installer la police des sous-titres
+        run: |
+          sudo apt-get install -y fonts-montserrat || echo "fonts-montserrat indisponible : la police de repli sera utilisée."
+          if fc-list | grep -qi montserrat; then
+            echo "Police Montserrat disponible."
+          else
+            echo "Police Montserrat absente : remplacer SUB_FONT par DejaVu Sans dans make-shorts.mjs."
+          fi
+
       - name: Installer faster-whisper
         run: pip install --upgrade faster-whisper
 
@@ -69,7 +78,6 @@ jobs:
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
           CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL }}
           WHISPER_MODEL: small
-          SHORT_PUBLISH_TIME: '18:00'
           R2_ENDPOINT: ${{ secrets.CF_R2_ENDPOINT }}
           R2_ACCESS_KEY_ID: ${{ secrets.CF_R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.CF_R2_SECRET_ACCESS_KEY }}
