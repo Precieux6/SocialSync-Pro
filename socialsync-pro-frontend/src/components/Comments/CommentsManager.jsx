@@ -3,9 +3,7 @@ import React, { useState } from 'react';
 import { api } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 
-// Rôles autorisés à répondre (le relecteur et le client consultent seulement)
 const REPLY_ROLES = ['Propriétaire', 'Éditeur', 'Community Manager'];
-// Réseaux sur lesquels la réponse est branchée côté serveur
 const REPLY_PLATFORMS = ['facebook', 'instagram', 'youtube'];
 const REPLY_MAX = 2200;
 
@@ -41,13 +39,15 @@ export default function CommentsManager({ comments, triggerNotification }) {
   const canReply = REPLY_ROLES.includes(userRole);
 
   const [filter, setFilter] = useState('all');
-  const [drafts, setDrafts] = useState({});   // id -> texte en cours de rédaction
-  const [sending, setSending] = useState(null); // id du commentaire en cours d'envoi
-  const [sent, setSent] = useState({});       // id -> { text, at } : réponses envoyées pendant cette session
-  const [errors, setErrors] = useState({});   // id -> message d'erreur
+  const [drafts, setDrafts] = useState({});
+  const [sending, setSending] = useState(null);
+  const [sent, setSent] = useState({});
+  const [errors, setErrors] = useState({});
 
   const visible = filter === 'all' ? comments : comments.filter((c) => c.platform === filter);
   const countOf = (p) => comments.filter((c) => c.platform === p).length;
+  // Message TikTok affiché une seule fois, en tête de liste, si des commentaires TikTok sont visibles
+  const tiktokVisible = visible.some((c) => c.platform === 'tiktok');
 
   const setDraft = (id, value) => setDrafts((d) => ({ ...d, [id]: value }));
 
@@ -115,6 +115,13 @@ export default function CommentsManager({ comments, triggerNotification }) {
           ))}
         </div>
       </div>
+
+      {tiktokVisible && (
+        <div className="bg-teal-50 border border-teal-200 rounded-2xl p-4 text-xs text-teal-900">
+          <i className="fa-brands fa-tiktok mr-1.5"></i>
+          La réponse aux commentaires n'est pas disponible sur TikTok via l'API publique. Ces commentaires sont affichés pour lecture seule.
+        </div>
+      )}
 
       <div className="space-y-4">
         {visible.length === 0 ? (
@@ -195,12 +202,6 @@ export default function CommentsManager({ comments, triggerNotification }) {
                       </button>
                     </div>
                   </div>
-                )}
-
-                {!reply && canReply && comment.platform === 'tiktok' && (
-                  <p className="text-[11px] text-stone-500 italic">
-                    La réponse aux commentaires n'est pas disponible sur TikTok via l'API publique.
-                  </p>
                 )}
               </div>
             );
