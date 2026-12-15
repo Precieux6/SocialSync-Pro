@@ -79,9 +79,9 @@ const SNAP_PAUSE_SEC = 0.6;
 
 // Polices téléchargées par le workflow dans le dossier FONT_DIR
 const FONT_DIR = path.resolve(process.env.FONT_DIR || 'fonts');
-const FONT_FILES = ['Poppins-Bold.ttf', 'Yellowtail-Regular.ttf'];
+const FONT_FILES = ['Poppins-Bold.ttf', 'Pacifico-Regular.ttf'];
 const BASE_FONT = 'Poppins';
-const ACCENT_FONT = 'Yellowtail';
+const ACCENT_FONT = 'Pacifico';
 
 const SUB_BASE_SIZE = 72;
 const SUB_ACCENT_SIZE = 108;
