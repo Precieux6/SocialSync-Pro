@@ -6,8 +6,8 @@ on:
     - cron: '5 * * * *'      # rappels de tournage, purge du cache média (> 10 j) et des clips (> 14 j)
     - cron: '15 * * * *'     # import des commentaires (Facebook, Instagram, YouTube)
     - cron: '0 4 * * *'      # agent stratégique
-    - cron: '30 3 * * *'     # renouvellement des jetons Meta (indépendant des statistiques)
-    - cron: '30 4 * * *'     # statistiques Instagram
+    - cron: '30 3 * * *'     # renouvellement des jetons Meta
+    - cron: '30 4 * * *'     # statistiques
     - cron: '30 5 * * *'     # rédaction automatique quotidienne
   workflow_dispatch:
     inputs:
@@ -61,21 +61,22 @@ jobs:
 
           BASE_URL="${API_BASE_URL%/}"
           RESP=$(mktemp)
+          trap 'rm -f "$RESP"' EXIT
 
-          # Délai maximal côté client, par tâche (supérieur au budget serveur)
+          # Délai maximal côté client, par tâche. Doit rester supérieur au délai serveur.
           timeout_for() {
             case "$1" in
               scripts-job)   echo 290 ;;
               content-job)   echo 230 ;;
               week-jobs)     echo 90 ;;
+              publish-due)   echo 280 ;;
+              reminders)     echo 280 ;;
               comments-sync) echo 120 ;;
               *)             echo 120 ;;
             esac
           }
 
-          # Appel HTTP. Le corps part dans $RESP ; le code HTTP s'affiche
-          # directement (pas de capture), donc il n'interfère pas avec le JSON.
-          # Renvoie 0 seulement si le code HTTP est 2xx.
+          # Appel HTTP. Le corps part dans $RESP. Renvoie 0 seulement si le code HTTP est 2xx.
           call() {
             local job="$1" code
             code=$(curl -sS --max-time "$(timeout_for "$job")" -X POST \
@@ -93,6 +94,23 @@ jobs:
           # Vrai si le JSON du dernier appel contient "success": true
           is_ok() {
             [ "$(jq -r '.success // false' "$RESP" 2>/dev/null)" = "true" ]
+          }
+
+          # Écrit le bilan de la purge dans le résumé de l'exécution GitHub
+          summarize_reminders() {
+            [ -n "${GITHUB_STEP_SUMMARY:-}" ] || return 0
+            {
+              echo "### Rappels et purge du stockage"
+              jq -r '
+                "- Médias purgés : \(.purgedMedia // "non renseigné")",
+                "- Clips purgés : \(.purgedClips // "non renseigné")",
+                "- Clips conservés : \(.clipsKept // "non renseigné")",
+                "- Clips dissociés : \(.clipsUnlinked // "non renseigné")",
+                "- Erreur purge des clips : \(.clipsError // "aucune")",
+                "- Rappels envoyés : \(.sent // "non renseigné")",
+                "- Espaces en erreur : \(.errors // "non renseigné")"
+              ' "$RESP" 2>/dev/null || echo "- Réponse non lisible"
+            } >> "$GITHUB_STEP_SUMMARY"
           }
 
           # week-jobs fait une étape par appel. On relance jusqu'à pending = 0.
@@ -140,8 +158,10 @@ jobs:
                 echo "Échec de $job (success = false)"
                 failed=1
               fi
+              if [ "$job" = "reminders" ]; then
+                summarize_reminders
+              fi
             fi
             echo
           done
-          rm -f "$RESP"
           exit $failed
