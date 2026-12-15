@@ -2,15 +2,42 @@ socialsync-pro-frontend/
 ├── public/                  # Assets statiques publics
 ├── src/
 │   ├── components/          # Composants modulaires de l'interface
+│   │   ├── calendar/        # Éléments du calendrier éditorial
+│   │   │   ├── AiStatusPanel.jsx        # Progression de la rédaction d'une semaine
+│   │   │   ├── PostEditor.jsx           # Édition d'une publication
+│   │   │   ├── ShortDeleteButton.jsx    # Suppression d'un short sur tous les réseaux
+│   │   │   └── ShortsPanel.jsx          # Découpe d'une vidéo long format en shorts
 │   │   ├── Comments/        # Gestionnaire des commentaires et interactions
 │   │   │   └── CommentsManager.jsx
+│   │   ├── setup/           # Configuration de l'espace (onboarding et « Mon profil »)
+│   │   │   ├── CallToActionsManager.jsx # Call-to-action des légendes
+│   │   │   ├── ExamplesManager.jsx      # Exemples validés pour la rédaction
+│   │   │   ├── OAuthConnectButtons.jsx  # Connexion Meta, YouTube, TikTok
+│   │   │   ├── Onboarding.jsx           # Parcours de configuration initiale
+│   │   │   ├── PlatformDisconnect.jsx   # Déconnexion d'une plateforme
+│   │   │   ├── SetupForms.jsx           # Comptes réseaux, clé Claude, calendrier de référence
+│   │   │   └── ShortsPlanForm.jsx       # Horaires et nombre de shorts par semaine
+│   │   ├── template/        # Modèle hebdomadaire
+│   │   │   ├── DayConfigPanel.jsx
+│   │   │   ├── SlotEditor.jsx
+│   │   │   └── WeeklyTemplate.jsx
 │   │   ├── Login.jsx        # Page d'authentification Supabase
 │   │   └── Sidebar.jsx      # Barre latérale de navigation et bouton de déconnexion
+│   ├── constants/
+│   │   └── formats.js       # Formats et champs de référence (aligné avec le backend)
 │   ├── data/
 │   │   └── mockData.js      # Données mockées (génération des 28 jours, scripts, créneaux)
+│   ├── pages/
+│   │   ├── AdminPages.jsx       # Équipes et APIs réseaux (propriétaire)
+│   │   ├── CalendarPage.jsx     # Calendrier éditorial (semaine et mois)
+│   │   ├── DayPage.jsx          # Détail d'une journée par réseau
+│   │   ├── ProfilePage.jsx      # Mon profil, paramètres et zone de danger
+│   │   └── WorkspacePages.jsx   # Vidéos à tourner, médiathèque, commentaires, statistiques
 │   ├── services/
-│   │   └── api.js           # Services d'appels HTTP vers le backend sécurisé (/api/ai, /calendar, /team)
-│   ├── App.jsx              # Composant principal (gestion des états globaux, des 4 mois / 13 semaines, modales)
+│   │   └── api.js           # Services d'appels HTTP vers le backend sécurisé
+│   ├── utils/
+│   │   └── calendarGrid.js  # Dates et grilles du calendrier
+│   ├── App.jsx              # Composant principal (gestion des états globaux, modales)
 │   ├── main.jsx             # Point d'entrée React
 │   ├── supabaseClient.js    # Initialisation du client Supabase (auth & sessions)
 │   └── index.css            # Styles globaux (Tailwind CSS)
