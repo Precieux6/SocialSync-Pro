@@ -1,17 +1,10 @@
 // socialsync-pro-backend/scripts/progress.js
 // Suivi de progression d'une découpe de shorts.
-// Chaque étape a un poids : la progression globale est la somme des étapes terminées
-// et de la fraction de l'étape en cours. Les écritures sont espacées d'au moins 1,5 s,
-// sauf pour les événements importants (début, fin, erreur), écrits immédiatement.
-const STEP_WEIGHTS = {
-  preparation: 5,
-  gemini: 10,
-  cut: 10,
-  transcription: 20,
-  analysis: 25,
-  burn: 20,
-  delivery: 10,
-};
+// Préparation et Gemini sont communes (15 %). Chaque short se partage les 85 % restants,
+// quel que soit leur nombre : la progression ne dépasse jamais 100 % avant la fin.
+// Les écritures sont espacées d'au moins 1,5 s, sauf pour les événements importants.
+const SHARED_WEIGHTS = { preparation: 5, gemini: 10 };
+const PER_SHORT_WEIGHTS = { cut: 10, transcription: 20, analysis: 25, burn: 20, delivery: 10 };
 
 const MAX_EVENTS = 200;
 const MIN_WRITE_INTERVAL_MS = 1500;
@@ -23,9 +16,15 @@ export function createProgress({ db, jobId }) {
   let events = [];
   let lastWrite = 0;
   let pendingTimer = null;
+  let segments = 1;      // nombre de shorts du job
+
+  const isKnown = (name) => name in SHARED_WEIGHTS || name in PER_SHORT_WEIGHTS;
+  const weightOf = (name) => (
+    name in SHARED_WEIGHTS ? SHARED_WEIGHTS[name] : PER_SHORT_WEIGHTS[name] / segments
+  );
 
   const percent = () => {
-    const partial = current ? (STEP_WEIGHTS[current.name] || 0) * (current.fraction || 0) : 0;
+    const partial = current ? weightOf(current.name) * (current.fraction || 0) : 0;
     return Math.min(100, Math.round(completed + partial));
   };
 
@@ -60,13 +59,18 @@ export function createProgress({ db, jobId }) {
     if (error) console.error('progression non enregistrée :', error.message);
   };
 
-  return {
-    // Démarre une étape. Le poids de l'étape est ajouté à la progression à sa fin.
+  const api = {
+    // Nombre de shorts du job : répartit les 85 % entre eux
+    setSegments(n) {
+      segments = Math.max(1, Number(n) || 1);
+    },
+
+    // Démarre une étape. Son poids est ajouté à la progression à sa fin.
     start(name, text) {
-      if (!(name in STEP_WEIGHTS)) throw new Error(`étape de progression inconnue : ${name}`);
+      if (!isKnown(name)) throw new Error(`étape de progression inconnue : ${name}`);
       current = { name, fraction: 0 };
       label = text;
-      this.event('info', text);
+      api.event('info', text);
       return persist({ force: true });
     },
 
@@ -81,7 +85,7 @@ export function createProgress({ db, jobId }) {
     // Termine l'étape en cours et ajoute son poids à la progression.
     finish(text) {
       if (current) {
-        completed += STEP_WEIGHTS[current.name];
+        completed += weightOf(current.name);
         current = null;
       }
       if (text) label = text;
@@ -97,7 +101,7 @@ export function createProgress({ db, jobId }) {
     // Marque le job en échec, avec l'étape exacte où il s'est arrêté.
     fail(message) {
       const failedStep = current?.name || 'inconnue';
-      this.event('error', `Échec à l'étape « ${failedStep} » : ${message}`);
+      api.event('error', `Échec à l'étape « ${failedStep} » : ${message}`);
       label = `Échec : ${message}`;
       return persist({ force: true, failedStep });
     },
@@ -119,4 +123,6 @@ export function createProgress({ db, jobId }) {
       return current?.name || null;
     },
   };
+
+  return api;
 }
