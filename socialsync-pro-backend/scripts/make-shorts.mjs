@@ -3,10 +3,12 @@
 // Répartition :
 //   1. Gemini (vidéo seule) : choisit deux passages, l'accroche et la position du visage (9:16).
 //   2. ffmpeg : extrait chaque passage avec une marge, en 9:16.
-//   3. faster-whisper (scripts/transcribe.py) : horodatage exact de chaque mot.
-//   4. Claude (texte et image, jamais de temps) : regroupe les mots, corrige, rédige les légendes.
-//   5. Le code calcule les temps à partir des mots, recale le clip sur la voix, incruste
-//      les sous-titres, envoie le clip. Aucun temps ne provient d'un modèle de langage.
+//   3. faster-whisper (scripts/transcribe.py) : horodatage exact de chaque mot. Source unique des temps.
+//   4. Claude (texte et image) : regroupe les mots en blocs, propose une correction orthographique
+//      et rédige les légendes. Claude ne produit jamais de temps.
+//   5. Le code applique la correction mot à mot, seulement si le nombre de mots du bloc est exact ;
+//      sinon le bloc reprend les mots de Whisper et un avertissement est journalisé.
+//   Les légendes et le choix du call-to-action restent soumis à une validation stricte (avec un essai de plus).
 // Chaque étape alimente shorts_jobs.progress, shorts_jobs.step et shorts_jobs.events.
 import 'dotenv/config';
 import fs from 'fs';
@@ -48,7 +50,10 @@ const LONG_FORMAT = 'Vidéo long format';
 const SHORT_FORMAT = 'Vidéo courte';
 const NETWORKS = ['instagram', 'facebook', 'tiktok', 'youtube'];
 // Temps forts : mercredi (décalage 2) et samedi (décalage 5), à partir du lundi de la semaine retenue
-const SLOTS = [{ name: 'temps_fort_1', offset: 2, label: 'mercredi' }, { name: 'temps_fort_2', offset: 5, label: 'samedi' }];
+const SLOTS = [
+  { name: 'temps_fort_1', offset: 2, label: 'mercredi' },
+  { name: 'temps_fort_2', offset: 5, label: 'samedi' },
+];
 const SHORT_PUBLISH_TIME = process.env.SHORT_PUBLISH_TIME || '18:00';
 
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
@@ -73,6 +78,13 @@ const MIN_CLIP_SEC = 15;
 const MAX_LINE_CHARS = 42;
 const MAX_LINES = 2;
 const MIN_CUE_SEC = 0.3;
+
+// Découpage automatique (repli si Claude ne fournit pas un découpage exploitable)
+const AUTO_MAX_WORDS = 8;
+const AUTO_PAUSE_SEC = 0.45;
+// Tolérance d'un mot corrigé : distance d'édition au plus égale à 30 % de sa longueur
+const WORD_TOLERANCE = 0.3;
+const RAW_SNIPPET_CHARS = 1000;
 
 const GEMINI_MAX_BYTES = 2147483648;
 const GEMINI_PROXY_THRESHOLD_BYTES = Math.floor(1.8 * 1024 * 1024 * 1024);
@@ -229,6 +241,30 @@ const ts = (seconds) => {
 
 function escapeSrtPath(p) {
   return String(p).replace(/\\/g, '/').replace(/:/g, '\\:').replace(/'/g, "\\'");
+}
+
+// Comparaison de mots : sans casse, sans accents, sans ponctuation
+const normalizeWord = (s) => String(s || '')
+  .normalize('NFD')
+  .replace(/[\u0300-\u036f]/g, '')
+  .toLowerCase()
+  .replace(/[^a-z0-9]/g, '');
+
+// Distance d'édition entre deux chaînes (Levenshtein)
+function levenshtein(a, b) {
+  if (a === b) return 0;
+  if (!a.length) return b.length;
+  if (!b.length) return a.length;
+  let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    const cur = [i];
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      cur[j] = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost);
+    }
+    prev = cur;
+  }
+  return prev[b.length];
 }
 
 // ---------- Job : prise en charge, fin ----------
@@ -415,7 +451,10 @@ async function analyzeWithGemini(localPath, scriptHint, sourceDuration) {
     if (valid[1].start < valid[0].end) {
       throw new Error('Les deux passages proposés par Gemini se chevauchent');
     }
-    valid.forEach((s, i) => progress.event('info', `Passage ${i + 1} (${SLOTS[i].label}) : ${round(s.start)} s à ${round(s.end)} s, accroche « ${s.hook} »`));
+    valid.forEach((s, i) => progress.event(
+      'info',
+      `Passage ${i + 1} (${SLOTS[i].label}) : ${round(s.start)} s à ${round(s.end)} s, accroche « ${s.hook} »`
+    ));
     return valid;
   } finally {
     await gemini.files.delete({ name: file.name }).catch(() => {});
@@ -457,7 +496,7 @@ async function extractAudio(videoPath, audioPath) {
   await runFfmpeg(['-y', '-i', videoPath, '-vn', '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', audioPath]);
 }
 
-// ---------- Horodatage par mot ----------
+// ---------- Horodatage par mot (source unique des temps) ----------
 
 async function transcribeWords(audioPath) {
   const { stdout } = await run(
@@ -503,7 +542,7 @@ async function extractFrame(videoPath, timeSec, outPath) {
   return fs.readFileSync(outPath).toString('base64');
 }
 
-// ---------- Claude : regroupement et légendes ----------
+// ---------- Claude : découpage indicatif, correction et légendes ----------
 
 const SUBTITLE_CAPTION_SYSTEM = `
 Tu travailles sur un short vidéo en français, au format vertical. Tu reçois :
@@ -511,9 +550,10 @@ Tu travailles sur un short vidéo en français, au format vertical. Tu reçois :
 - une image extraite du short (si disponible), l'accroche, la durée, et la liste des call-to-action actifs.
 
 Tâche 1 : sous-titres.
-- Regroupe les mots consécutifs en blocs. Un bloc tient sur deux lignes au maximum, chacune de 42 caractères au plus. Un bloc contient en général 4 à 10 mots et suit le rythme de la phrase.
-- Renvoie les blocs dans l'ordre : le premier commence à l'index 0, chaque bloc commence juste après la fin du précédent, et le dernier se termine à l'index du dernier mot. Aucun index n'est omis ni répété.
-- Pour chaque bloc, « text » reprend exactement les mots du bloc, dans le même ordre, et en même nombre. Tu peux corriger l'orthographe, les accents, les apostrophes et la ponctuation. Tu ne peux ni ajouter, ni supprimer, ni fusionner, ni réordonner un mot. N'insère aucun saut de ligne : la mise en page est faite ailleurs.
+- Regroupe les mots consécutifs en blocs de 4 à 10 mots, qui suivent le rythme de la phrase.
+- Chaque bloc donne « from » et « to » (index inclusifs) et « text » : la version corrigée des mots de ce bloc, dans le même ordre.
+- Corrige seulement l'orthographe, les accents, les apostrophes et la ponctuation. N'ajoute, ne supprime, ne fusionne ni ne réordonne aucun mot. Si tu hésites sur un mot, garde-le tel quel.
+- Les blocs se suivent sans trou ni chevauchement, du premier index au dernier.
 
 Tâche 2 : aperçu et légendes.
 - cover_ok : true si l'image est exploitable comme aperçu, sinon false, avec une explication brève dans note. Si aucune image n'est fournie, cover_ok vaut false.
@@ -545,25 +585,9 @@ function parseJson(text) {
   }
 }
 
-function validateAnalysis(data, wordCount) {
+// Seules les légendes sont validées strictement : un texte coupé doit toujours être refusé
+function validateCaptions(data) {
   if (!data || typeof data !== 'object') return 'réponse non exploitable';
-  if (!Array.isArray(data.subtitles) || !data.subtitles.length) return 'liste subtitles absente ou vide';
-
-  let expected = 0;
-  for (let k = 0; k < data.subtitles.length; k++) {
-    const g = data.subtitles[k];
-    const from = Number(g?.from);
-    const to = Number(g?.to);
-    if (!Number.isInteger(from) || !Number.isInteger(to)) return `bloc ${k} : index non entiers`;
-    if (from !== expected) return `bloc ${k} : index ${from} attendu ${expected} (blocs non contigus)`;
-    if (to < from) return `bloc ${k} : fin avant début`;
-    const count = to - from + 1;
-    const words = String(g.text ?? '').trim().split(/\s+/).filter(Boolean);
-    if (words.length !== count) return `bloc ${k} : ${words.length} mots au lieu de ${count}`;
-    expected = to + 1;
-  }
-  if (expected !== wordCount) return `les blocs couvrent ${expected} mots sur ${wordCount}`;
-
   for (const net of NETWORKS) {
     const text = String(data.captions?.[net] ?? '').trim();
     if (!text) return `légende ${net} absente`;
@@ -579,11 +603,9 @@ function normalizeAnalysis(data, ctas) {
   const captions = {};
   for (const net of NETWORKS) captions[net] = String(data.captions[net]).trim();
   return {
-    subtitles: data.subtitles.map((g) => ({
-      from: Number(g.from),
-      to: Number(g.to),
-      text: String(g.text).trim(),
-    })),
+    subtitles: Array.isArray(data.subtitles)
+      ? data.subtitles.map((g) => ({ from: Number(g?.from), to: Number(g?.to), text: String(g?.text ?? '') }))
+      : null,
     coverOkRaw: data.cover_ok === true,
     note: clip(data.note, 300),
     ctaId,
@@ -611,6 +633,8 @@ async function analyzeClip({ apiKey, reference, hook, words, durationSec, frameB
   baseContent.push({ type: 'text', text: JSON.stringify(payload) });
 
   let feedback = null;
+  let lastText = '';
+
   for (let attempt = 1; attempt <= CLAUDE_MAX_ATTEMPTS; attempt++) {
     const content = feedback
       ? [...baseContent, { type: 'text', text: `Correction demandée : ${feedback}. Renvoie l'objet JSON complet, corrigé.` }]
@@ -627,10 +651,10 @@ async function analyzeClip({ apiKey, reference, hook, words, durationSec, frameB
     if (response.stop_reason !== 'end_turn') {
       feedback = `réponse incomplète (stop_reason=${response.stop_reason})`;
     } else {
-      const text = response.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
+      lastText = response.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
       try {
-        const data = parseJson(text);
-        feedback = validateAnalysis(data, words.length);
+        const data = parseJson(lastText);
+        feedback = validateCaptions(data);
         if (!feedback) return normalizeAnalysis(data, ctas);
       } catch (err) {
         feedback = err.message;
@@ -643,7 +667,100 @@ async function analyzeClip({ apiKey, reference, hook, words, durationSec, frameB
     }
   }
 
+  // Extrait de la dernière réponse, pour diagnostiquer sans deviner
+  progress.event('warn', `Réponse brute de Claude (extrait) : ${clip(lastText, RAW_SNIPPET_CHARS) || '(vide)'}`);
   throw new Error(`analyse Claude impossible après ${CLAUDE_MAX_ATTEMPTS} essais : ${feedback}`);
+}
+
+// ---------- Construction du texte affiché, mot par mot ----------
+
+// Le découpage de Claude est exploitable s'il couvre tous les mots, sans trou ni chevauchement.
+function usableSubtitles(list, wordCount) {
+  if (!Array.isArray(list) || !list.length) return 'liste absente ou vide';
+  let expected = 0;
+  for (const g of list) {
+    const from = Number(g?.from);
+    const to = Number(g?.to);
+    if (!Number.isInteger(from) || !Number.isInteger(to)) return 'index non entiers';
+    if (from !== expected || to < from) return `bloc attendu à partir de l'index ${expected}`;
+    expected = to + 1;
+  }
+  return expected === wordCount ? null : `blocs couvrant ${expected} mots sur ${wordCount}`;
+}
+
+// Découpage de repli : blocs courts, coupés sur les pauses de la voix et les fins de phrase
+function autoGroups(words) {
+  const groups = [];
+  let start = 0;
+  for (let i = 0; i < words.length; i++) {
+    const count = i - start + 1;
+    const next = words[i + 1];
+    const pause = next ? next.s - words[i].e : 0;
+    const endsSentence = /[.!?…]$/.test(words[i].w);
+    if (count >= AUTO_MAX_WORDS || (next && (pause >= AUTO_PAUSE_SEC || (endsSentence && count >= 3)))) {
+      groups.push({ from: start, to: i });
+      start = i + 1;
+    }
+  }
+  if (start < words.length) groups.push({ from: start, to: words.length - 1 });
+  return groups;
+}
+
+// Un mot de Claude remplace celui de Whisper seulement s'il en est une correction plausible
+function chooseWord(raw, claude) {
+  const a = normalizeWord(raw);
+  const b = normalizeWord(claude);
+  if (!a) return { text: claude, changed: claude !== raw };
+  if (!b) return { text: raw, changed: false };
+  if (a === b) return { text: claude, changed: claude !== raw };
+  const limit = Math.max(1, Math.floor(a.length * WORD_TOLERANCE));
+  if (levenshtein(a, b) <= limit) return { text: claude, changed: true };
+  return { text: raw, changed: false };
+}
+
+// Retourne display (texte de chaque mot, dans l'ordre), groups (blocs d'index) et des statistiques.
+// Les temps ne sont jamais lus ici : ils restent ceux de Whisper.
+function buildDisplay(words, subtitles, warnings) {
+  const structureError = usableSubtitles(subtitles, words.length);
+  if (structureError) {
+    warnings.push(`découpage de Claude inexploitable (${structureError}) : découpage automatique sur la voix`);
+    return {
+      display: words.map((w) => w.w),
+      groups: autoGroups(words),
+      stats: { corrected: 0, kept: words.length, fallbackBlocks: 0, structure: 'automatique' },
+    };
+  }
+
+  const display = [];
+  const groups = [];
+  const stats = { corrected: 0, kept: 0, fallbackBlocks: 0, structure: 'Claude' };
+
+  for (const g of subtitles) {
+    const from = Number(g.from);
+    const to = Number(g.to);
+    const count = to - from + 1;
+    const raw = words.slice(from, to + 1);
+    const claudeWords = String(g.text ?? '').trim().split(/\s+/).filter(Boolean);
+    groups.push({ from, to });
+
+    if (claudeWords.length === count) {
+      for (let k = 0; k < count; k++) {
+        const choice = chooseWord(raw[k].w, claudeWords[k]);
+        display.push(choice.text);
+        if (choice.changed) stats.corrected += 1;
+        else stats.kept += 1;
+      }
+    } else {
+      stats.fallbackBlocks += 1;
+      stats.kept += count;
+      warnings.push(
+        `bloc ${groups.length} (mots ${from} à ${to}) : Claude a renvoyé ${claudeWords.length} mot(s) au lieu de ${count}, texte de Whisper conservé pour ce bloc`
+      );
+      for (const r of raw) display.push(r.w);
+    }
+  }
+
+  return { display, groups, stats };
 }
 
 // ---------- Sous-titres calculés à partir des mots ----------
@@ -664,6 +781,7 @@ function layoutWords(words) {
   return lines.length <= MAX_LINES ? lines.join('\n') : null;
 }
 
+// Découpe récursive d'un bloc trop long, avec des index absolus
 function cuesFor(from, to, words) {
   const laid = layoutWords(words);
   if (laid !== null) return [{ from, to, text: laid }];
@@ -675,11 +793,12 @@ function cuesFor(from, to, words) {
   ];
 }
 
-function buildCues(groups, words, clipLength) {
+// Chaque sous-titre prend ses temps dans les mots qu'il affiche : aucune dérive d'un bloc à l'autre
+function buildCues(groups, display, words, clipLength) {
   const cues = [];
   for (const g of groups) {
-    const groupWords = g.text.split(/\s+/).filter(Boolean);
-    for (const cue of cuesFor(g.from, g.to, groupWords)) {
+    const texts = display.slice(g.from, g.to + 1);
+    for (const cue of cuesFor(g.from, g.to, texts)) {
       const first = words[cue.from];
       const last = words[cue.to];
       let start = Math.max(0, first.s);
@@ -836,7 +955,7 @@ async function processLongPost(post, reference, ctas, claudeKey) {
       progress.event('info', `${slotLabel} : ${rel.length} mots reconnus, parole de ${round(offset)} s à ${round(offset + length)} s`);
       await progress.finish(`${slotLabel} : ${rel.length} mots reconnus`);
 
-      // Claude : regroupement et légendes
+      // Claude : découpage indicatif, correction et légendes
       await progress.start('analysis', `${slotLabel} : Claude regroupe les mots et rédige les légendes`);
       const frameB64 = await extractFrame(widePath, offset + length / 2, framePath);
       if (!frameB64) progress.event('warn', `${slotLabel} : aperçu indisponible, contrôle de l'image ignoré`);
@@ -849,10 +968,20 @@ async function processLongPost(post, reference, ctas, claudeKey) {
         frameB64,
         ctas,
       });
+
+      // Texte affiché : mot par mot, temps toujours issus de Whisper
+      const warnings = [];
+      const built = buildDisplay(rel, analysis.subtitles, warnings);
+      for (const w of warnings) progress.event('warn', `${slotLabel} : ${w}`);
+      progress.event(
+        'info',
+        `${slotLabel} : ${built.stats.corrected} mot(s) corrigé(s) par Claude, ${built.stats.kept} gardé(s) de Whisper, `
+        + `${built.stats.fallbackBlocks} bloc(s) repris de Whisper, découpage : ${built.stats.structure}`
+      );
       await progress.finish(`${slotLabel} : analyse validée`);
 
       // Sous-titres calculés à partir des mots, puis contrôle de couverture
-      const cues = buildCues(analysis.subtitles, rel, length);
+      const cues = buildCues(built.groups, built.display, rel, length);
       const displayed = cues.reduce((n, c) => n + c.text.split(/\s+/).filter(Boolean).length, 0);
       if (displayed !== rel.length) {
         throw new Error(`couverture incomplète : ${displayed} mots affichés sur ${rel.length} reconnus`);
@@ -875,6 +1004,9 @@ async function processLongPost(post, reference, ctas, claudeKey) {
         slot: name,
         mots_reconnus: rel.length,
         mots_affiches: displayed,
+        mots_corriges: built.stats.corrected,
+        blocs_repris_whisper: built.stats.fallbackBlocks,
+        decoupage: built.stats.structure,
         sous_titres: cues.length,
         debut_clip_s: round(offset),
         duree_clip_s: round(length),
@@ -1003,7 +1135,11 @@ async function main() {
     console.error(`Échec du job ${JOB_ID} : ${msg}`);
     if (claimedHere) {
       await progress.fail(msg);
-      await finishJob('failed', { error: msg, step: progress.step ? `Échec : ${progress.step}` : 'Échec', events: progress.events });
+      await finishJob('failed', {
+        error: msg,
+        step: progress.step ? `Échec : ${progress.step}` : 'Échec',
+        events: progress.events,
+      });
     }
     process.exitCode = 1;
   }
