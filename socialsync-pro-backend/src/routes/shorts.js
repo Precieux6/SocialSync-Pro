@@ -1,5 +1,6 @@
 // socialsync-pro-backend/src/routes/shorts.js
-// Découpe à la demande : bouton manuel. La création du job et le déclenchement sont dans services/shortsJobs.js.
+// Découpe à la demande : création d'un job (POST) et lecture de sa progression (GET).
+// La progression (progress, step, events, failed_step) est écrite par scripts/make-shorts.mjs.
 import express from 'express';
 import { createLimiter } from '../config/rateLimit.js';
 import { requireRole } from '../middleware/auth.js';
@@ -12,12 +13,10 @@ const LONG_FORMAT = 'Vidéo long format';
 const WRITE = requireRole('Propriétaire', 'Éditeur', 'Community Manager');
 const READ = requireRole('Propriétaire', 'Éditeur', 'Community Manager', 'Relecteur / Client');
 const ACTIVE = ['queued', 'running'];
-// Au-delà de ces délais, un job resté bloqué est marqué en échec
 const STALE_QUEUED_MS = 15 * 60_000;
 const STALE_RUNNING_MS = 45 * 60_000;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-// 20 demandes de découpe par heure et par utilisateur. Partagé entre instances via Upstash.
 const startLimiter = createLimiter({
   name: 'shorts-start',
   limit: 20,
@@ -33,8 +32,6 @@ const serverError = (res, where, err) => {
   return res.status(500).json({ success: false, error: 'Erreur serveur. Réessayez plus tard.' });
 };
 
-// Retrouve la publication à découper. Une même vidéo existe sur plusieurs lignes (une par réseau) :
-// on travaille sur la ligne Instagram, qui sert de référence pour le modèle.
 async function resolveLongPost(req, postId) {
   const { data: post, error } = await req.db
     .from('editorial_posts')
@@ -64,7 +61,7 @@ async function resolveLongPost(req, postId) {
   return { post: main };
 }
 
-// Marque en échec les jobs restés bloqués (workflow jamais démarré, ou interrompu brutalement)
+// Marque en échec les jobs restés bloqués
 async function expireStaleJobs(ownerId) {
   const admin = getSupabaseAdmin();
   const { data: jobs, error } = await admin
@@ -85,9 +82,11 @@ async function expireStaleJobs(ownerId) {
         .update({
           status: 'failed',
           finished_at: new Date(now).toISOString(),
+          step: isRunning ? 'Délai dépassé' : 'Démarrage jamais effectué',
+          failed_step: isRunning ? 'traitement' : 'démarrage',
           error: isRunning
-            ? 'Délai dépassé : le traitement ne s\'est pas terminé. Relancez la découpe.'
-            : 'Le workflow n\'a pas démarré dans le délai prévu. Vérifiez GitHub Actions puis relancez.',
+            ? "Délai dépassé : le traitement ne s'est pas terminé. Relancez la découpe."
+            : "Le workflow n'a pas démarré dans le délai prévu. Vérifiez GitHub Actions puis relancez.",
         })
         .eq('id', job.id)
         .eq('owner_id', ownerId)
@@ -96,7 +95,7 @@ async function expireStaleJobs(ownerId) {
   }
 }
 
-// GET /api/shorts/post/:postId : derniers jobs de découpe de la vidéo
+// GET /api/shorts/post/:postId : progression du job le plus récent et historique
 router.get('/post/:postId', READ, async (req, res) => {
   if (!UUID_RE.test(req.params.postId)) {
     return res.status(400).json({ success: false, error: 'Identifiant invalide.' });
@@ -109,7 +108,7 @@ router.get('/post/:postId', READ, async (req, res) => {
 
     const { data, error } = await req.db
       .from('shorts_jobs')
-      .select('id, status, error, result, created_at, started_at, finished_at')
+      .select('id, status, progress, step, failed_step, events, error, result, created_at, started_at, finished_at')
       .eq('owner_id', req.ownerId)
       .eq('post_id', resolved.post.id)
       .order('created_at', { ascending: false })
@@ -117,11 +116,23 @@ router.get('/post/:postId', READ, async (req, res) => {
     if (error) return serverError(res, 'shorts/list', error);
 
     const jobs = data || [];
+    const current = jobs[0] || null;
     res.json({
       success: true,
       postId: resolved.post.id,
       jobs,
       active: jobs.some((j) => ACTIVE.includes(j.status)),
+      current: current
+        ? {
+            id: current.id,
+            status: current.status,
+            progress: current.progress ?? 0,
+            step: current.step,
+            failedStep: current.failed_step,
+            error: current.error,
+            events: (current.events || []).slice(-60),
+          }
+        : null,
     });
   } catch (err) {
     serverError(res, 'shorts/list (global)', err);
@@ -153,7 +164,7 @@ router.post('/post/:postId', WRITE, startLimiter, async (req, res) => {
     res.status(202).json({
       success: true,
       jobId: result.jobId,
-      message: 'Découpe lancée. Les shorts apparaîtront en brouillon à valider dans le calendrier.',
+      message: 'Découpe lancée. La progression s\'affiche ci-dessous.',
     });
   } catch (err) {
     serverError(res, 'shorts/start (global)', err);
