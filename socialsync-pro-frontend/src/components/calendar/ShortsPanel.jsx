@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../../services/api';
 
 const POLL_MS = 3000;
+const WEEKDAYS = ['lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi', 'dimanche'];
 
 const STATUS = {
   queued: { label: 'En file d\'attente', style: 'bg-amber-100 text-amber-800 border-amber-200' },
@@ -40,10 +41,26 @@ const summaryOf = (result) => {
   return parts.join(' · ');
 };
 
-// Découpe d'une « Vidéo long format » en deux shorts, avec progression en direct.
+// « mercredi et samedi », « lundi, mercredi et vendredi »
+const joinDays = (days) => {
+  if (days.length <= 1) return days.join('');
+  return `${days.slice(0, -1).join(', ')} et ${days[days.length - 1]}`;
+};
+
+// Description lisible du plan de l'espace
+const describePlan = (plan) => {
+  if (!plan?.slots?.length) return "selon la configuration de l'espace (Mon profil)";
+  const days = [...plan.slots]
+    .sort((a, b) => a.weekday - b.weekday)
+    .map((s) => WEEKDAYS[s.weekday]);
+  return `${plan.slots.length} short(s) par vidéo, prévus ${joinDays(days)}`;
+};
+
+// Découpe d'une « Vidéo long format » en shorts, avec progression en direct.
 export default function ShortsPanel({ postId, hasVideo, canEdit, notify, onFinished }) {
   const [data, setData] = useState(null);
   const [loadError, setLoadError] = useState(null);
+  const [plan, setPlan] = useState(null);
   const [starting, setStarting] = useState(false);
   const [startError, setStartError] = useState(null);
   const [showLog, setShowLog] = useState(false);
@@ -64,6 +81,13 @@ export default function ShortsPanel({ postId, hasVideo, canEdit, notify, onFinis
   useEffect(() => {
     load();
   }, [load]);
+
+  // Plan de l'espace, pour le texte d'introduction (non renvoyé aux membres autres que le propriétaire)
+  useEffect(() => {
+    api.profile.get()
+      .then((r) => setPlan(r.settings?.shorts_plan ?? null))
+      .catch(() => setPlan(null));
+  }, []);
 
   const active = Boolean(data?.active);
 
@@ -126,7 +150,7 @@ export default function ShortsPanel({ postId, hasVideo, canEdit, notify, onFinis
             Shorts depuis cette vidéo
           </label>
           <span className="text-[10px] text-stone-500">
-            Deux temps forts choisis par l'IA (mercredi et samedi), créés en brouillon sur les 4 réseaux.
+            Temps forts choisis par l'IA ({describePlan(plan)}), créés en brouillon sur les 4 réseaux.
           </span>
         </div>
 
