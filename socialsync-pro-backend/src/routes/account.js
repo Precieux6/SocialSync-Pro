@@ -14,13 +14,6 @@ const R2_PUBLIC_BASE = String(process.env.R2_PUBLIC_BASE || '').replace(/\/+$/, 
 const SUPABASE_PUBLIC_RE = /\/storage\/v1\/object\/(?:public|sign|authenticated)\/([^/]+)\/(.+)$/;
 
 // Tables à purger, enfants avant parents (clés étrangères).
-// Ordre validé à partir du schéma réel :
-//   shorts_jobs -> editorial_posts, team_member
-//   call_to_actions, content_examples -> team_member
-//   editorial_posts -> editorial_posts (source_post_id) : une seule requête par espace
-// Non purgées volontairement : editorial_posts_backup_20261205 (sauvegarde à traiter à part),
-// et les tables inutilisées par le code (calendar_themes, posts, profiles, teams, videos_to_film),
-// à supprimer seulement après confirmation.
 const TABLES = [
   ['shorts_jobs', 'owner_id'],
   ['team_media_cache', 'owner_id'],
@@ -73,6 +66,37 @@ async function activeMembersOf(ownerId) {
   return data || [];
 }
 
+// Dissolution de l'équipe : les membres perdent l'accès à CET espace uniquement.
+// Leurs autres espaces restent accessibles. Les invitations en attente sont supprimées.
+async function dissolveTeam(ownerId) {
+  const admin = getSupabaseAdmin();
+  const { error: mErr } = await admin
+    .from('memberships')
+    .update({ status: 'removed' })
+    .eq('owner_id', ownerId)
+    .neq('user_id', ownerId);
+  must(mErr, 'dissolution de l\'équipe');
+
+  const { error: iErr } = await admin
+    .from('invitations')
+    .delete()
+    .eq('owner_id', ownerId)
+    .is('accepted_at', null);
+  must(iErr, 'suppression des invitations');
+}
+
+// Contrôle commun au propriétaire qui quitte son espace avec une équipe
+async function checkTeamOrDissolve(req, dissolve) {
+  if (!(req.userRole === 'Propriétaire' && req.ownerId === req.user.id)) return null;
+  const members = await activeMembersOf(req.user.id);
+  if (members.length === 0) return null;
+  if (!dissolve) {
+    return `Votre équipe compte ${members.length} membre(s). Dissolvez l'équipe ou retirez les membres avant de continuer.`;
+  }
+  await dissolveTeam(req.user.id);
+  return null;
+}
+
 // GET /api/account/status
 router.get('/status', async (req, res) => {
   try {
@@ -92,7 +116,8 @@ router.get('/status', async (req, res) => {
   }
 });
 
-// POST /api/account/deactivate : suppression programmée dans 30 jours
+// POST /api/account/deactivate : suppression programmée dans 30 jours.
+// Corps : { confirm, dissolveTeam? } ; dissolveTeam = true dissout l'équipe avant la désactivation.
 router.post('/deactivate', async (req, res) => {
   const confirm = String(req.body?.confirm || '').trim();
   const email = String(req.user.email || '').toLowerCase();
@@ -101,15 +126,8 @@ router.post('/deactivate', async (req, res) => {
   }
 
   try {
-    if (req.userRole === 'Propriétaire' && req.ownerId === req.user.id) {
-      const members = await activeMembersOf(req.user.id);
-      if (members.length > 0) {
-        return res.status(409).json({
-          success: false,
-          error: `Retirez ou transférez d'abord les ${members.length} membre(s) de votre équipe.`,
-        });
-      }
-    }
+    const blocked = await checkTeamOrDissolve(req, req.body?.dissolveTeam === true);
+    if (blocked) return res.status(409).json({ success: false, error: blocked });
 
     const now = new Date();
     const scheduled = new Date(now.getTime() + GRACE_DAYS * 24 * 60 * 60 * 1000);
@@ -157,7 +175,7 @@ router.post('/reactivate', async (req, res) => {
   }
 });
 
-// DELETE /api/account : suppression définitive immédiate
+// DELETE /api/account : suppression définitive immédiate. Corps : { confirm, dissolveTeam? }
 router.delete('/', async (req, res) => {
   const confirm = String(req.body?.confirm || '').trim();
   const email = String(req.user.email || '').toLowerCase();
@@ -166,15 +184,8 @@ router.delete('/', async (req, res) => {
   }
 
   try {
-    if (req.userRole === 'Propriétaire' && req.ownerId === req.user.id) {
-      const members = await activeMembersOf(req.user.id);
-      if (members.length > 0) {
-        return res.status(409).json({
-          success: false,
-          error: `Retirez ou transférez d'abord les ${members.length} membre(s) de votre équipe.`,
-        });
-      }
-    }
+    const blocked = await checkTeamOrDissolve(req, req.body?.dissolveTeam === true);
+    if (blocked) return res.status(409).json({ success: false, error: blocked });
 
     await purgeUserData(req.user.id);
 
@@ -188,9 +199,9 @@ router.delete('/', async (req, res) => {
 
 // Collecte les fichiers de stockage rattachés à l'utilisateur
 async function collectOwnedFiles(admin, userId) {
-  const supabase = new Map(); // bucket -> Set(chemins)
-  const r2Keys = new Set();   // clés du bucket privé R2_BUCKET
-  const clipKeys = new Set(); // clés du bucket public R2_CLIPS_BUCKET (clips de shorts)
+  const supabase = new Map();
+  const r2Keys = new Set();
+  const clipKeys = new Set();
 
   const addSupabase = (bucket, path) => {
     if (!bucket || !path) return;
@@ -213,7 +224,6 @@ async function collectOwnedFiles(admin, userId) {
       return;
     }
 
-    // Clip de short : URL publique du bucket R2_CLIPS_BUCKET
     if (R2_PUBLIC_BASE && str.startsWith(`${R2_PUBLIC_BASE}/`)) {
       clipKeys.add(str.slice(R2_PUBLIC_BASE.length + 1).split('?')[0]);
       return;
@@ -223,11 +233,10 @@ async function collectOwnedFiles(admin, userId) {
       const m = new URL(str).pathname.match(SUPABASE_PUBLIC_RE);
       if (m) addSupabase(decodeURIComponent(m[1]), decodeURIComponent(m[2]));
     } catch {
-      // Chemin relatif : ignoré, il n'a pas été créé par l'application
+      // Chemin relatif : ignoré
     }
   };
 
-  // Médiathèque et vidéos d'équipe
   const { data: cache, error: cErr } = await admin
     .from('team_media_cache')
     .select('bucket_name, storage_path')
@@ -238,7 +247,6 @@ async function collectOwnedFiles(admin, userId) {
     else addSupabase(row.bucket_name, row.storage_path);
   }
 
-  // Médias et vidéos référencés par les publications (y compris les clips de shorts)
   const { data: posts, error: pErr } = await admin
     .from('editorial_posts')
     .select('media_urls, video_url')
@@ -249,18 +257,15 @@ async function collectOwnedFiles(admin, userId) {
     addUrl(p.video_url);
   }
 
-  // Fichiers du dossier propre de l'utilisateur dans le bucket des médias
   const { data: files, error: lErr } = await admin.storage.from(MEDIA_BUCKET).list(userId, { limit: 1000 });
   must(lErr, 'liste des médias');
   for (const f of files || []) addSupabase(MEDIA_BUCKET, `${userId}/${f.name}`);
 
-  // Avatar
   addSupabase(AVATAR_BUCKET, `${userId}/avatar`);
 
   return { supabase, r2Keys, clipKeys };
 }
 
-// Supprime les fichiers. Toute erreur interrompt la purge : les lignes restent pour une nouvelle tentative.
 async function deleteOwnedFiles(admin, userId) {
   const { supabase, r2Keys, clipKeys } = await collectOwnedFiles(admin, userId);
 
@@ -289,7 +294,7 @@ async function deleteOwnedFiles(admin, userId) {
   }
 }
 
-// Anonymise les traces laissées dans les espaces d'autrui (meilleur effort : un échec est journalisé)
+// Anonymise les traces laissées dans les espaces d'autrui (meilleur effort)
 async function anonymizeTraces(admin, userId) {
   const steps = [
     ['incident_reports', { reporter_id: null, reporter_name: 'Compte supprimé' }, 'reporter_id'],
@@ -304,7 +309,6 @@ async function anonymizeTraces(admin, userId) {
   }
 }
 
-// Efface les données propres à l'utilisateur : fichiers, traces, puis lignes, dans l'ordre des dépendances
 export async function purgeUserData(userId) {
   const admin = getSupabaseAdmin();
 
