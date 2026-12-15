@@ -50,10 +50,21 @@ jobs:
         working-directory: socialsync-pro-backend
         run: |
           mkdir -p fonts
-          curl -fsSL -o fonts/Poppins-Bold.ttf \
-            https://raw.githubusercontent.com/google/fonts/main/ofl/poppins/Poppins-Bold.ttf
-          curl -fsSL -o fonts/Yellowtail-Regular.ttf \
-            https://raw.githubusercontent.com/google/fonts/main/ofl/yellowtail/Yellowtail-Regular.ttf
+          fetch_font() {
+            local url="$1" out="$2"
+            curl -fsSL --retry 3 --retry-delay 2 -o "fonts/$out" "$url" || {
+              echo "Échec du téléchargement de $out depuis $url"
+              exit 1
+            }
+            local size
+            size=$(stat -c %s "fonts/$out")
+            if [ "$size" -lt 10000 ]; then
+              echo "Fichier $out trop petit ($size octets) : téléchargement invalide."
+              exit 1
+            fi
+          }
+          fetch_font "https://raw.githubusercontent.com/google/fonts/main/ofl/poppins/Poppins-Bold.ttf" "Poppins-Bold.ttf"
+          fetch_font "https://raw.githubusercontent.com/google/fonts/main/ofl/pacifico/Pacifico-Regular.ttf" "Pacifico-Regular.ttf"
           ls -la fonts
 
       - name: Installer faster-whisper
