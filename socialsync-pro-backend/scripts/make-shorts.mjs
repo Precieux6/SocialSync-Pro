@@ -1,14 +1,15 @@
 // socialsync-pro-backend/scripts/make-shorts.mjs
 // Traite UN job de découpe (table shorts_jobs), lancé via GitHub Actions.
+// Configuration : job.config (copie de shorts_plan au lancement). Repli si absente : mercredi et samedi à 18:00.
 // Répartition :
 //   1. Version légère (360p, 1 image/s, audio mono) pour Gemini. Même chronologie que la source.
-//   2. Gemini : choisit N passages (N = nombre de shorts configuré) et la position du visage (9:16).
+//   2. Gemini : choisit N passages, N = nombre de créneaux configurés, et la position du visage (9:16).
 //   3. ffmpeg : découpe 9:16 de chaque passage, sur la source pleine qualité.
 //   4. faster-whisper (scripts/transcribe.py) : horodatage exact de chaque mot. Source unique des temps.
 //   5. Le code découpe les blocs de sous-titres (déterministe).
 //   6. Claude ne fait que corriger des mots, par position, et rédiger les légendes.
 //      Une correction douteuse est ignorée : elle ne fait jamais échouer le job.
-//   Chaque short est programmé à la date et aux heures définies par job.config (repli : mercredi et samedi, 18:00).
+// Chaque short est enregistré à la date calculée par planShorts, avec l'heure de chacun des réseaux.
 import 'dotenv/config';
 import fs from 'fs';
 import os from 'os';
@@ -28,12 +29,17 @@ import {
 import { GoogleGenAI, Type, createPartFromUri, createUserContent } from '@google/genai';
 import Anthropic from '@anthropic-ai/sdk';
 import {
-  addDays,
   dayIndexOf,
   isoWeekNumber,
   parisToday,
-  startOfWeek,
 } from '../src/services/calendarBlocks.js';
+import {
+  DEFAULT_SHORTS_PLAN,
+  SHORTS_MAX_PER_WEEK,
+  SHORTS_NETWORKS,
+  normalizeShortsPlan,
+  planShorts,
+} from '../src/config/shortsPlan.js';
 import { looksComplete } from '../src/services/textGuards.js';
 import { decryptSecret } from '../src/utils/crypto.js';
 import { createProgress } from './progress.js';
@@ -47,20 +53,8 @@ const TRANSCRIBE_SCRIPT = fileURLToPath(new URL('./transcribe.py', import.meta.u
 
 const LONG_FORMAT = 'Vidéo long format';
 const SHORT_FORMAT = 'Vidéo courte';
-const NETWORKS = ['instagram', 'facebook', 'tiktok', 'youtube'];
+const NETWORKS = SHORTS_NETWORKS;
 const WEEKDAYS = ['lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi', 'dimanche'];
-const MAX_SHORTS = 7;
-const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
-const DEFAULT_PUBLISH_TIME = TIME_RE.test(process.env.SHORT_PUBLISH_TIME || '')
-  ? process.env.SHORT_PUBLISH_TIME
-  : '18:00';
-// Repli si la configuration de l'espace est absente : mercredi et samedi, même heure sur tous les réseaux
-const DEFAULT_PLAN = {
-  targets: [2, 5].map((weekday) => ({
-    weekday,
-    publish_times: Object.fromEntries(NETWORKS.map((n) => [n, DEFAULT_PUBLISH_TIME])),
-  })),
-};
 
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
 const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || 'gemini-2.5-flash-lite';
@@ -274,54 +268,6 @@ function levenshtein(a, b) {
   return prev[b.length];
 }
 
-// ---------- Configuration : nombre de shorts et heures par réseau ----------
-
-// Valide la configuration de l'espace (copie figée dans shorts_jobs.config). Lève une erreur explicite.
-function normalizePlan(raw) {
-  const source = raw && Array.isArray(raw.targets) && raw.targets.length
-    ? raw.targets
-    : DEFAULT_PLAN.targets;
-
-  if (source.length > MAX_SHORTS) {
-    throw new Error(`configuration : ${MAX_SHORTS} shorts maximum par vidéo.`);
-  }
-
-  const targets = source.map((t) => {
-    const weekday = Number(t?.weekday);
-    if (!Number.isInteger(weekday) || weekday < 0 || weekday > 6) {
-      throw new Error(`configuration : jour de short invalide (${t?.weekday}).`);
-    }
-    const publish_times = {};
-    for (const net of NETWORKS) {
-      const value = String(t?.publish_times?.[net] ?? DEFAULT_PUBLISH_TIME).slice(0, 5);
-      if (!TIME_RE.test(value)) {
-        throw new Error(`configuration : heure invalide pour ${net} (${value}).`);
-      }
-      publish_times[net] = value;
-    }
-    return { weekday, publish_times };
-  });
-
-  if (new Set(targets.map((t) => t.weekday)).size !== targets.length) {
-    throw new Error('configuration : deux shorts ne peuvent pas partager le même jour.');
-  }
-  return { targets };
-}
-
-// Dates de chaque short : jour cible dans la semaine de la source, ou la semaine suivante si ce jour
-// précède la source. Une date déjà passée est reportée à la première occurrence future.
-function planShorts(sourceDate, targets, today) {
-  const sourceWeek = startOfWeek(sourceDate);
-  return targets
-    .map((t) => {
-      let date = addDays(sourceWeek, t.weekday);
-      if (date < sourceDate) date = addDays(date, 7);
-      while (date < today) date = addDays(date, 7);
-      return { ...t, date };
-    })
-    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
-}
-
 // ---------- Job : prise en charge, fin ----------
 
 async function claimJob() {
@@ -508,12 +454,7 @@ async function analyzeWithGemini(localPath, scriptHint, sourceDuration, count) {
       throw new Error(`Gemini n'a proposé que ${chosen.length} passage(s) valide(s) sur ${count} demandé(s)`);
     }
 
-    const ordered = chosen.sort((a, b) => a.start - b.start);
-    ordered.forEach((s, i) => progress.event(
-      'info',
-      `Passage ${i + 1} : ${round(s.start)} s à ${round(s.end)} s, accroche « ${s.hook} »`
-    ));
-    return ordered;
+    return chosen;
   } finally {
     await gemini.files.delete({ name: file.name }).catch(() => {});
   }
@@ -909,7 +850,8 @@ async function processLongPost(post, reference, ctas, claudeKey, plan) {
   costs.geminiCalls = 0;
   costs.claudeCalls = 0;
 
-  const shorts = planShorts(post.post_date, plan.targets, parisToday());
+  // Dates des shorts, calculées à partir de la date de la vidéo source et du jour courant
+  const shorts = planShorts(post.post_date, plan.slots, parisToday());
   progress.setSegments(shorts.length);
 
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shorts-'));
@@ -943,7 +885,8 @@ async function processLongPost(post, reference, ctas, claudeKey, plan) {
     for (let i = 0; i < shorts.length; i++) {
       const seg = segments[i];
       const slot = shorts[i];
-      const label = `Short ${i + 1}/${shorts.length} (${slot.date})`;
+      const label = `Short ${i + 1}/${shorts.length} (${slot.date}, ${WEEKDAYS[dayIndexOf(slot.date)]})`;
+      progress.event('info', `${label} : Gemini a proposé ${round(seg.start)} s à ${round(seg.end)} s, accroche « ${seg.hook} »`);
       const widePath = path.join(dir, `short-${i}-wide.mp4`);
       const audioPath = path.join(dir, `short-${i}.wav`);
       const srtPath = path.join(dir, `short-${i}.srt`);
@@ -1106,6 +1049,16 @@ function autoGroups(words) {
 
 // ---------- Point d'entrée ----------
 
+// Configuration du job : copie de shorts_plan au lancement. Repli si absente (ancien job).
+function jobPlan(config) {
+  if (!config) return DEFAULT_SHORTS_PLAN;
+  const plan = normalizeShortsPlan(config);
+  if (plan.slots.length > SHORTS_MAX_PER_WEEK) {
+    throw new Error(`configuration : ${SHORTS_MAX_PER_WEEK} shorts maximum par semaine.`);
+  }
+  return plan;
+}
+
 async function main() {
   let claimedHere = false;
   try {
@@ -1114,11 +1067,11 @@ async function main() {
     claimedHere = true;
     progress.event('info', `Job ${JOB_ID} pris en charge`);
 
-    const plan = normalizePlan(job.config);
+    const plan = jobPlan(job.config);
     progress.event(
       'info',
-      `Configuration : ${plan.targets.length} short(s) — ${plan.targets
-        .map((t) => `${WEEKDAYS[t.weekday]} (${NETWORKS.map((n) => `${n} ${t.publish_times[n]}`).join(', ')})`)
+      `Configuration : ${plan.slots.length} short(s), ${plan.max_per_day} maximum par jour — ${plan.slots
+        .map((s) => `${WEEKDAYS[s.weekday]} (${NETWORKS.map((n) => `${n} ${s.publish_times[n]}`).join(', ')})`)
         .join(' ; ')}`
     );
 
