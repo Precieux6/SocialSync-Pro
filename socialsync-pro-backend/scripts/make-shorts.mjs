@@ -1,15 +1,14 @@
 // socialsync-pro-backend/scripts/make-shorts.mjs
-// Traite UN job de découpe (table shorts_jobs), lancé depuis l'interface via GitHub Actions.
+// Traite UN job de découpe (table shorts_jobs), lancé via GitHub Actions.
 // Répartition :
-//   1. Gemini (vidéo seule) : choisit deux passages, l'accroche et la position du visage (9:16).
-//   2. ffmpeg : extrait chaque passage avec une marge, en 9:16.
-//   3. faster-whisper (scripts/transcribe.py) : horodatage exact de chaque mot. Source unique des temps.
-//   4. Claude (texte et image) : regroupe les mots en blocs, propose une correction orthographique
-//      et rédige les légendes. Claude ne produit jamais de temps.
-//   5. Le code applique la correction mot à mot, seulement si le nombre de mots du bloc est exact ;
-//      sinon le bloc reprend les mots de Whisper et un avertissement est journalisé.
-//   Les légendes et le choix du call-to-action restent soumis à une validation stricte (avec un essai de plus).
-// Chaque étape alimente shorts_jobs.progress, shorts_jobs.step et shorts_jobs.events.
+//   1. Version légère (360p, 1 image/s, audio mono) pour Gemini. Même chronologie que la source.
+//   2. Gemini : choisit N passages (N = nombre de shorts configuré) et la position du visage (9:16).
+//   3. ffmpeg : découpe 9:16 de chaque passage, sur la source pleine qualité.
+//   4. faster-whisper (scripts/transcribe.py) : horodatage exact de chaque mot. Source unique des temps.
+//   5. Le code découpe les blocs de sous-titres (déterministe).
+//   6. Claude ne fait que corriger des mots, par position, et rédiger les légendes.
+//      Une correction douteuse est ignorée : elle ne fait jamais échouer le job.
+//   Chaque short est programmé à la date et aux heures définies par job.config (repli : mercredi et samedi, 18:00).
 import 'dotenv/config';
 import fs from 'fs';
 import os from 'os';
@@ -49,12 +48,19 @@ const TRANSCRIBE_SCRIPT = fileURLToPath(new URL('./transcribe.py', import.meta.u
 const LONG_FORMAT = 'Vidéo long format';
 const SHORT_FORMAT = 'Vidéo courte';
 const NETWORKS = ['instagram', 'facebook', 'tiktok', 'youtube'];
-// Temps forts : mercredi (décalage 2) et samedi (décalage 5), à partir du lundi de la semaine retenue
-const SLOTS = [
-  { name: 'temps_fort_1', offset: 2, label: 'mercredi' },
-  { name: 'temps_fort_2', offset: 5, label: 'samedi' },
-];
-const SHORT_PUBLISH_TIME = process.env.SHORT_PUBLISH_TIME || '18:00';
+const WEEKDAYS = ['lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi', 'dimanche'];
+const MAX_SHORTS = 7;
+const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+const DEFAULT_PUBLISH_TIME = TIME_RE.test(process.env.SHORT_PUBLISH_TIME || '')
+  ? process.env.SHORT_PUBLISH_TIME
+  : '18:00';
+// Repli si la configuration de l'espace est absente : mercredi et samedi, même heure sur tous les réseaux
+const DEFAULT_PLAN = {
+  targets: [2, 5].map((weekday) => ({
+    weekday,
+    publish_times: Object.fromEntries(NETWORKS.map((n) => [n, DEFAULT_PUBLISH_TIME])),
+  })),
+};
 
 const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
 const GEMINI_FALLBACK_MODEL = process.env.GEMINI_FALLBACK_MODEL || 'gemini-2.5-flash-lite';
@@ -62,6 +68,10 @@ const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
 const CLAUDE_MAX_ATTEMPTS = 2;
 const CLAUDE_TIMEOUT_MS = 240_000;
 const WHISPER_MODEL = process.env.WHISPER_MODEL || 'small';
+
+const GEMINI_PROXY_HEIGHT = 360;
+const GEMINI_FPS = 1;
+const GEMINI_MAX_BYTES = 2147483648;
 
 const MAX_REF_CHARS = 20000;
 const MAX_SCRIPT_HINT_CHARS = 8000;
@@ -79,15 +89,12 @@ const MAX_LINE_CHARS = 42;
 const MAX_LINES = 2;
 const MIN_CUE_SEC = 0.3;
 
-// Découpage automatique (repli si Claude ne fournit pas un découpage exploitable)
+// Blocs de sous-titres calculés par le code (pas par Claude)
 const AUTO_MAX_WORDS = 8;
 const AUTO_PAUSE_SEC = 0.45;
-// Tolérance d'un mot corrigé : distance d'édition au plus égale à 30 % de sa longueur
+// Tolérance d'une correction : distance d'édition au plus égale à 30 % de la longueur du mot
 const WORD_TOLERANCE = 0.3;
 const RAW_SNIPPET_CHARS = 1000;
-
-const GEMINI_MAX_BYTES = 2147483648;
-const GEMINI_PROXY_THRESHOLD_BYTES = Math.floor(1.8 * 1024 * 1024 * 1024);
 
 // ---------- Contrôles de démarrage ----------
 
@@ -267,12 +274,60 @@ function levenshtein(a, b) {
   return prev[b.length];
 }
 
+// ---------- Configuration : nombre de shorts et heures par réseau ----------
+
+// Valide la configuration de l'espace (copie figée dans shorts_jobs.config). Lève une erreur explicite.
+function normalizePlan(raw) {
+  const source = raw && Array.isArray(raw.targets) && raw.targets.length
+    ? raw.targets
+    : DEFAULT_PLAN.targets;
+
+  if (source.length > MAX_SHORTS) {
+    throw new Error(`configuration : ${MAX_SHORTS} shorts maximum par vidéo.`);
+  }
+
+  const targets = source.map((t) => {
+    const weekday = Number(t?.weekday);
+    if (!Number.isInteger(weekday) || weekday < 0 || weekday > 6) {
+      throw new Error(`configuration : jour de short invalide (${t?.weekday}).`);
+    }
+    const publish_times = {};
+    for (const net of NETWORKS) {
+      const value = String(t?.publish_times?.[net] ?? DEFAULT_PUBLISH_TIME).slice(0, 5);
+      if (!TIME_RE.test(value)) {
+        throw new Error(`configuration : heure invalide pour ${net} (${value}).`);
+      }
+      publish_times[net] = value;
+    }
+    return { weekday, publish_times };
+  });
+
+  if (new Set(targets.map((t) => t.weekday)).size !== targets.length) {
+    throw new Error('configuration : deux shorts ne peuvent pas partager le même jour.');
+  }
+  return { targets };
+}
+
+// Dates de chaque short : jour cible dans la semaine de la source, ou la semaine suivante si ce jour
+// précède la source. Une date déjà passée est reportée à la première occurrence future.
+function planShorts(sourceDate, targets, today) {
+  const sourceWeek = startOfWeek(sourceDate);
+  return targets
+    .map((t) => {
+      let date = addDays(sourceWeek, t.weekday);
+      if (date < sourceDate) date = addDays(date, 7);
+      while (date < today) date = addDays(date, 7);
+      return { ...t, date };
+    })
+    .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+}
+
 // ---------- Job : prise en charge, fin ----------
 
 async function claimJob() {
   const { data: job, error } = await db
     .from('shorts_jobs')
-    .select('id, owner_id, post_id, status')
+    .select('id, owner_id, post_id, status, config')
     .eq('id', JOB_ID)
     .maybeSingle();
   if (error) throw new Error(`lecture du job : ${error.message}`);
@@ -344,31 +399,29 @@ function composeShortCaption(body, cta, max) {
   return { caption: full };
 }
 
-// ---------- Étape Gemini : passages et position du visage ----------
+// ---------- Version légère pour Gemini ----------
 
-async function prepareVideoForGemini(sourcePath, proxyPath) {
-  const { size } = fs.statSync(sourcePath);
-  if (size <= GEMINI_PROXY_THRESHOLD_BYTES && size < GEMINI_MAX_BYTES) {
-    return sourcePath;
-  }
-
-  progress.event('info', `Vidéo volumineuse (${formatBytes(size)}) : version allégée pour Gemini`);
+// Même chronologie que la source : les temps renvoyés par Gemini restent valables pour la découpe.
+async function makeGeminiProxy(sourcePath, proxyPath) {
+  progress.event('info', `Version légère pour Gemini : ${GEMINI_PROXY_HEIGHT}p, ${GEMINI_FPS} image/s, audio mono`);
   await runFfmpeg([
     '-y', '-i', sourcePath,
-    '-vf', 'scale=-2:480',
-    '-c:v', 'libx264', '-crf', '28', '-preset', 'veryfast',
-    '-c:a', 'aac', '-b:a', '96k',
+    '-map', '0:v:0', '-map', '0:a:0?',
+    '-vf', `fps=${GEMINI_FPS},scale=-2:${GEMINI_PROXY_HEIGHT}`,
+    '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '34', '-threads', '0',
+    '-c:a', 'aac', '-b:a', '48k', '-ac', '1',
     '-movflags', '+faststart',
     proxyPath,
   ]);
 
-  const proxySize = fs.statSync(proxyPath).size;
-  progress.event('info', `Version allégée prête : ${formatBytes(proxySize)}`);
-  if (proxySize >= GEMINI_MAX_BYTES) {
-    throw new Error(`Même après compression (${formatBytes(proxySize)}), la vidéo dépasse la limite Gemini de 2 Gio.`);
+  const size = fs.statSync(proxyPath).size;
+  progress.event('info', `Version légère prête : ${formatBytes(size)}`);
+  if (size >= GEMINI_MAX_BYTES) {
+    throw new Error(`Même la version légère (${formatBytes(size)}) dépasse la limite Gemini de 2 Gio.`);
   }
-  return proxyPath;
 }
+
+// ---------- Étape Gemini : passages et position du visage ----------
 
 const SEGMENTS_SCHEMA = {
   type: Type.OBJECT,
@@ -390,14 +443,14 @@ const SEGMENTS_SCHEMA = {
   required: ['segments'],
 };
 
-const gemPrompt = (scriptHint) => `
+const gemPrompt = (scriptHint, count) => `
 Tu analyses une vidéo d'enseignement en français.
-Choisis exactement 2 passages, de 30 à 60 secondes chacun, les plus forts :
+Choisis exactement ${count} passage(s), de 30 à 60 secondes chacun, les plus forts :
 accroche, révélation, image marquante ou conseil immédiatement applicable.
 
 Règles strictes :
 1. Chaque passage commence juste avant la première parole d'une phrase complète et se termine juste après la fin de la dernière phrase. Un passage ne doit jamais commencer au milieu d'un raisonnement : si la phrase d'ouverture dépend d'une phrase précédente, avance le début jusqu'à la phrase qui pose le sujet.
-2. Les 2 passages sont distincts et ne se chevauchent pas.
+2. Les passages sont distincts et ne se chevauchent pas.
 3. N'inclus aucun appel daté (« vendredi soir », « lettre du jeudi ») ni renvoi à la vidéo complète.
 4. N'invente rien : reprends uniquement ce qui est dit ou montré.
 5. start et end sont en secondes depuis le début de la vidéo.
@@ -406,8 +459,8 @@ Règles strictes :
 ${scriptHint ? `Indices du script de référence (passages marqués entre crochets) :\n${scriptHint}` : ''}
 Réponds uniquement en JSON conforme au schéma.`;
 
-async function analyzeWithGemini(localPath, scriptHint, sourceDuration) {
-  await progress.advance(0.1, 'Gemini : envoi de la vidéo');
+async function analyzeWithGemini(localPath, scriptHint, sourceDuration, count) {
+  await progress.advance(0.1, 'Gemini : envoi de la version légère');
   let file = await gemini.files.upload({ file: localPath, config: { mimeType: 'video/mp4' } });
   try {
     let polls = 0;
@@ -421,11 +474,11 @@ async function analyzeWithGemini(localPath, scriptHint, sourceDuration) {
 
     await progress.advance(0.5, 'Gemini : recherche des passages');
     const res = await generateContentResilient({
-      contents: createUserContent([createPartFromUri(file.uri, file.mimeType), gemPrompt(scriptHint)]),
+      contents: createUserContent([createPartFromUri(file.uri, file.mimeType), gemPrompt(scriptHint, count)]),
       config: {
         responseMimeType: 'application/json',
         responseSchema: SEGMENTS_SCHEMA,
-        maxOutputTokens: 2048,
+        maxOutputTokens: 4096,
       },
     });
 
@@ -443,19 +496,24 @@ async function analyzeWithGemini(localPath, scriptHint, sourceDuration) {
       .filter((s) => {
         const d = s.end - s.start;
         return d >= MIN_SEGMENT_SEC && d <= MAX_SEGMENT_SEC;
-      })
-      .sort((a, b) => a.start - b.start)
-      .slice(0, 2);
+      });
 
-    if (valid.length < 2) throw new Error("Gemini n'a pas proposé deux passages valides");
-    if (valid[1].start < valid[0].end) {
-      throw new Error('Les deux passages proposés par Gemini se chevauchent');
+    // Passages retenus dans l'ordre proposé par Gemini, sans chevauchement
+    const chosen = [];
+    for (const s of valid) {
+      if (chosen.length >= count) break;
+      if (chosen.every((c) => s.end <= c.start || s.start >= c.end)) chosen.push(s);
     }
-    valid.forEach((s, i) => progress.event(
+    if (chosen.length < count) {
+      throw new Error(`Gemini n'a proposé que ${chosen.length} passage(s) valide(s) sur ${count} demandé(s)`);
+    }
+
+    const ordered = chosen.sort((a, b) => a.start - b.start);
+    ordered.forEach((s, i) => progress.event(
       'info',
-      `Passage ${i + 1} (${SLOTS[i].label}) : ${round(s.start)} s à ${round(s.end)} s, accroche « ${s.hook} »`
+      `Passage ${i + 1} : ${round(s.start)} s à ${round(s.end)} s, accroche « ${s.hook} »`
     ));
-    return valid;
+    return ordered;
   } finally {
     await gemini.files.delete({ name: file.name }).catch(() => {});
   }
@@ -542,18 +600,18 @@ async function extractFrame(videoPath, timeSec, outPath) {
   return fs.readFileSync(outPath).toString('base64');
 }
 
-// ---------- Claude : découpage indicatif, correction et légendes ----------
+// ---------- Claude : corrections par position, et légendes ----------
 
-const SUBTITLE_CAPTION_SYSTEM = `
+const CAPTION_SYSTEM = `
 Tu travailles sur un short vidéo en français, au format vertical. Tu reçois :
-- la liste des mots prononcés, indexés à partir de 0, issue d'une reconnaissance vocale automatique ; elle peut contenir de petites erreurs (noms propres, accents, homophones) ;
+- la liste des mots prononcés, indexés à partir de 0, issue d'une reconnaissance vocale automatique ; elle peut contenir de petites erreurs (noms propres, accents, apostrophes, homophones) ;
 - une image extraite du short (si disponible), l'accroche, la durée, et la liste des call-to-action actifs.
 
-Tâche 1 : sous-titres.
-- Regroupe les mots consécutifs en blocs de 4 à 10 mots, qui suivent le rythme de la phrase.
-- Chaque bloc donne « from » et « to » (index inclusifs) et « text » : la version corrigée des mots de ce bloc, dans le même ordre.
-- Corrige seulement l'orthographe, les accents, les apostrophes et la ponctuation. N'ajoute, ne supprime, ne fusionne ni ne réordonne aucun mot. Si tu hésites sur un mot, garde-le tel quel.
-- Les blocs se suivent sans trou ni chevauchement, du premier index au dernier.
+Tâche 1 : corrections.
+- Ne renvoie que les mots à corriger : orthographe, accents, apostrophes, casse, noms propres évidents, ponctuation.
+- Indexe chaque correction par la position du mot : "corrections": {"12": "mot corrigé"}.
+- Une correction est un seul mot, sans espace. N'ajoute, ne supprime, ne fusionne ni ne sépare aucun mot.
+- Ne renvoie rien pour un mot déjà correct. Si tu hésites, ne corrige pas.
 
 Tâche 2 : aperçu et légendes.
 - cover_ok : true si l'image est exploitable comme aperçu, sinon false, avec une explication brève dans note. Si aucune image n'est fournie, cover_ok vaut false.
@@ -570,7 +628,7 @@ Règles communes :
 - N'ajoute aucun fait absent de l'audio.
 - N'utilise jamais le guillemet droit ("). Utilise « et ».
 - Réponds uniquement avec un objet JSON valide, sans texte ni balises autour, de la forme :
-{"subtitles":[{"from":0,"to":3,"text":"..."}],"cover_ok":true,"note":"","cta_id":null,"captions":{"instagram":"...","facebook":"...","tiktok":"...","youtube":"..."}}
+{"corrections":{"3":"l'intention"},"cover_ok":true,"note":"","cta_id":null,"captions":{"instagram":"...","facebook":"...","tiktok":"...","youtube":"..."}}
 `;
 
 function parseJson(text) {
@@ -585,7 +643,8 @@ function parseJson(text) {
   }
 }
 
-// Seules les légendes sont validées strictement : un texte coupé doit toujours être refusé
+// Seules les légendes sont validées strictement : une légende coupée doit toujours être refusée.
+// Les corrections, elles, ne font jamais échouer la réponse.
 function validateCaptions(data) {
   if (!data || typeof data !== 'object') return 'réponse non exploitable';
   for (const net of NETWORKS) {
@@ -596,16 +655,33 @@ function validateCaptions(data) {
   return null;
 }
 
-function normalizeAnalysis(data, ctas) {
+// Corrections valides : index entier présent dans la liste, texte d'un seul mot.
+function normalizeAnalysis(data, words, ctas) {
+  const corrections = new Map();
+  let rejectedCorrections = 0;
+  const raw = data.corrections && typeof data.corrections === 'object' && !Array.isArray(data.corrections)
+    ? data.corrections
+    : {};
+
+  for (const [key, value] of Object.entries(raw)) {
+    const text = typeof value === 'string' ? value.trim() : '';
+    const idx = /^\d+$/.test(key) ? Number(key) : -1;
+    if (idx < 0 || idx >= words.length || !text || /\s/.test(text)) {
+      rejectedCorrections += 1;
+      continue;
+    }
+    corrections.set(idx, text);
+  }
+
   const ctaId = typeof data.cta_id === 'string' && ctas.some((c) => c.id === data.cta_id)
     ? data.cta_id
     : null;
   const captions = {};
   for (const net of NETWORKS) captions[net] = String(data.captions[net]).trim();
+
   return {
-    subtitles: Array.isArray(data.subtitles)
-      ? data.subtitles.map((g) => ({ from: Number(g?.from), to: Number(g?.to), text: String(g?.text ?? '') }))
-      : null,
+    corrections,
+    rejectedCorrections,
     coverOkRaw: data.cover_ok === true,
     note: clip(data.note, 300),
     ctaId,
@@ -616,8 +692,8 @@ function normalizeAnalysis(data, ctas) {
 async function analyzeClip({ apiKey, reference, hook, words, durationSec, frameB64, ctas }) {
   const anthropic = new Anthropic({ apiKey, maxRetries: 2, timeout: CLAUDE_TIMEOUT_MS });
   const system = reference
-    ? `${SUBTITLE_CAPTION_SYSTEM}\n\nCALENDRIER DE RÉFÉRENCE (ton et ligne éditoriale uniquement) :\n${reference}`
-    : SUBTITLE_CAPTION_SYSTEM;
+    ? `${CAPTION_SYSTEM}\n\nCALENDRIER DE RÉFÉRENCE (ton et ligne éditoriale uniquement) :\n${reference}`
+    : CAPTION_SYSTEM;
 
   const payload = {
     accroche: clip(hook, 300),
@@ -655,7 +731,7 @@ async function analyzeClip({ apiKey, reference, hook, words, durationSec, frameB
       try {
         const data = parseJson(lastText);
         feedback = validateCaptions(data);
-        if (!feedback) return normalizeAnalysis(data, ctas);
+        if (!feedback) return normalizeAnalysis(data, words, ctas);
       } catch (err) {
         feedback = err.message;
       }
@@ -667,46 +743,13 @@ async function analyzeClip({ apiKey, reference, hook, words, durationSec, frameB
     }
   }
 
-  // Extrait de la dernière réponse, pour diagnostiquer sans deviner
   progress.event('warn', `Réponse brute de Claude (extrait) : ${clip(lastText, RAW_SNIPPET_CHARS) || '(vide)'}`);
   throw new Error(`analyse Claude impossible après ${CLAUDE_MAX_ATTEMPTS} essais : ${feedback}`);
 }
 
-// ---------- Construction du texte affiché, mot par mot ----------
+// ---------- Texte affiché : mot par mot, temps toujours issus de Whisper ----------
 
-// Le découpage de Claude est exploitable s'il couvre tous les mots, sans trou ni chevauchement.
-function usableSubtitles(list, wordCount) {
-  if (!Array.isArray(list) || !list.length) return 'liste absente ou vide';
-  let expected = 0;
-  for (const g of list) {
-    const from = Number(g?.from);
-    const to = Number(g?.to);
-    if (!Number.isInteger(from) || !Number.isInteger(to)) return 'index non entiers';
-    if (from !== expected || to < from) return `bloc attendu à partir de l'index ${expected}`;
-    expected = to + 1;
-  }
-  return expected === wordCount ? null : `blocs couvrant ${expected} mots sur ${wordCount}`;
-}
-
-// Découpage de repli : blocs courts, coupés sur les pauses de la voix et les fins de phrase
-function autoGroups(words) {
-  const groups = [];
-  let start = 0;
-  for (let i = 0; i < words.length; i++) {
-    const count = i - start + 1;
-    const next = words[i + 1];
-    const pause = next ? next.s - words[i].e : 0;
-    const endsSentence = /[.!?…]$/.test(words[i].w);
-    if (count >= AUTO_MAX_WORDS || (next && (pause >= AUTO_PAUSE_SEC || (endsSentence && count >= 3)))) {
-      groups.push({ from: start, to: i });
-      start = i + 1;
-    }
-  }
-  if (start < words.length) groups.push({ from: start, to: words.length - 1 });
-  return groups;
-}
-
-// Un mot de Claude remplace celui de Whisper seulement s'il en est une correction plausible
+// Une correction remplace le mot seulement si elle en est une variante plausible.
 function chooseWord(raw, claude) {
   const a = normalizeWord(raw);
   const b = normalizeWord(claude);
@@ -718,49 +761,20 @@ function chooseWord(raw, claude) {
   return { text: raw, changed: false };
 }
 
-// Retourne display (texte de chaque mot, dans l'ordre), groups (blocs d'index) et des statistiques.
-// Les temps ne sont jamais lus ici : ils restent ceux de Whisper.
-function buildDisplay(words, subtitles, warnings) {
-  const structureError = usableSubtitles(subtitles, words.length);
-  if (structureError) {
-    warnings.push(`découpage de Claude inexploitable (${structureError}) : découpage automatique sur la voix`);
-    return {
-      display: words.map((w) => w.w),
-      groups: autoGroups(words),
-      stats: { corrected: 0, kept: words.length, fallbackBlocks: 0, structure: 'automatique' },
-    };
+function applyCorrections(words, corrections, warnings) {
+  let corrected = 0;
+  let rejected = 0;
+  const display = words.map((w, i) => {
+    if (!corrections.has(i)) return w.w;
+    const choice = chooseWord(w.w, corrections.get(i));
+    if (choice.changed) corrected += 1;
+    else rejected += 1;
+    return choice.text;
+  });
+  if (rejected) {
+    warnings.push(`${rejected} correction(s) trop éloignée(s) de la voix : mot(s) d'origine conservé(s)`);
   }
-
-  const display = [];
-  const groups = [];
-  const stats = { corrected: 0, kept: 0, fallbackBlocks: 0, structure: 'Claude' };
-
-  for (const g of subtitles) {
-    const from = Number(g.from);
-    const to = Number(g.to);
-    const count = to - from + 1;
-    const raw = words.slice(from, to + 1);
-    const claudeWords = String(g.text ?? '').trim().split(/\s+/).filter(Boolean);
-    groups.push({ from, to });
-
-    if (claudeWords.length === count) {
-      for (let k = 0; k < count; k++) {
-        const choice = chooseWord(raw[k].w, claudeWords[k]);
-        display.push(choice.text);
-        if (choice.changed) stats.corrected += 1;
-        else stats.kept += 1;
-      }
-    } else {
-      stats.fallbackBlocks += 1;
-      stats.kept += count;
-      warnings.push(
-        `bloc ${groups.length} (mots ${from} à ${to}) : Claude a renvoyé ${claudeWords.length} mot(s) au lieu de ${count}, texte de Whisper conservé pour ce bloc`
-      );
-      for (const r of raw) display.push(r.w);
-    }
-  }
-
-  return { display, groups, stats };
+  return { display, stats: { corrected, rejected, total: words.length } };
 }
 
 // ---------- Sous-titres calculés à partir des mots ----------
@@ -793,7 +807,7 @@ function cuesFor(from, to, words) {
   ];
 }
 
-// Chaque sous-titre prend ses temps dans les mots qu'il affiche : aucune dérive d'un bloc à l'autre
+// Chaque sous-titre prend ses temps dans les mots qu'il affiche
 function buildCues(groups, display, words, clipLength) {
   const cues = [];
   for (const g of groups) {
@@ -888,20 +902,16 @@ async function saveShortRow(row, sourcePostId) {
   return 'cree';
 }
 
-function targetWeekStart(postDate) {
-  const thisWeek = startOfWeek(parisToday());
-  const postWeek = startOfWeek(postDate);
-  return postWeek < thisWeek ? thisWeek : postWeek;
-}
-
 // ---------- Traitement d'une vidéo longue ----------
 
-async function processLongPost(post, reference, ctas, claudeKey) {
+async function processLongPost(post, reference, ctas, claudeKey, plan) {
   const started = Date.now();
   costs.geminiCalls = 0;
   costs.claudeCalls = 0;
 
-  const weekStart = targetWeekStart(post.post_date);
+  const shorts = planShorts(post.post_date, plan.targets, parisToday());
+  progress.setSegments(shorts.length);
+
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shorts-'));
   const src = path.join(dir, 'source.mp4');
   const geminiProxy = path.join(dir, 'gemini-proxy.mp4');
@@ -921,44 +931,45 @@ async function processLongPost(post, reference, ctas, claudeKey) {
     progress.event('info', `Source : ${formatBytes(fs.statSync(src).size)}, ${round(sourceDuration || 0, 0)} s, ${size.width}x${size.height}`);
     await progress.finish('Source prête');
 
-    // Gemini : passages et recadrage
-    await progress.start('gemini', 'Gemini : analyse de la vidéo');
+    // Gemini : version légère, puis passages et recadrage
+    await progress.start('gemini', 'Gemini : préparation de la version légère');
     const scriptHint = clip(post.script, MAX_SCRIPT_HINT_CHARS);
-    const videoForGemini = await prepareVideoForGemini(src, geminiProxy);
-    const segments = await analyzeWithGemini(videoForGemini, scriptHint, sourceDuration);
-    await progress.finish('Passages choisis');
+    await makeGeminiProxy(src, geminiProxy);
+    const segments = await analyzeWithGemini(geminiProxy, scriptHint, sourceDuration, shorts.length);
+    await progress.finish(`${segments.length} passage(s) choisi(s)`);
+
     const now = new Date().toISOString();
 
-    for (let i = 0; i < SLOTS.length; i++) {
+    for (let i = 0; i < shorts.length; i++) {
       const seg = segments[i];
-      const name = SLOTS[i].name;
-      const slotLabel = `Passage ${i + 1}/${SLOTS.length} (${SLOTS[i].label})`;
-      const widePath = path.join(dir, `${name}-wide.mp4`);
-      const audioPath = path.join(dir, `${name}.wav`);
-      const srtPath = path.join(dir, `${name}.srt`);
-      const outPath = path.join(dir, `${name}.mp4`);
-      const framePath = path.join(dir, `${name}.jpg`);
+      const slot = shorts[i];
+      const label = `Short ${i + 1}/${shorts.length} (${slot.date})`;
+      const widePath = path.join(dir, `short-${i}-wide.mp4`);
+      const audioPath = path.join(dir, `short-${i}.wav`);
+      const srtPath = path.join(dir, `short-${i}.srt`);
+      const outPath = path.join(dir, `short-${i}.mp4`);
+      const framePath = path.join(dir, `short-${i}.jpg`);
 
       // Découpe 9:16 avec marge
-      await progress.start('cut', `${slotLabel} : découpe 9:16 autour du visage`);
+      await progress.start('cut', `${label} : découpe 9:16 autour du visage`);
       await cutWide(src, seg, size, sourceDuration, widePath);
       const wideDuration = (await getMediaDuration(widePath))
         || (seg.end - seg.start + 2 * CUT_MARGIN_SEC);
-      await progress.finish(`${slotLabel} : extrait découpé`);
+      await progress.finish(`${label} : extrait découpé`);
 
       // Reconnaissance vocale : horodatage de chaque mot
-      await progress.start('transcription', `${slotLabel} : reconnaissance vocale (Whisper)`);
+      await progress.start('transcription', `${label} : reconnaissance vocale (Whisper)`);
       await extractAudio(widePath, audioPath);
       const words = await transcribeWords(audioPath);
       const { offset, length } = locateSpeech(words, wideDuration);
       const rel = relativeWords(words, offset, length);
-      progress.event('info', `${slotLabel} : ${rel.length} mots reconnus, parole de ${round(offset)} s à ${round(offset + length)} s`);
-      await progress.finish(`${slotLabel} : ${rel.length} mots reconnus`);
+      progress.event('info', `${label} : ${rel.length} mots reconnus, parole de ${round(offset)} s à ${round(offset + length)} s`);
+      await progress.finish(`${label} : ${rel.length} mots reconnus`);
 
-      // Claude : découpage indicatif, correction et légendes
-      await progress.start('analysis', `${slotLabel} : Claude regroupe les mots et rédige les légendes`);
+      // Claude : corrections par position et légendes
+      await progress.start('analysis', `${label} : Claude corrige le texte et rédige les légendes`);
       const frameB64 = await extractFrame(widePath, offset + length / 2, framePath);
-      if (!frameB64) progress.event('warn', `${slotLabel} : aperçu indisponible, contrôle de l'image ignoré`);
+      if (!frameB64) progress.event('warn', `${label} : aperçu indisponible, contrôle de l'image ignoré`);
       const analysis = await analyzeClip({
         apiKey: claudeKey,
         reference,
@@ -969,19 +980,21 @@ async function processLongPost(post, reference, ctas, claudeKey) {
         ctas,
       });
 
-      // Texte affiché : mot par mot, temps toujours issus de Whisper
       const warnings = [];
-      const built = buildDisplay(rel, analysis.subtitles, warnings);
-      for (const w of warnings) progress.event('warn', `${slotLabel} : ${w}`);
+      if (analysis.rejectedCorrections) {
+        warnings.push(`${analysis.rejectedCorrections} correction(s) ignorée(s) : format non conforme`);
+      }
+      const corrected = applyCorrections(rel, analysis.corrections, warnings);
+      const groups = autoGroups(rel);
+      for (const w of warnings) progress.event('warn', `${label} : ${w}`);
       progress.event(
         'info',
-        `${slotLabel} : ${built.stats.corrected} mot(s) corrigé(s) par Claude, ${built.stats.kept} gardé(s) de Whisper, `
-        + `${built.stats.fallbackBlocks} bloc(s) repris de Whisper, découpage : ${built.stats.structure}`
+        `${label} : ${corrected.stats.corrected} mot(s) corrigé(s) sur ${corrected.stats.total}, ${groups.length} bloc(s) de sous-titres`
       );
-      await progress.finish(`${slotLabel} : analyse validée`);
+      await progress.finish(`${label} : texte validé`);
 
       // Sous-titres calculés à partir des mots, puis contrôle de couverture
-      const cues = buildCues(built.groups, built.display, rel, length);
+      const cues = buildCues(groups, corrected.display, rel, length);
       const displayed = cues.reduce((n, c) => n + c.text.split(/\s+/).filter(Boolean).length, 0);
       if (displayed !== rel.length) {
         throw new Error(`couverture incomplète : ${displayed} mots affichés sur ${rel.length} reconnus`);
@@ -989,9 +1002,9 @@ async function processLongPost(post, reference, ctas, claudeKey) {
       fs.writeFileSync(srtPath, buildSrt(cues), 'utf8');
 
       // Incrustation
-      await progress.start('burn', `${slotLabel} : incrustation de ${cues.length} sous-titres`);
+      await progress.start('burn', `${label} : incrustation de ${cues.length} sous-titres`);
       await burnClip(widePath, offset, length, srtPath, outPath);
-      await progress.finish(`${slotLabel} : clip sous-titré`);
+      await progress.finish(`${label} : clip sous-titré`);
 
       const coverOk = Boolean(frameB64) && analysis.coverOkRaw;
       const note = analysis.note || (!frameB64 ? 'Aperçu vidéo indisponible pour contrôle' : '');
@@ -1001,40 +1014,39 @@ async function processLongPost(post, reference, ctas, claudeKey) {
         : briefBase;
 
       diagnostics.push({
-        slot: name,
+        slot: i + 1,
+        date: slot.date,
         mots_reconnus: rel.length,
         mots_affiches: displayed,
-        mots_corriges: built.stats.corrected,
-        blocs_repris_whisper: built.stats.fallbackBlocks,
-        decoupage: built.stats.structure,
+        mots_corriges: corrected.stats.corrected,
+        corrections_ignorees: analysis.rejectedCorrections + corrected.stats.rejected,
         sous_titres: cues.length,
         debut_clip_s: round(offset),
         duree_clip_s: round(length),
       });
 
-      // Envoi et enregistrement des quatre réseaux
-      await progress.start('delivery', `${slotLabel} : envoi vers Cloudflare R2`);
+      // Envoi et enregistrement sur les quatre réseaux, chacun à son heure
+      await progress.start('delivery', `${label} : envoi vers Cloudflare R2`);
       const cta = pickCta(ctas, analysis.ctaId);
       const url = await uploadClip(post.owner_id, outPath);
-      const date = addDays(weekStart, SLOTS[i].offset);
-      progress.event('info', `${slotLabel} : clip envoyé, enregistrement pour le ${date}`);
+      progress.event('info', `${label} : clip envoyé, enregistrement pour le ${slot.date}`);
 
       for (const platform of NETWORKS) {
         const composed = composeShortCaption(analysis.captions[platform], cta, CAPTION_LIMITS[platform]);
         if (composed.error) {
           counts.tropLong += 1;
-          progress.event('warn', `Ligne non créée : ${platform} le ${date} — ${composed.error}`);
+          progress.event('warn', `Ligne non créée : ${platform} le ${slot.date} — ${composed.error}`);
           continue;
         }
 
         const row = {
           owner_id: post.owner_id,
-          post_date: date,
-          week_num: isoWeekNumber(date),
-          day_index: dayIndexOf(date),
+          post_date: slot.date,
+          week_num: isoWeekNumber(slot.date),
+          day_index: dayIndexOf(slot.date),
           format: SHORT_FORMAT,
           platform,
-          publish_time: SHORT_PUBLISH_TIME,
+          publish_time: slot.publish_times[platform],
           brief,
           caption: composed.caption,
           first_comment: '',
@@ -1050,10 +1062,10 @@ async function processLongPost(post, reference, ctas, claudeKey) {
         const result = await saveShortRow(row, post.id);
         counts[result] += 1;
         if (result === 'conflit') {
-          progress.event('warn', `Conflit ignoré : ${platform} le ${date} contient déjà un contenu rédigé`);
+          progress.event('warn', `Conflit ignoré : ${platform} le ${slot.date} contient déjà un contenu rédigé`);
         }
       }
-      await progress.finish(`${slotLabel} : enregistré sur les 4 réseaux`);
+      await progress.finish(`${label} : enregistré sur les 4 réseaux`);
     }
 
     await db
@@ -1063,7 +1075,7 @@ async function processLongPost(post, reference, ctas, claudeKey) {
 
     return {
       ...counts,
-      weekStart,
+      dates: shorts.map((s) => s.date),
       durationSec: Math.round((Date.now() - started) / 1000),
       geminiCalls: costs.geminiCalls,
       claudeCalls: costs.claudeCalls,
@@ -1072,6 +1084,24 @@ async function processLongPost(post, reference, ctas, claudeKey) {
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+}
+
+// Découpage des blocs de sous-titres : déterministe, sur les pauses de la voix et les fins de phrase
+function autoGroups(words) {
+  const groups = [];
+  let start = 0;
+  for (let i = 0; i < words.length; i++) {
+    const count = i - start + 1;
+    const next = words[i + 1];
+    const pause = next ? next.s - words[i].e : 0;
+    const endsSentence = /[.!?…]$/.test(words[i].w);
+    if (count >= AUTO_MAX_WORDS || (next && (pause >= AUTO_PAUSE_SEC || (endsSentence && count >= 3)))) {
+      groups.push({ from: start, to: i });
+      start = i + 1;
+    }
+  }
+  if (start < words.length) groups.push({ from: start, to: words.length - 1 });
+  return groups;
 }
 
 // ---------- Point d'entrée ----------
@@ -1083,6 +1113,14 @@ async function main() {
     if (!job) return;
     claimedHere = true;
     progress.event('info', `Job ${JOB_ID} pris en charge`);
+
+    const plan = normalizePlan(job.config);
+    progress.event(
+      'info',
+      `Configuration : ${plan.targets.length} short(s) — ${plan.targets
+        .map((t) => `${WEEKDAYS[t.weekday]} (${NETWORKS.map((n) => `${n} ${t.publish_times[n]}`).join(', ')})`)
+        .join(' ; ')}`
+    );
 
     const { data: post, error: pErr } = await db
       .from('editorial_posts')
@@ -1109,7 +1147,7 @@ async function main() {
     const claudeKey = await loadClaudeKey(job.owner_id);
     progress.event('info', `${ctas.length} call-to-action actif(s), calendrier de référence ${reference ? 'présent' : 'absent'}`);
 
-    const r = await processLongPost(post, reference, ctas, claudeKey);
+    const r = await processLongPost(post, reference, ctas, claudeKey, plan);
 
     await progress.flush();
     await finishJob('done', {
@@ -1122,7 +1160,7 @@ async function main() {
         replaced: r.remplace,
         alreadyDone: r.deja,
         conflicts: r.conflit + r.tropLong,
-        weekStart: r.weekStart,
+        dates: r.dates,
         durationSec: r.durationSec,
         geminiCalls: r.geminiCalls,
         claudeCalls: r.claudeCalls,
