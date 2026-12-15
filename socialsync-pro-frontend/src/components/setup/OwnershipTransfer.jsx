@@ -1,6 +1,6 @@
 // socialsync-pro-frontend/src/components/setup/OwnershipTransfer.jsx
 import React, { useEffect, useState } from 'react';
-import { api } from '../../services/api';
+import { api, setActiveSpaceId } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 
 const OLD_ROLES = ['Éditeur', 'Community Manager', 'Relecteur / Client'];
@@ -9,7 +9,9 @@ const CONFIRM_WORD = 'TRANSFÉRER';
 const input =
   'w-full bg-[#F4EFE6] border border-[#E2D5C3] rounded-xl p-3 text-xs text-stone-900 focus:outline-none focus:border-gold-500';
 
-// Transfert de la propriété de l'espace actif à un membre de l'équipe
+// Transfert de la propriété de l'espace actif à un membre de l'équipe.
+// Après transfert, l'espace porte l'identifiant du nouveau propriétaire : on le sélectionne
+// avant rechargement, sinon l'ancien propriétaire retomberait sur un espace personnel vide.
 export default function OwnershipTransfer({ notify }) {
   const { user } = useAuth();
   const [members, setMembers] = useState(null);
@@ -39,6 +41,8 @@ export default function OwnershipTransfer({ notify }) {
     setBusy(true);
     try {
       await api.team.transfer(target, oldRole);
+      // L'espace porte désormais l'identifiant du nouveau propriétaire
+      setActiveSpaceId(target);
       notify('Propriété transférée. Rechargement de l\'espace...');
       window.location.reload();
     } catch (e) {
