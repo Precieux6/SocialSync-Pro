@@ -536,7 +536,8 @@ router.put('/posts/:id', async (req, res) => {
     }
 
     // Découpe automatique en shorts : dès qu'une vidéo R2 est liée à une « Vidéo long format ».
-    // Le lien est enregistré en base avant le déclenchement, donc le workflow trouve bien la vidéo.
+    // Le lien est enregistré en base avant le déclenchement. La configuration de l'espace
+    // (shorts_plan) est lue et figée par startShortsJob.
     let shorts = null;
     const videoLinked = 'video_url' in patch
       && Boolean(patch.video_url)
