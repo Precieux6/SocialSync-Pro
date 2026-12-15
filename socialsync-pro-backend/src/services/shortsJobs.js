@@ -2,8 +2,11 @@
 // Création d'un job de découpe en shorts et déclenchement du workflow GitHub.
 // Utilisé à la fois par le bouton manuel (routes/shorts.js) et par la liaison automatique
 // d'une vidéo à une « Vidéo long format » (routes/calendar.js).
+// La configuration de l'espace (shorts_plan) est validée puis copiée dans shorts_jobs.config :
+// un changement de réglage n'affecte jamais un job déjà lancé.
 import { decryptSecret } from '../utils/crypto.js';
 import { getSupabaseAdmin } from '../utils/supabaseAdmin.js';
+import { normalizeShortsPlan, DEFAULT_SHORTS_PLAN } from '../config/shortsPlan.js';
 
 const ACTIVE = ['queued', 'running'];
 const MAX_ACTIVE_PER_SPACE = 3;
@@ -38,7 +41,7 @@ async function dispatchWorkflow(jobId) {
 
 // Retourne { started: true, jobId } ou { started: false, code, error }.
 // Codes : ACTIVE (déjà en cours), LIMIT (trop de découpes), NO_KEY (clé Claude absente),
-// DB (erreur base), DISPATCH (workflow non déclenché).
+// PLAN (configuration invalide), DB (erreur base), DISPATCH (workflow non déclenché).
 export async function startShortsJob({ db, ownerId, postId, requestedBy }) {
   const { data: same, error: sErr } = await db
     .from('shorts_jobs')
@@ -66,11 +69,11 @@ export async function startShortsJob({ db, ownerId, postId, requestedBy }) {
     };
   }
 
-  // Lecture de la clé via le client administrateur : la vérification ne dépend pas des droits de l'appelant
+  // Lecture via le client administrateur : la clé et la configuration ne dépendent pas des droits de l'appelant
   const admin = getSupabaseAdmin();
   const { data: settings, error: kErr } = await admin
     .from('owner_settings')
-    .select('claude_key_encrypted')
+    .select('claude_key_encrypted, shorts_plan')
     .eq('owner_id', ownerId)
     .maybeSingle();
   if (kErr) return { started: false, code: 'DB', error: kErr.message };
@@ -82,9 +85,22 @@ export async function startShortsJob({ db, ownerId, postId, requestedBy }) {
     };
   }
 
+  let plan;
+  try {
+    plan = settings?.shorts_plan ? normalizeShortsPlan(settings.shorts_plan) : DEFAULT_SHORTS_PLAN;
+  } catch (err) {
+    return { started: false, code: 'PLAN', error: `Configuration des shorts invalide : ${err.message}` };
+  }
+
   const { data: job, error: iErr } = await db
     .from('shorts_jobs')
-    .insert([{ owner_id: ownerId, post_id: postId, requested_by: requestedBy, status: 'queued' }])
+    .insert([{
+      owner_id: ownerId,
+      post_id: postId,
+      requested_by: requestedBy,
+      status: 'queued',
+      config: plan,
+    }])
     .select('id')
     .single();
   if (iErr) return { started: false, code: 'DB', error: iErr.message };
