@@ -11,11 +11,17 @@ import {
 } from './calendarBlocks.js';
 import { loadTemplate, referencesFor } from './weeklyTemplate.js';
 import { HEAVY_FORMATS, LIGHT_FORMATS, LONG_SCRIPT_PARTS, PART_WORDS } from '../config/formats.js';
+import { PRIMARY_NETWORK } from '../config/platforms.js';
 import { looksComplete } from './textGuards.js';
+import {
+  countPendingVariants,
+  pendingVariantWeeks,
+  runVariantStep,
+} from './variants.js';
 
 const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
 // Rédaction et modèle hebdomadaire : une seule ligne par créneau, sur le réseau principal
-const MODEL_PLATFORM = 'instagram';
+const MODEL_PLATFORM = PRIMARY_NETWORK;
 const MAX_ATTEMPTS = 2;
 const MAX_LIGHT_PER_CALL = 1;
 const TIME_BUDGET_MS = 50_000;
@@ -754,6 +760,7 @@ async function dueJobs(db, ownerId, today) {
   );
 }
 
+// Prochaine étape d'une semaine : publications principales, scripts, puis déclinaisons
 async function nextWeekJob(db, ownerId, weekStart) {
   const { data, error } = await db
     .from('editorial_posts')
@@ -775,7 +782,10 @@ async function nextWeekJob(db, ownerId, weekStart) {
   const script = rows.find(
     (p) => SCRIPT_FORMATS.includes(p.format) && p.ai_generated_at && !String(p.script || '').trim()
   );
-  return script ? { kind: 'script', post: script } : null;
+  if (script) return { kind: 'script', post: script };
+
+  if (await countPendingVariants(db, ownerId, weekStart) > 0) return { kind: 'variants' };
+  return null;
 }
 
 export async function runWeekStep({ db, ownerId, apiKey, reference, weekStart, budgetMs = STEP_BUDGET_MS }) {
@@ -790,9 +800,14 @@ export async function runWeekStep({ db, ownerId, apiKey, reference, weekStart, b
 
   const deadline = Date.now() + budgetMs;
   try {
-    const r = next.kind === 'script'
-      ? await scriptJob({ db, ownerId, apiKey, reference, post: next.post, deadline, maxParts: 1 })
-      : await planJob({ db, ownerId, apiKey, reference, weekStart, kind: next.kind, deadline });
+    let r;
+    if (next.kind === 'script') {
+      r = await scriptJob({ db, ownerId, apiKey, reference, post: next.post, deadline, maxParts: 1 });
+    } else if (next.kind === 'variants') {
+      r = await runVariantStep({ db, ownerId, apiKey, reference, weekStart, budgetMs });
+    } else {
+      r = await planJob({ db, ownerId, apiKey, reference, weekStart, kind: next.kind, deadline });
+    }
 
     if (!r.partial && r.generated === 0) {
       throw new Error(
@@ -885,6 +900,30 @@ export async function runContentAutomation({
       const next = (await dueJobs(db, ownerId, today)).find((j) => j.kind !== 'script' && !failed.has(j.key));
       if (!next) break;
       if ((await runJob(next)) === 'stop') stop = true;
+    }
+  }
+
+  // Déclinaisons : après les publications principales, semaine par semaine
+  if (!scriptsOnly && !stop) {
+    const weeks = await pendingVariantWeeks(db, ownerId, startOfWeek(today));
+    for (const weekStart of weeks) {
+      if (stop || left() < LIGHT_START_MS) break;
+      const key = `variants|${weekStart}`;
+      if (failed.has(key)) continue;
+      try {
+        const r = await runVariantStep({ db, ownerId, apiKey, reference, weekStart, budgetMs: left() });
+        if (r.requested && r.generated) {
+          report.requested += r.requested;
+          report.generated += r.generated;
+          if (report.jobs.length < 50) report.jobs.push(`variants ${weekStart}`);
+        } else if (r.requested) {
+          failed.add(key);
+          report.errors.push(`${key} : aucune déclinaison enregistrée`);
+        }
+      } catch (err) {
+        failed.add(key);
+        if (report.errors.length < 20) report.errors.push(`${key} : ${err.message}`);
+      }
     }
   }
 
