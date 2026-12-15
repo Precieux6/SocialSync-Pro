@@ -21,6 +21,7 @@ import { syncYouTubeStats } from '../services/youtubeInsights.js';
 import { syncTikTokStats } from '../services/tiktokInsights.js';
 import { sendVideoReminders } from '../services/reminders.js';
 import { purgeExpiredClips } from '../services/clipPurge.js';
+import { purgeStaleDraftVideos } from '../services/draftVideoPurge.js';
 import { syncComments } from '../services/commentsSync.js';
 import { deleteR2Object, getR2Client, objectExists } from '../services/r2Storage.js';
 
@@ -940,8 +941,8 @@ async function commentsSyncJob(req, res) {
 }
 
 // GET|POST /api/internal/reminders : rappels de tournage, purge du cache média expiré (> 10 j),
-// purge des clips de shorts expirés (> 14 j, hors brouillons).
-// Coupure d'urgence : REMINDERS_ENABLED=false désactive l'envoi des rappels (les purges restent actives).
+// purge des clips de shorts expirés (> 14 j, hors brouillons), purge des vidéos de brouillons
+// échus depuis plus de 3 jours. Coupure d'urgence : REMINDERS_ENABLED=false désactive l'envoi des rappels.
 // Chaque purge est isolée : son erreur est rapportée dans le résumé, sans bloquer les autres.
 async function remindersJob(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
@@ -970,6 +971,15 @@ async function remindersJob(req, res) {
       console.error('reminders : purge des clips :', clipsError);
     }
 
+    let drafts = null;
+    let draftsError = null;
+    try {
+      drafts = await purgeStaleDraftVideos({ admin });
+    } catch (err) {
+      draftsError = describeError(err);
+      console.error('reminders : purge des brouillons :', draftsError);
+    }
+
     const summary = {
       remindersEnabled,
       spaces: 0,
@@ -984,6 +994,9 @@ async function remindersJob(req, res) {
       clipsUnlinked: clips?.unlinked ?? 0,
       clipsErrors: clips?.errors ?? 0,
       clipsError,
+      purgedDraftFiles: drafts?.purgedFiles ?? 0,
+      unlinkedDrafts: drafts?.unlinkedPosts ?? 0,
+      draftsError,
     };
 
     if (!remindersEnabled) {
@@ -1000,7 +1013,7 @@ async function remindersJob(req, res) {
     for (const o of owners || []) {
       summary.spaces += 1;
       try {
-        const r = await sendVideoReminders({ admin, ownerId: o.owner_id, today });
+        const r = await sendVideoReminders({ admin, ownerId: o.owner_id });
         summary.sent += r.sent || 0;
       } catch (err) {
         console.error('reminders : espace', o.owner_id, ':', err.message);
