@@ -194,6 +194,7 @@ function planDay(ownerId, list, wanted, date, day) {
         brief: '',
         status: 'brouillon',
         is_adhoc: false,
+        is_short: false,
       });
     }
   }
@@ -201,6 +202,8 @@ function planDay(ownerId, list, wanted, date, day) {
   return { removeIds, syncUpdates, inserts };
 }
 
+// Réconciliation de l'horizon à partir de la semaine courante. Les shorts sont exclus de la requête :
+// un short ne peut ni occuper un créneau du modèle, ni être supprimé par la réconciliation.
 export async function syncFutureFromTemplate(db, ownerId, days, todayIso) {
   const template = await loadTemplate(db, ownerId);
   const report = { added: 0, removed: 0, updated: 0 };
@@ -213,6 +216,7 @@ export async function syncFutureFromTemplate(db, ownerId, days, todayIso) {
       .eq('owner_id', ownerId)
       .eq('day_index', day)
       .eq('is_adhoc', false)
+      .eq('is_short', false)
       .eq('platform', MODEL_PLATFORM)
       .gte('post_date', fromDate)
       .order('post_date', { ascending: true })
@@ -233,7 +237,8 @@ export async function syncFutureFromTemplate(db, ownerId, days, todayIso) {
           .from('editorial_posts')
           .delete()
           .in('id', removeIds)
-          .eq('owner_id', ownerId);
+          .eq('owner_id', ownerId)
+          .eq('is_short', false);
         if (dErr) throw new Error(dErr.message);
         report.removed += removeIds.length;
       }
@@ -243,7 +248,8 @@ export async function syncFutureFromTemplate(db, ownerId, days, todayIso) {
           .from('editorial_posts')
           .update(u.patch)
           .eq('id', u.id)
-          .eq('owner_id', ownerId);
+          .eq('owner_id', ownerId)
+          .eq('is_short', false);
         if (uErr) throw new Error(uErr.message);
         report.updated += 1;
       }
