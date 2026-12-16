@@ -7,8 +7,12 @@ import { requireRole } from '../middleware/auth.js';
 import { endOfWeek, isWeekStart } from '../services/calendarBlocks.js';
 import { runContentAutomation, runWeekStep } from '../services/contentPlanner.js';
 import { currentSubjectFor } from '../services/subjects.js';
-import { writeCaption } from '../services/captionWriter.js';
-import { createUsage, judgeCoherence } from '../services/weekProgress.js';
+import {
+  generateCaptionFromScript,
+  isRunning,
+  loadCtas,
+  loadJournal,
+} from '../services/captionFromScript.js';
 
 const router = express.Router();
 const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
@@ -17,10 +21,9 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 // Plan Hobby : 60 s maximum par fonction
 const MANUAL_BUDGET_MS = 45_000;
 const WEEK_STEP_BUDGET_MS = 40_000;
-const COHERENCE_TIMEOUT_MS = 30_000;
+const CAPTION_BUDGET_MS = 45_000;
 
-// Limite par utilisateur. Une semaine à rédiger demande plusieurs étapes successives.
-// Le suivi de rédaction (/status) n'est pas compté.
+// Limite par utilisateur. Le suivi (/status, /journal) n'est pas compté.
 const aiLimiter = createLimiter({
   name: 'ai',
   limit: 300,
@@ -29,15 +32,16 @@ const aiLimiter = createLimiter({
   message: "Trop de requêtes vers l'IA, veuillez réessayer plus tard.",
 });
 router.use((req, res, next) => {
-  if (req.method === 'GET' && req.path === '/status') return next();
+  const polling = req.method === 'GET'
+    && (req.path === '/status' || /^\/posts\/[^/]+\/journal$/.test(req.path));
+  if (polling) return next();
   return aiLimiter(req, res, next);
 });
 
 // Nettoie une saisie utilisateur avant de l'insérer dans un prompt
 const clean = (value, max) => String(value ?? '').replace(/[\r\n"]+/g, ' ').trim().slice(0, max);
 
-// Charge la clé et le calendrier de référence de l'espace actif.
-// Passe par les fonctions SQL : un membre ne lit jamais owner_settings directement.
+// Clé et calendrier de référence de l'espace actif, via les fonctions SQL (un membre ne lit pas owner_settings)
 async function loadSpaceAiConfig(req) {
   const { data: encrypted, error: kErr } = await req.db.rpc('get_space_ai_key', { p_owner: req.ownerId });
   if (kErr) throw new Error('Accès à la configuration IA refusé.');
@@ -54,23 +58,7 @@ async function loadSpaceAiConfig(req) {
   return { apiKey, reference };
 }
 
-// Call-to-action actifs de l'espace, dans l'ordre choisi
-async function loadCallToActions(req) {
-  const { data, error } = await req.db
-    .from('call_to_actions')
-    .select('id, text')
-    .eq('owner_id', req.ownerId)
-    .eq('enabled', true)
-    .order('position', { ascending: true })
-    .order('created_at', { ascending: true })
-    .limit(20);
-  if (error) throw new Error(`lecture des call-to-action : ${error.message}`);
-  return (data || [])
-    .map((c) => ({ id: c.id, texte: String(c.text || '').trim().slice(0, 1000) }))
-    .filter((c) => c.texte);
-}
-
-// Moyenne des durées de rédaction par publication, à partir des publications déjà rédigées de la semaine
+// Moyenne des durées de rédaction par publication
 function averageDuration(rows) {
   const durations = rows
     .map((r) => r.gen_duration_ms)
@@ -80,8 +68,9 @@ function averageDuration(rows) {
 }
 
 // POST /api/ai/posts/:id/caption
-// Écrit la légende à partir du script (ou du brief) de la publication, la contrôle, puis l'enregistre.
-// La légende reste à valider : reviewed_at est remis à null.
+// Légende écrite à partir du script (ou du brief), contrôlée (sujet, anti-doublon, longueur).
+// Le suivi est enregistré dans gen_journal et lu par GET /posts/:id/journal.
+// Un échec métier renvoie 200 avec ok = false : le journal explique la cause.
 router.post('/posts/:id/caption', requireRole(...WRITE_ROLES), async (req, res) => {
   if (!UUID_RE.test(req.params.id)) {
     return res.status(400).json({ success: false, error: 'Identifiant invalide.' });
@@ -90,7 +79,7 @@ router.post('/posts/:id/caption', requireRole(...WRITE_ROLES), async (req, res) 
   try {
     const { data: post, error } = await req.db
       .from('editorial_posts')
-      .select('id, owner_id, post_date, format, platform, brief, script, tags, status, is_adhoc')
+      .select('id, post_date, format, brief, script, status, gen_journal')
       .eq('id', req.params.id)
       .eq('owner_id', req.ownerId)
       .maybeSingle();
@@ -102,10 +91,8 @@ router.post('/posts/:id/caption', requireRole(...WRITE_ROLES), async (req, res) 
     if (post.status === 'programme') {
       return res.status(409).json({ success: false, error: 'Publication programmée : annulez la programmation avant de régénérer la légende.' });
     }
-
-    const sourceText = String(post.script || '').trim() || String(post.brief || '').trim();
-    if (!sourceText) {
-      return res.status(400).json({ success: false, error: 'Rédigez le brief ou le script avant de générer la légende.' });
+    if (isRunning(post.gen_journal)) {
+      return res.status(409).json({ success: false, error: 'Une rédaction de légende est déjà en cours pour cette publication.' });
     }
 
     const cfg = await loadSpaceAiConfig(req);
@@ -113,84 +100,46 @@ router.post('/posts/:id/caption', requireRole(...WRITE_ROLES), async (req, res) 
 
     const [subject, ctas] = await Promise.all([
       currentSubjectFor(req.db, req.ownerId, post.post_date),
-      loadCallToActions(req),
+      loadCtas(req.db, req.ownerId),
     ]);
 
-    const usage = createUsage();
-    const written = await writeCaption({
+    const result = await generateCaptionFromScript({
+      db: req.db,
+      ownerId: req.ownerId,
       apiKey: cfg.apiKey,
-      reference: cfg.reference,
-      sourceText,
+      post,
       subject,
-      format: post.format,
-      platform: post.platform || 'instagram',
       ctas,
-      usage,
+      budgetMs: CAPTION_BUDGET_MS,
     });
-
-    // Contrôle de cohérence avec le sujet du jour (même contrôle que la rédaction automatique)
-    if (subject) {
-      let verdicts;
-      try {
-        verdicts = await judgeCoherence({
-          apiKey: cfg.apiKey,
-          items: [{ id: post.id, sujet: subject, texte: written.caption.slice(0, 2000) }],
-          usage,
-          deadline: Date.now() + COHERENCE_TIMEOUT_MS,
-        });
-      } catch (err) {
-        console.error('ai/caption : contrôle de cohérence impossible :', err.message);
-        return res.status(502).json({ success: false, error: 'Contrôle de cohérence impossible. Relancez la génération.' });
-      }
-      if (verdicts.get(post.id) !== true) {
-        return res.status(502).json({
-          success: false,
-          error: 'La légende générée ne traite pas du sujet de cette publication. Relancez la génération.',
-        });
-      }
-    }
-
-    const now = new Date().toISOString();
-    const patch = {
-      caption: written.caption,
-      ai_generated_at: now,
-      ai_subject: subject,
-      reviewed_at: null,
-      gen_error: null,
-      gen_error_at: null,
-      updated_at: now,
-      updated_by: req.user.id,
-    };
-    // Les mots-clés existants sont conservés ; sans mots-clés, ceux de la rédaction sont repris
-    if (!Array.isArray(post.tags) || post.tags.length === 0) patch.tags = written.tags;
-
-    const { data: saved, error: uErr } = await req.db
-      .from('editorial_posts')
-      .update(patch)
-      .eq('id', post.id)
-      .eq('owner_id', req.ownerId)
-      .neq('status', 'publie')
-      .select()
-      .maybeSingle();
-    if (uErr) throw new Error(uErr.message);
-    if (!saved) return res.status(404).json({ success: false, error: 'Publication introuvable ou déjà publiée.' });
 
     res.json({
       success: true,
-      caption: written.caption,
-      post: saved,
-      usage: { calls: usage.calls },
+      ok: result.ok,
+      caption: result.caption ?? null,
+      reason: result.reason ?? null,
+      journal: result.journal,
     });
   } catch (err) {
     if (err?.status === 401) {
       return res.status(400).json({ success: false, error: 'La clé Claude de cet espace est refusée par Anthropic.' });
     }
-    if (err?.code === 'CAPTION_INVALID') {
-      console.warn('ai/caption :', err.message);
-      return res.status(502).json({ success: false, error: 'La légende générée n\'est pas exploitable. Relancez la génération.' });
-    }
     console.error('ai/caption :', err);
     res.status(500).json({ success: false, error: 'Erreur lors de la génération de la légende.' });
+  }
+});
+
+// GET /api/ai/posts/:id/journal : journal de la dernière rédaction de légende
+router.get('/posts/:id/journal', requireRole(...WRITE_ROLES), async (req, res) => {
+  if (!UUID_RE.test(req.params.id)) {
+    return res.status(400).json({ success: false, error: 'Identifiant invalide.' });
+  }
+  try {
+    const journal = await loadJournal(req.db, req.ownerId, req.params.id);
+    res.json({ success: true, journal });
+  } catch (err) {
+    console.error('ai/journal :', err);
+    res.status(500).json({ success: false, error: 'Lecture du journal impossible.' });
   }
 });
 
@@ -204,7 +153,7 @@ router.post('/generate-prompt', (req, res) => {
   });
 });
 
-// GET /api/ai/status?weekStart=AAAA-MM-JJ : progression de la rédaction d'une semaine.
+// GET /api/ai/status?weekStart=AAAA-MM-JJ : progression de la rédaction d'une semaine
 router.get('/status', requireRole(...WRITE_ROLES), async (req, res) => {
   const weekStart = String(req.query?.weekStart || '');
   if (!isWeekStart(weekStart)) {
@@ -342,7 +291,7 @@ router.post('/check-key', requireRole(...WRITE_ROLES), async (req, res) => {
   }
 });
 
-// POST /api/ai/generate-week : une étape de rédaction pour la semaine commençant le lundi weekStart.
+// POST /api/ai/generate-week : une étape de rédaction pour la semaine commençant le lundi weekStart
 router.post('/generate-week', requireRole(...WRITE_ROLES), async (req, res) => {
   const weekStart = String(req.body?.weekStart || '');
   if (!isWeekStart(weekStart)) {
