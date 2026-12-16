@@ -4,6 +4,7 @@ import { api } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import DayPage from './DayPage';
 import AiStatusPanel from '../components/calendar/AiStatusPanel';
+import AiProgressPanel from '../components/calendar/AiProgressPanel';
 import {
   MONTH_NAMES, addDays, buildMonthWeeks, buildWeek, dayMonth, shortDate, todayIso,
 } from '../utils/calendarGrid';
@@ -117,6 +118,7 @@ export default function CalendarPage({ notify }) {
 
   const [route, setRoute] = useState(routeFromHash);
   const canEdit = Boolean(userRole) && userRole !== READ_ONLY_ROLE;
+  const isOwner = userRole === 'Propriétaire';
 
   // Rédaction automatique : lue depuis le profil (l'API de statut ne la renvoie pas)
   const [autoGenerate, setAutoGenerate] = useState(null);
@@ -246,6 +248,17 @@ export default function CalendarPage({ notify }) {
       await load();
     }
   }, [load, notify]);
+
+  // Reprise d'une rédaction arrêtée : nouvelle demande, puis rédaction des contenus restants
+  const resumeAndGenerate = useCallback(async (weekStart) => {
+    try {
+      await api.calendar.resumeWeek(weekStart);
+    } catch (e) {
+      notify(e.message);
+      return;
+    }
+    await generateWeek(weekStart);
+  }, [generateWeek, notify]);
 
   const saveTheme = async (weekStart) => {
     const title = draftTitle.trim();
@@ -407,6 +420,17 @@ export default function CalendarPage({ notify }) {
                     busy={busy}
                     canCheckKey={userRole !== READ_ONLY_ROLE}
                     currentLabel={busy ? progress?.label : null}
+                  />
+                )}
+
+                {canEdit && (
+                  <AiProgressPanel
+                    weekStart={week.weekStart}
+                    isOwner={isOwner}
+                    notify={notify}
+                    refreshKey={busyWeek}
+                    onResume={() => resumeAndGenerate(week.weekStart)}
+                    onStopped={load}
                   />
                 )}
 
