@@ -53,6 +53,7 @@ const THEME_EDITORS = requireRole('Propriétaire', 'Éditeur', 'Community Manage
 // Rôles qui peuvent modifier le contenu (ensureRange écrit en base)
 const CONTENT_EDITORS = ['Propriétaire', 'Éditeur', 'Community Manager'];
 
+// Champs rédigés par l'IA : leur modification à la main fait passer le contenu en « saisie humaine »
 const AI_KEYS = ['caption', 'image_prompt', 'thumbnail_prompt', 'first_comment', 'tags', 'script', 'slides'];
 const HUMAN_KEYS = [...AI_KEYS, 'media_urls', 'video_url'];
 
@@ -222,6 +223,10 @@ router.get('/themes', async (req, res) => {
   }
 });
 
+// PUT /api/calendar/themes/:weekStart
+// Ordre : 1) enregistrer le thème, 2) supprimer les thématiques proposées par l'agent pour la semaine,
+// 3) remettre à neuf les contenus dont le sujet a changé, 4) la rédaction reprend via week-jobs / le bouton.
+// Le point 2 doit précéder le point 3 : sinon les thématiques de l'agent restent le sujet pendant la comparaison.
 router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
   const weekStart = String(req.params.weekStart || '');
   const title = String(req.body?.title || '').trim().slice(0, 200);
@@ -254,7 +259,7 @@ router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
     const to = endOfWeek(weekStart);
     const weekOpen = from <= to;
 
-    // Le thème est enregistré d'abord : si la suite échoue, le thème reste juste
+    // 1. Le thème est enregistré d'abord : si la suite échoue, le thème reste juste
     const now = new Date().toISOString();
     const row = {
       owner_id: req.ownerId,
@@ -278,8 +283,10 @@ router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
     let reset = { reset: 0, skippedValidated: 0 };
     let clearedDailyThemes = 0;
     if (weekOpen) {
-      reset = await resetGeneratedPostsDetailed(req.db, req.ownerId, { from, to, includeValidated });
+      // 2. Les thématiques proposées par l'agent ne doivent plus servir de sujet
       clearedDailyThemes = await clearAgentDailyThemes(req.db, req.ownerId, from, to);
+      // 3. Remise à neuf des contenus dont le sujet a changé (validés compris, si le sujet diffère)
+      reset = await resetGeneratedPostsDetailed(req.db, req.ownerId, { from, to, includeValidated });
     }
 
     res.json({
@@ -449,6 +456,9 @@ router.get('/daily-themes/:date', async (req, res) => {
   }
 });
 
+// PUT /api/calendar/daily-themes/:date
+// Même ordre que pour la semaine : thématique enregistrée, remise à neuf du seul jour concerné,
+// puis demande de rédaction de la semaine.
 router.put('/daily-themes/:date', THEME_EDITORS, async (req, res) => {
   const date = String(req.params.date || '');
   if (!isValidIsoDate(date)) return res.status(400).json({ success: false, error: 'Date invalide.' });
@@ -527,7 +537,7 @@ router.get('/regeneration-preview', async (req, res) => {
     return res.status(400).json({ success: false, error: 'weekStart ou date requis.' });
   }
 
-  const empty = { total: 0, validated: 0, scheduled: 0, published: 0, manualEdited: 0 };
+  const empty = { total: 0, validated: 0, scheduled: 0, published: 0, manualEdited: 0, shortsProtected: 0 };
   if (from > to || from < today) {
     return res.json({ success: true, from: null, to: null, counts: empty });
   }
@@ -598,12 +608,15 @@ router.post('/posts', async (req, res) => {
       platform,
       status: 'brouillon',
       is_adhoc: true,
+      is_short: false,
       created_by: req.user.id,
       updated_by: req.user.id,
     };
 
     if (req.body?.brief !== undefined) {
       insertRow.brief = String(req.body.brief || '').trim().slice(0, 5000);
+      // Brief saisi à la main : jamais réécrit par l'IA
+      if (insertRow.brief) insertRow.brief_manual_at = new Date().toISOString();
     }
     if (req.body?.caption !== undefined) {
       insertRow.caption = String(req.body.caption || '').slice(0, 2200);
@@ -708,12 +721,18 @@ router.put('/posts/:id', async (req, res) => {
     const briefChanged = 'brief' in patch && patch.brief !== String(current.brief || '').trim();
     const contentChanged = contentTouched;
 
+    // Brief modifié à la main : il est conservé et n'est plus réécrit par l'IA
+    if (briefChanged && patch.brief) patch.brief_manual_at = now;
+
     let generation = null;
+    if (briefChanged && !patch.brief_manual_at) {
+      // (cas d'un brief vidé : le planificateur le réécrira)
+    }
     if (briefChanged) {
       if (current.status === 'programme') {
         generation = { skipped: 'Brief enregistré. Publication programmée : annulez la programmation pour régénérer le contenu.' };
-      } else if (current.is_adhoc) {
-        generation = { skipped: 'Brief enregistré. Publication hors plan : rédigée à la main.' };
+      } else if (current.is_adhoc || current.is_short) {
+        generation = { skipped: 'Brief enregistré. Publication hors plan ou short : rédigée à la main.' };
       } else if (current.manual_edited_at || contentChanged) {
         generation = { skipped: "Brief enregistré. Contenu modifié à la main : il n'a pas été régénéré." };
       } else {
