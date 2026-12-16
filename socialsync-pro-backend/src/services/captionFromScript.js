@@ -39,6 +39,9 @@ Règles :
 const clip = (v, max) => Array.from(String(v ?? '').trim()).slice(0, max).join('');
 const pct = (x) => Math.round(x * 100);
 
+// Erreur d'authentification de l'API (clé refusée) : jamais relancée, la demande doit s'arrêter
+const isAuthError = (err) => err?.status === 401 || err?.status === 403;
+
 // ---------- Comparaison de textes ----------
 
 const normWords = (s) => String(s || '')
@@ -176,6 +179,7 @@ async function writeOnce({ apiKey, post, subject, script, brief, others, correct
 /**
  * Écrit, contrôle et enregistre la légende d'une publication à partir de son script.
  * Retourne { ok, caption?, reason?, journal }. Le journal est enregistré à chaque étape.
+ * reason : NO_SCRIPT, NO_SOURCE, AUTH (clé refusée), AI (erreur transitoire), TIME, REJECTED, SAVE.
  */
 export async function generateCaptionFromScript({ db, ownerId, apiKey, post, subject, ctas, budgetMs = 50_000 }) {
   const deadline = Date.now() + budgetMs;
@@ -216,12 +220,19 @@ export async function generateCaptionFromScript({ db, ownerId, apiKey, post, sub
     await persist();
   };
 
+  // Clé refusée : message dédié, journal fermé, motif AUTH renvoyé à l'appelant
+  const failAuth = async () => {
+    await say('error', 'Clé Claude refusée par Anthropic. Mettez la clé à jour dans Mon profil.', 'Arrêt', journal.percent);
+    await finish('echec');
+    return { ok: false, reason: 'AUTH', journal };
+  };
+
   const scripted = SCRIPT_FORMATS.includes(post.format);
   const script = String(post.script || '').trim();
   const brief = String(post.brief || '').trim();
   const source = scripted ? script : brief;
 
-  await say('info', `Démarrage : légende « ${post.format} » du ${post.post_date }.`, 'Démarrage', 5);
+  await say('info', `Démarrage : légende « ${post.format} » du ${post.post_date}.`, 'Démarrage', 5);
 
   if (scripted && !script) {
     await say('error', 'Aucun script : rédigez d’abord le script de cette publication. La légende en dépend.', 'Arrêt', 0);
@@ -275,6 +286,7 @@ export async function generateCaptionFromScript({ db, ownerId, apiKey, post, sub
         apiKey, post, subject, script: clip(source, 8000), brief, others, correction, deadline, journal,
       });
     } catch (err) {
+      if (isAuthError(err)) return failAuth();
       await say('error', `Erreur de l’IA : ${err.message}. Relancez la génération dans quelques minutes.`, 'Erreur de l’IA', journal.percent);
       await finish('echec');
       return { ok: false, reason: 'AI', journal };
@@ -318,6 +330,7 @@ export async function generateCaptionFromScript({ db, ownerId, apiKey, post, sub
         deadline,
       });
     } catch (err) {
+      if (isAuthError(err)) return failAuth();
       await say('error', `Contrôle de cohérence impossible : ${err.message}`, 'Erreur de l’IA', journal.percent);
       await finish('echec');
       return { ok: false, reason: 'AI', journal };
