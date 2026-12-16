@@ -1,6 +1,6 @@
 // socialsync-pro-frontend/src/pages/CalendarPage.jsx
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api } from '../services/api';
+import { api, isGenerationNotOpen } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import DayPage from './DayPage';
 import AiStatusPanel from '../components/calendar/AiStatusPanel';
@@ -212,28 +212,58 @@ export default function CalendarPage({ notify }) {
     ? `Du ${dayMonth(from)} au ${dayMonth(to)} ${to.slice(0, 4)}`
     : `${MONTH_NAMES[Number(anchor.slice(5, 7)) - 1]} ${anchor.slice(0, 4)}`;
 
+  // Rédaction d'une semaine : ouvre d'abord la demande côté serveur (sinon ni progression ni reprise),
+  // puis enchaîne les étapes. Arrêt à la première erreur, à la fin, ou si la rédaction ne peut pas avancer.
   const generateWeek = useCallback(async (weekStart) => {
     setBusyWeek(weekStart);
     setProgress({ weekStart, date: null, label: null, produced: 0 });
+
+    let opened = true;
+    try {
+      await api.calendar.requestWeek(weekStart);
+    } catch (e) {
+      if (!isGenerationNotOpen(e)) {
+        notify(e.message);
+        setBusyWeek(null);
+        setProgress(null);
+        return;
+      }
+      opened = false;
+    }
+
     let produced = 0;
     let failed = 0;
+    let skipped = null;
     try {
-      for (let step = 0; step < 120; step++) {
-        const r = await api.ai.generateWeek(weekStart);
-        if (r.done) break;
-        produced += r.generated || 0;
-        failed += r.failed || 0;
-        const cur = Array.isArray(r.current) && r.current.length ? r.current[0] : null;
-        setProgress({
-          weekStart,
-          date: cur?.date ?? null,
-          label: cur ? libelleOf(cur) : null,
-          produced,
-        });
-        // Arrêt à la première erreur : sans cela, la même publication serait retentée jusqu'à 120 fois.
-        if (r.failed > 0) break;
+      if (opened) {
+        for (let step = 0; step < 120; step++) {
+          const r = await api.ai.generateWeek(weekStart);
+          if (r.done) break;
+          if (r.skipped) {
+            skipped = r.skipped;
+            break;
+          }
+          produced += r.generated || 0;
+          failed += r.failed || 0;
+          const cur = Array.isArray(r.current) && r.current.length ? r.current[0] : null;
+          setProgress({
+            weekStart,
+            date: cur?.date ?? null,
+            label: cur ? libelleOf(cur) : null,
+            produced,
+          });
+          // Arrêt à la première erreur : sans cela, la même publication serait retentée jusqu'à 120 fois
+          if (r.failed > 0) break;
+        }
       }
-      if (failed > 0) {
+
+      if (!opened) {
+        notify(`La rédaction de la semaine du ${shortDate(weekStart)} s'ouvrira à sa date d'ouverture.`);
+      } else if (skipped === 'hors_fenetre') {
+        notify(`La rédaction de la semaine du ${shortDate(weekStart)} n'est pas encore ouverte.`);
+      } else if (skipped === 'budget') {
+        notify('Temps imparti atteint. Relancez « Rédiger » pour poursuivre.');
+      } else if (failed > 0) {
         notify(`${failed} publication(s) en erreur. Voir le panneau de la semaine, corrigez la cause puis relancez « Rédiger ».`);
       } else {
         notify(produced
@@ -269,9 +299,11 @@ export default function CalendarPage({ notify }) {
       await load();
 
       const g = r?.generation || {};
-      if (g.reset || g.queued) {
+      if (g.queued) {
         notify(`Thème enregistré. Génération de la semaine du ${shortDate(weekStart)} en cours...`);
         await generateWeek(weekStart);
+      } else if (g.opensOnLabel) {
+        notify(`Thème enregistré. La rédaction s'ouvrira ${g.opensOnLabel}.`);
       } else {
         notify(`Thème de la semaine du ${shortDate(weekStart)} enregistré.`);
       }
