@@ -122,6 +122,7 @@ async function deleteRows(db, ownerId, ids) {
       .from('editorial_posts')
       .delete()
       .eq('owner_id', ownerId)
+      .eq('is_short', false)
       .in('id', ids.slice(i, i + CHUNK));
     if (error) throw new Error(`suppression : ${error.message}`);
   }
@@ -134,6 +135,7 @@ async function clearSources(db, ownerId, ids) {
       .from('editorial_posts')
       .update({ source_post_id: null })
       .eq('owner_id', ownerId)
+      .eq('is_short', false)
       .in('id', ids.slice(i, i + CHUNK));
     if (error) throw new Error(`détachement : ${error.message}`);
   }
@@ -141,12 +143,14 @@ async function clearSources(db, ownerId, ids) {
 
 // Avant de supprimer des publications principales : les déclinaisons libres sont retirées,
 // les déclinaisons travaillées deviennent autonomes (elles ne sont jamais perdues).
+// Les shorts ne sont jamais concernés, même s'ils pointent vers la vidéo longue supprimée.
 async function releaseMirrors(db, ownerId, sourceIds) {
   for (let i = 0; i < sourceIds.length; i += CHUNK) {
     const { data, error } = await db
       .from('editorial_posts')
       .select(SELECT_COLUMNS)
       .eq('owner_id', ownerId)
+      .eq('is_short', false)
       .in('source_post_id', sourceIds.slice(i, i + CHUNK));
     if (error) throw new Error(`lecture des déclinaisons : ${error.message}`);
 
@@ -271,7 +275,8 @@ async function reconcileMirrors(db, ownerId, from, to) {
       .from('editorial_posts')
       .update({ publish_time: t.publish_time })
       .eq('id', t.id)
-      .eq('owner_id', ownerId);
+      .eq('owner_id', ownerId)
+      .eq('is_short', false);
     if (error) throw new Error(`heure : ${error.message}`);
   }
   return deleteIds.length;
