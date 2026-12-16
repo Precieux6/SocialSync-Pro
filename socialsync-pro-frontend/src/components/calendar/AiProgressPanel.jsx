@@ -1,6 +1,7 @@
 // socialsync-pro-frontend/src/components/calendar/AiProgressPanel.jsx
-// Suivi en direct de la rédaction d'une semaine : pourcentage, étape en cours, verdict de cohérence,
-// et actions (arrêter, reprendre, couper la clé).
+// Suivi de la rédaction d'une semaine : pourcentage, étape en cours, éléments mis de côté,
+// et actions (suspendre, reprendre, couper la clé). La rédaction continue côté serveur
+// même si cette fenêtre est fermée : le panneau ne fait qu'afficher l'état.
 import React, { useCallback, useEffect, useState } from 'react';
 import { api } from '../../services/api';
 
@@ -10,30 +11,18 @@ const STATUS = {
   en_cours: { label: 'En cours', cls: 'text-amber-700' },
   en_attente: { label: 'En attente', cls: 'text-stone-600' },
   termine: { label: 'Terminée', cls: 'text-emerald-700' },
-  arrete: { label: 'Arrêtée par vous', cls: 'text-stone-700' },
+  arrete: { label: 'Suspendue', cls: 'text-stone-700' },
   arret_auto: { label: 'Arrêt automatique', cls: 'text-red-700' },
   inactif: { label: 'Aucune rédaction', cls: 'text-stone-500' },
 };
 
-// Verdict lisible : la rédaction évolue-t-elle dans le bon sens ?
-const verdictOf = (p) => {
-  if (p.rejected > 0) {
-    return { text: `Attention : ${p.rejected} contenu(s) non conforme(s) au sujet.`, cls: 'text-red-700' };
-  }
-  if (p.verified > 0) {
-    return { text: 'Sur la bonne voie : les contenus contrôlés sont conformes au sujet.', cls: 'text-emerald-700' };
-  }
-  return null;
+const LEVEL_CLS = {
+  error: 'text-red-700',
+  warn: 'text-amber-700',
+  info: 'text-stone-500',
 };
 
-export default function AiProgressPanel({
-  weekStart,
-  isOwner,
-  notify,
-  refreshKey = 0,
-  onResume = null,
-  onStopped = null,
-}) {
+export default function AiProgressPanel({ weekStart, isOwner, notify, refreshKey = 0 }) {
   const [data, setData] = useState(null);
   const [busy, setBusy] = useState(false);
 
@@ -56,18 +45,32 @@ export default function AiProgressPanel({
 
   const p = data.progress;
   const st = STATUS[p.status] || STATUS.inactif;
-  const verdict = verdictOf(p);
-  const lastEvents = (p.events || []).slice(-3).reverse();
-  const stoppable = p.status === 'en_cours' || p.status === 'en_attente';
+  const skipped = Object.keys(p.skipped || {});
+  const events = (p.events || []).slice(-6).reverse();
+  const suspendable = p.status === 'en_cours' || p.status === 'en_attente';
   const resumable = p.status === 'arrete' || p.status === 'arret_auto';
 
-  const stop = async () => {
+  const suspend = async () => {
     setBusy(true);
     try {
       await api.calendar.stopWeek(weekStart);
-      notify('Rédaction arrêtée. Aucun nouvel appel ne sera lancé.');
+      notify('Rédaction suspendue. Rien ne sera plus écrit tant que vous ne la reprenez pas.');
       load();
-      if (onStopped) onStopped();
+    } catch (e) {
+      notify(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resume = async () => {
+    setBusy(true);
+    try {
+      await api.calendar.resumeWeek(weekStart);
+      notify('Rédaction reprise. Elle continue même si vous fermez cette page.');
+      load();
+      // Un premier pas immédiat ; la suite est assurée par le serveur
+      api.ai.generateWeek(weekStart).catch(() => {});
     } catch (e) {
       notify(e.message);
     } finally {
@@ -96,23 +99,24 @@ export default function AiProgressPanel({
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
         <span className={`font-bold ${st.cls}`}>{st.label} · {p.percent} %</span>
         <span className="text-stone-600">
-          {p.written} / {p.planned} contenu(s) · {p.usage?.calls ?? 0} appel(s) IA
+          {p.written} / {p.planned} contenu(s) terminé(s) · {p.usage?.calls ?? 0} appel(s) IA
+          {p.relaunches ? ` · relance ${p.relaunches}/2` : ''}
         </span>
         <div className="flex flex-wrap gap-2">
-          {stoppable && (
+          {suspendable && (
             <button
               type="button"
-              onClick={stop}
+              onClick={suspend}
               disabled={busy}
               className="px-3 py-1.5 rounded-lg bg-red-50 border border-red-200 text-red-700 font-bold disabled:opacity-50"
             >
-              Arrêter la rédaction
+              Suspendre
             </button>
           )}
-          {resumable && onResume && (
+          {resumable && (
             <button
               type="button"
-              onClick={onResume}
+              onClick={resume}
               disabled={busy}
               className="px-3 py-1.5 rounded-lg bg-[#F4EFE6] border border-[#E2D5C3] text-stone-800 font-bold disabled:opacity-50"
             >
@@ -144,18 +148,19 @@ export default function AiProgressPanel({
           En cours : <strong>{p.current}</strong>
         </p>
       )}
-      {p.reason && !stoppable && (
+
+      {skipped.length > 0 && (
+        <p className="text-[11px] font-bold text-red-700">
+          {skipped.length} élément(s) mis de côté après correction automatique. Ils seront repris dans la relance suivante.
+        </p>
+      )}
+
+      {p.reason && !suspendable && (
         <p className="text-[11px] text-stone-600">{p.reason}</p>
       )}
-      {verdict && <p className={`text-[11px] font-bold ${verdict.cls}`}>{verdict.text}</p>}
 
-      {lastEvents.map((e, i) => (
-        <p
-          key={`${e.at}-${i}`}
-          className={`text-[10px] ${
-            e.level === 'error' ? 'text-red-700' : e.level === 'warn' ? 'text-amber-700' : 'text-stone-500'
-          }`}
-        >
+      {events.map((e, i) => (
+        <p key={`${e.at}-${i}`} className={`text-[10px] ${LEVEL_CLS[e.level] || 'text-stone-500'}`}>
           {new Date(e.at).toLocaleTimeString('fr-FR')} · {e.message}
         </p>
       ))}
