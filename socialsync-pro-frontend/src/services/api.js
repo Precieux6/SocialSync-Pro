@@ -227,8 +227,6 @@ export const api = {
       request('/profile/password', { method: 'PUT', body: { currentPassword, newPassword } }),
     saveClaudeKey: (apiKey) => request('/profile/claude-key', { method: 'PUT', body: { apiKey } }),
     deleteClaudeKey: () => request('/profile/claude-key', { method: 'DELETE' }),
-    // Coupe la clé, désactive la rédaction automatique et clôt les demandes en cours
-    cutAi: () => request('/profile/cut-ai', { method: 'POST' }),
     saveReferenceCalendar: (content) =>
       request('/profile/reference-calendar', { method: 'PUT', body: { content } }),
     uploadReferenceCalendar: (file) => {
@@ -340,10 +338,9 @@ export const api = {
   },
 
   ai: {
-    // Légende écrite à partir du script de la publication, avec contrôles et journal
-    captionForPost: (id) => request(`/ai/posts/${id}/caption`, { method: 'POST' }),
-    // Journal de la dernière rédaction de la légende, pour le suivi en direct
-    postJournal: (id) => request(`/ai/posts/${id}/journal`),
+    // Légende écrite à partir du script (ou du brief) de la publication, avec contrôles
+    captionForPost: (id) =>
+      request(`/ai/posts/${encodeURIComponent(id)}/caption`, { method: 'POST' }),
     prompt: (theme, platform) =>
       request('/ai/generate-prompt', { method: 'POST', body: { theme, platform } }),
     generateNow: () => request('/ai/generate-now', { method: 'POST' }),
