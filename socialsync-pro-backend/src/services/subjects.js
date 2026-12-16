@@ -2,6 +2,7 @@
 // Sujet d'un jour : la thématique du jour si elle existe, sinon le thème de la semaine.
 // Source unique pour la rédaction, les déclinaisons, la remise à zéro et le contrôle avant publication.
 // Chaque contenu enregistre le sujet utilisé (ai_subject) : s'il ne correspond plus, il est périmé.
+// Les shorts (is_short) ne sont jamais concernés : leur légitimité vient de la vidéo longue source.
 import { startOfWeek } from './calendarBlocks.js';
 
 export const STALE_MESSAGE =
@@ -39,12 +40,14 @@ export function isStale(row, subject) {
 }
 
 // Peut être (ré)écrit automatiquement.
-// Jamais : un contenu validé, une saisie humaine, un hors-plan, une publication déjà partie.
+// Jamais : un hors-plan, un short, une saisie humaine, une publication qui n'est plus en brouillon.
+// Un contenu validé n'est réécrit que si son sujet a changé.
 export function isWritable(row, subject) {
   return row.status === 'brouillon'
     && !row.is_adhoc
-    && !row.reviewed_at
+    && !row.is_short
     && !row.manual_edited_at
+    && (!row.reviewed_at || isStale(row, subject))
     && (!row.ai_generated_at || !text(row.caption) || isStale(row, subject));
 }
 
@@ -52,6 +55,7 @@ export function isWritable(row, subject) {
 export function isResettable(row) {
   return row.status === 'brouillon'
     && !row.is_adhoc
+    && !row.is_short
     && !row.manual_edited_at
     && (Boolean(row.ai_generated_at) || Boolean(text(row.ai_subject)) || Boolean(text(row.caption)));
 }
