@@ -220,6 +220,8 @@ export const api = {
       request('/profile/password', { method: 'PUT', body: { currentPassword, newPassword } }),
     saveClaudeKey: (apiKey) => request('/profile/claude-key', { method: 'PUT', body: { apiKey } }),
     deleteClaudeKey: () => request('/profile/claude-key', { method: 'DELETE' }),
+    // Coupe la clé, désactive la rédaction automatique et clôt les demandes en cours
+    cutAi: () => request('/profile/cut-ai', { method: 'POST' }),
     saveReferenceCalendar: (content) =>
       request('/profile/reference-calendar', { method: 'PUT', body: { content } }),
     uploadReferenceCalendar: (file) => {
@@ -277,6 +279,10 @@ export const api = {
     themes: () => request('/calendar/themes'),
     updateTheme: (weekStart, title) =>
       request(`/calendar/themes/${weekStart}`, { method: 'PUT', body: { title } }),
+    // Suivi de la rédaction d'une semaine (pourcentage, étape, contrôles, jetons)
+    progress: (weekStart) => request(`/calendar/themes/${weekStart}/progress`),
+    stopWeek: (weekStart) => request(`/calendar/themes/${weekStart}/stop`, { method: 'POST' }),
+    resumeWeek: (weekStart) => request(`/calendar/themes/${weekStart}/resume`, { method: 'POST' }),
     dailyTheme: (date) => request(`/calendar/daily-themes/${date}`),
     saveDailyTheme: (date, title, includeValidated = false) =>
       request(`/calendar/daily-themes/${date}`, {
