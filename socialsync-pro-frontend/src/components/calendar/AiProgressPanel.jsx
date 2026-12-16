@@ -1,11 +1,12 @@
 // socialsync-pro-frontend/src/components/calendar/AiProgressPanel.jsx
-// Suivi de la rédaction d'une semaine : pourcentage, étape en cours, éléments mis de côté,
-// et actions (suspendre, reprendre, couper la clé). La rédaction continue côté serveur
-// même si cette fenêtre est fermée : le panneau ne fait qu'afficher l'état.
+// Suivi de la rédaction d'une semaine : pourcentage, étape en cours, attente de l'IA,
+// éléments mis de côté, et actions (suspendre, reprendre, couper la clé).
+// La rédaction continue côté serveur même si cette fenêtre est fermée : le panneau n'affiche que l'état.
 import React, { useCallback, useEffect, useState } from 'react';
 import { api } from '../../services/api';
 
 const POLL_MS = 3000;
+const MAX_RELAUNCHES = 3;
 
 const STATUS = {
   en_cours: { label: 'En cours', cls: 'text-amber-700' },
@@ -22,6 +23,9 @@ const LEVEL_CLS = {
   info: 'text-stone-500',
 };
 
+const clockFr = (iso) =>
+  new Date(iso).toLocaleTimeString('fr-FR', { hour: '2-digit', minute: '2-digit' });
+
 export default function AiProgressPanel({ weekStart, isOwner, notify, refreshKey = 0 }) {
   const [data, setData] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -34,6 +38,7 @@ export default function AiProgressPanel({ weekStart, isOwner, notify, refreshKey
     load();
   }, [load, refreshKey]);
 
+  // Interrogation tant que la rédaction tourne (y compris pendant une attente de l'IA)
   const running = Boolean(data?.canStop);
   useEffect(() => {
     if (!running) return undefined;
@@ -43,12 +48,17 @@ export default function AiProgressPanel({ weekStart, isOwner, notify, refreshKey
 
   if (!data?.requestedAt) return null;
 
-  const p = data.progress;
-  const st = STATUS[p.status] || STATUS.inactif;
+  const p = data.progress || {};
+  const baseStatus = STATUS[p.status] || STATUS.inactif;
+  const waiting = Boolean(p.waiting);
+  const st = waiting
+    ? { label: 'En attente de l’IA', cls: 'text-amber-700' }
+    : baseStatus;
+
   const skipped = Object.keys(p.skipped || {});
   const events = (p.events || []).slice(-6).reverse();
-  const suspendable = p.status === 'en_cours' || p.status === 'en_attente';
-  const resumable = p.status === 'arrete' || p.status === 'arret_auto';
+  const canStop = Boolean(data.canStop);
+  const canResume = Boolean(data.canResume);
 
   const suspend = async () => {
     setBusy(true);
@@ -69,8 +79,6 @@ export default function AiProgressPanel({ weekStart, isOwner, notify, refreshKey
       await api.calendar.resumeWeek(weekStart);
       notify('Rédaction reprise. Elle continue même si vous fermez cette page.');
       load();
-      // Un premier pas immédiat ; la suite est assurée par le serveur
-      api.ai.generateWeek(weekStart).catch(() => {});
     } catch (e) {
       notify(e.message);
     } finally {
@@ -97,13 +105,13 @@ export default function AiProgressPanel({ weekStart, isOwner, notify, refreshKey
   return (
     <div className="bg-white border border-[#E2D5C3] rounded-2xl p-3 space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-        <span className={`font-bold ${st.cls}`}>{st.label} · {p.percent} %</span>
+        <span className={`font-bold ${st.cls}`}>{st.label} · {p.percent ?? 0} %</span>
         <span className="text-stone-600">
-          {p.written} / {p.planned} contenu(s) terminé(s) · {p.usage?.calls ?? 0} appel(s) IA
-          {p.relaunches ? ` · relance ${p.relaunches}/2` : ''}
+          {p.written ?? 0} / {p.planned ?? 0} contenu(s) terminé(s) · {p.usage?.calls ?? 0} appel(s) IA
+          {p.relaunches ? ` · relance ${p.relaunches}/${MAX_RELAUNCHES}` : ''}
         </span>
         <div className="flex flex-wrap gap-2">
-          {suspendable && (
+          {canStop && (
             <button
               type="button"
               onClick={suspend}
@@ -113,7 +121,7 @@ export default function AiProgressPanel({ weekStart, isOwner, notify, refreshKey
               Suspendre
             </button>
           )}
-          {resumable && (
+          {canResume && (
             <button
               type="button"
               onClick={resume}
@@ -139,11 +147,17 @@ export default function AiProgressPanel({ weekStart, isOwner, notify, refreshKey
       <div className="w-full h-2.5 bg-[#E8DFC9] rounded-full overflow-hidden">
         <div
           className="h-full bg-stone-900 transition-all duration-500"
-          style={{ width: `${p.percent}%` }}
+          style={{ width: `${p.percent ?? 0}%` }}
         />
       </div>
 
-      {p.current && (
+      {waiting && p.waitUntil && (
+        <p className="text-[11px] text-amber-700">
+          Le service IA est momentanément indisponible. Nouvelle tentative automatique vers {clockFr(p.waitUntil)}. Rien n’est à faire.
+        </p>
+      )}
+
+      {p.current && !waiting && (
         <p className="text-[11px] text-stone-800">
           En cours : <strong>{p.current}</strong>
         </p>
@@ -151,11 +165,11 @@ export default function AiProgressPanel({ weekStart, isOwner, notify, refreshKey
 
       {skipped.length > 0 && (
         <p className="text-[11px] font-bold text-red-700">
-          {skipped.length} élément(s) mis de côté après correction automatique. Ils seront repris dans la relance suivante.
+          {skipped.length} étape(s) mise(s) de côté après correction automatique. Elles seront reprises dans la relance suivante.
         </p>
       )}
 
-      {p.reason && !suspendable && (
+      {p.reason && !canStop && (
         <p className="text-[11px] text-stone-600">{p.reason}</p>
       )}
 
