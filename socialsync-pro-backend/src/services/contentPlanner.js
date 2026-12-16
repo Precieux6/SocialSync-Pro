@@ -88,8 +88,10 @@ const KIND_LABEL = {
 
 const DAYS = ['lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi', 'dimanche'];
 
-const STATE_COLUMNS = 'id, post_date, format, platform, status, is_adhoc, brief, caption, script, ai_subject, ai_generated_at, reviewed_at, manual_edited_at, updated_at';
-const PLAN_COLUMNS = 'id, post_date, format, platform, publish_time, brief, caption, first_comment, image_prompt, thumbnail_prompt, script, ai_generated_at, ai_subject, status, is_adhoc, reviewed_at, manual_edited_at';
+const STATE_COLUMNS =
+  'id, post_date, format, platform, status, is_adhoc, is_short, brief, brief_manual_at, caption, script, ai_subject, ai_generated_at, reviewed_at, manual_edited_at, updated_at';
+const PLAN_COLUMNS =
+  'id, post_date, format, platform, publish_time, brief, brief_manual_at, caption, first_comment, image_prompt, thumbnail_prompt, script, ai_generated_at, ai_subject, status, is_adhoc, is_short, reviewed_at, manual_edited_at';
 
 export class BudgetExceeded extends Error {
   constructor() {
@@ -104,6 +106,7 @@ Vous êtes le directeur éditorial de ce studio. Vous rédigez les publications 
 Règles :
 - Le SUJET de chaque publication est son champ « sujet » : la thématique du jour si elle existe, sinon le thème de la semaine. Toute la publication traite ce sujet, et uniquement lui.
 - Les champs « references », « brief », les exemples validés et le calendrier de référence ne fixent que la forme : ton, structure, longueur, type de visuel. Ne reprenez jamais leur sujet, leurs thèmes ni leurs exemples de contenu. Si un exemple ou le calendrier traite d'un autre domaine, n'en tenez pas compte pour le fond.
+- Le champ « brief » est l'intention éditoriale du post : réécrivez-le entièrement pour qu'il corresponde au sujet actuel. Il ne doit jamais reprendre un ancien sujet.
 - Respectez le ton, le vocabulaire et la ligne éditoriale du calendrier de référence. N'inventez aucun fait, chiffre, offre ou témoignage absent du calendrier ou du sujet.
 - Si une publication contient un champ « references », c'est la consigne de forme de son créneau, définie par le propriétaire : son prompt image ou miniature (à suivre dans sa structure), son exemple de légende ou de script et sa note.
 - Si des exemples validés sont fournis, reproduisez leur ton, leur structure et leur longueur. Ne copiez pas leur contenu. Un exemple de prompt image d'un jour donné ne s'applique qu'aux publications de ce jour.
@@ -115,7 +118,7 @@ Règles :
   "posts": [
     {
       "id": "<id reçu>",
-      "brief": "intention du post en une phrase, dérivée du sujet",
+      "brief": "intention du post en une phrase, dérivée du sujet actuel",
       "caption": "corps de la légende avec emojis et sauts de ligne, sans call-to-action final",
       "cta_id": "<id d'un call-to-action reçu, ou null>",
       "first_comment": "premier commentaire, ou chaîne vide",
@@ -459,16 +462,18 @@ function occurrencesOf(rows) {
   return out;
 }
 
-// Un script long est à rédiger si la légende est fraîche, le script vide, et si le sujet est à jour.
+// Un script long est à rédiger dès que la légende existe pour le sujet actuel et que le script est vide.
+// La validation de la légende n'empêche pas la rédaction du script. Les shorts sont exclus.
 const isScriptDue = (p, subject) =>
   SCRIPT_FORMATS.includes(p.format)
   && p.status === 'brouillon'
   && !p.is_adhoc
+  && !p.is_short
   && Boolean(p.ai_generated_at)
   && !hasText(p.script)
-  && !p.reviewed_at
   && !p.manual_edited_at
-  && !isStale(p, subject);
+  && !isStale(p, subject)
+  && p.ai_subject === (subject ?? null);
 
 async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadline, usage }) {
   const startedAt = Date.now();
@@ -481,6 +486,7 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
     .select(PLAN_COLUMNS)
     .eq('owner_id', ownerId)
     .eq('is_adhoc', false)
+    .eq('is_short', false)
     .eq('platform', MODEL_PLATFORM)
     .in('format', formats)
     .gte('post_date', from)
@@ -520,6 +526,8 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
       date: p.post_date,
       format: p.format,
       sujet: subjectOf(p.post_date),
+      // Brief saisi à la main : fourni comme consigne, à conserver tel quel
+      brief_saisi: p.brief_manual_at ? clip(p.brief, 2000) : null,
       plateformes_cibles: [MODEL_PLATFORM],
       script_mode: SCRIPT_FORMATS.includes(p.format) ? 'vide' : 'complet',
       ...(references ? { references } : {}),
@@ -599,11 +607,15 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
       : [];
 
     const subject = subjectOf(original.post_date);
-    const briefKept = original.brief?.trim() ? original.brief : clip(row.brief, 5000);
+
+    // Le brief est réécrit à chaque changement de sujet, sauf s'il a été saisi à la main
+    const briefValue = original.brief_manual_at
+      ? original.brief
+      : (clip(row.brief, 5000) || original.brief || '');
 
     const now = new Date().toISOString();
     const update = {
-      brief: briefKept,
+      brief: briefValue,
       caption,
       first_comment: clip(row.first_comment, 2200),
       tags,
@@ -619,7 +631,7 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
       gen_duration_ms: perPost,
     };
     if (SCRIPT_FORMATS.includes(original.format)) {
-      // Le script long est réécrit après la légende, pour le sujet actuel
+      // Le script long est rédigé ensuite, pour le sujet actuel
       update.script = '';
       update.script_parts = [];
     } else {
@@ -743,6 +755,7 @@ async function scriptJob({ db, ownerId, apiKey, reference, post, deadline, maxPa
     .update({
       script,
       script_parts: [],
+      ai_subject: subject,
       gen_error: null,
       gen_error_at: null,
       gen_duration_ms: durationMs,
@@ -780,6 +793,7 @@ async function dueJobs(db, ownerId, today) {
     .select(STATE_COLUMNS)
     .eq('owner_id', ownerId)
     .eq('is_adhoc', false)
+    .eq('is_short', false)
     .eq('platform', MODEL_PLATFORM)
     .neq('status', 'publie')
     .gte('post_date', from)
@@ -825,6 +839,7 @@ async function nextWeekJob(db, ownerId, weekStart) {
     .select(STATE_COLUMNS)
     .eq('owner_id', ownerId)
     .eq('is_adhoc', false)
+    .eq('is_short', false)
     .eq('platform', MODEL_PLATFORM)
     .neq('status', 'publie')
     .gte('post_date', from)
@@ -855,6 +870,7 @@ async function countWritable(db, ownerId, weekStart) {
     .select(STATE_COLUMNS)
     .eq('owner_id', ownerId)
     .eq('is_adhoc', false)
+    .eq('is_short', false)
     .gte('post_date', from)
     .lte('post_date', to);
   if (error) throw new Error(`comptage des contenus : ${error.message}`);
