@@ -24,6 +24,11 @@ import { purgeExpiredClips } from '../services/clipPurge.js';
 import { purgeStaleDraftVideos } from '../services/draftVideoPurge.js';
 import { syncComments } from '../services/commentsSync.js';
 import { deleteR2Object, getR2Client, objectExists } from '../services/r2Storage.js';
+import {
+  STALE_MESSAGE,
+  currentSubjectFor,
+  isStale,
+} from '../services/subjects.js';
 
 const router = express.Router();
 
@@ -223,7 +228,6 @@ async function removeStoredObject(admin, bucket, path) {
 }
 
 // Retire le lien vers une source expirée des publications qui ne sont pas encore parties.
-// Les publications programmées ou en cours gardent leur lien : elles échoueront proprement à la publication.
 async function detachPosts(admin, row) {
   const refs = [`r2://${row.bucket_name}/${row.storage_path}`, row.storage_path];
   const { data, error } = await admin
@@ -237,8 +241,7 @@ async function detachPosts(admin, row) {
   return (data || []).length;
 }
 
-// Purge les sources expirées (> 10 j). Chaque ligne est traitée seule : une erreur n'arrête pas les autres.
-// La ligne ne passe à « expired » qu'après suppression du fichier ET détachement des publications.
+// Purge les sources expirées (> 10 j). Chaque ligne est traitée seule.
 async function purgeExpiredMediaCache(admin, nowIso) {
   const report = { purged: 0, detached: 0, errors: 0 };
 
@@ -295,8 +298,7 @@ async function referencedR2Keys(admin) {
   return keys;
 }
 
-// GET|POST /api/internal/storage-janitor : supprime les objets sources orphelins (sans ligne active
-// ni publication), plus vieux que la marge de sécurité. ?dry=1 (ou dryRun dans le corps) : simulation.
+// GET|POST /api/internal/storage-janitor : supprime les objets sources orphelins.
 async function storageJanitorJob(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
 
@@ -371,7 +373,6 @@ async function storageJanitorJob(req, res) {
 }
 
 // Vérifie qu'une publication est toujours prête à partir : validée et non modifiée depuis.
-// Retourne null si tout est bon, sinon le motif du blocage.
 function blockingReason(post) {
   if (post.ai_generated_at && !post.reviewed_at) {
     return 'contenu généré non validé : publication bloquée';
@@ -383,9 +384,8 @@ function blockingReason(post) {
 }
 
 // GET|POST /api/internal/publish-due
-// Paramètre optionnel post_id (corps JSON ou query) : ne traite que cette publication.
-// Sans post_id, traite jusqu'à BATCH_SIZE publications échues (tâche planifiée).
-// Une vidéo absente du stockage ramène la publication en brouillon, avec le motif dans last_error.
+// Paramètre optionnel post_id : ne traite que cette publication.
+// Une publication dont le sujet a changé depuis sa rédaction n'est jamais publiée : elle repasse en brouillon.
 async function publishDue(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
 
@@ -403,7 +403,7 @@ async function publishDue(req, res) {
 
     let query = admin
       .from('editorial_posts')
-      .select('id, owner_id, platform, format, caption, tags, first_comment, media_urls, video_url, publish_attempts, ai_generated_at, reviewed_at')
+      .select('id, owner_id, platform, format, post_date, caption, tags, first_comment, media_urls, video_url, publish_attempts, ai_generated_at, ai_subject, reviewed_at')
       .eq('status', 'programme')
       .lte('scheduled_at', nowIso);
     if (onlyPostId) {
@@ -418,8 +418,9 @@ async function publishDue(req, res) {
     const results = { claimed: 0, published: 0, failed: 0, skipped: 0, unconfirmed: 0, blocked: 0 };
 
     for (const post of due || []) {
-      // Contrôle avant tout verrou : une publication non validée ou vide ne part jamais
-      const blocked = blockingReason(post);
+      // Contrôle avant tout verrou : sujet périmé, contenu non validé ou légende vide ne partent jamais
+      const subject = await currentSubjectFor(admin, post.owner_id, post.post_date);
+      const blocked = isStale(post, subject) ? STALE_MESSAGE : blockingReason(post);
       if (blocked) {
         const { error: bErr } = await admin
           .from('editorial_posts')
@@ -481,7 +482,7 @@ async function publishDue(req, res) {
           continue;
         }
 
-        // Erreur réseau ou de droits sur la vérification : la publication reste programmée pour le passage suivant
+        // Erreur réseau ou de droits : la publication reste programmée pour le passage suivant
         const attempts = (post.publish_attempts || 0) + 1;
         // Si la publication a peut-être abouti côté réseau, on ne relance jamais automatiquement
         const nextStatus = err.ambiguous || attempts >= MAX_ATTEMPTS ? 'echec' : 'programme';
@@ -504,7 +505,7 @@ async function publishDue(req, res) {
   }
 }
 
-// GET|POST /api/internal/content-job : rédaction automatique (légendes, prompts, formats courts)
+// GET|POST /api/internal/content-job : rédaction automatique quotidienne
 async function contentJob(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
 
@@ -624,8 +625,8 @@ async function scriptsJob(req, res) {
   }
 }
 
-// GET|POST /api/internal/week-jobs : poursuit la rédaction des semaines mises en file (gen_requested_at).
-// Appelée par GitHub Actions. Chaque exécution reste sous WEEK_BUDGET_MS. Une erreur renvoie errors > 0.
+// GET|POST /api/internal/week-jobs : poursuit la rédaction des demandes ouvertes (gen_requested_at).
+// Une demande arrêtée ou close par le contrôle automatique renvoie done et n'est plus reprise.
 async function weekJobs(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
 
@@ -645,7 +646,7 @@ async function weekJobs(req, res) {
     const pending = (rows || []).filter(
       (r) => !r.gen_done_at || new Date(r.gen_done_at) < new Date(r.gen_requested_at)
     );
-    const summary = { pending: pending.length, steps: 0, weeksDone: 0, errors: 0, details: [] };
+    const summary = { pending: pending.length, steps: 0, weeksDone: 0, halted: 0, errors: 0, details: [] };
     const configs = new Map();
 
     for (const job of pending) {
@@ -682,8 +683,12 @@ async function weekJobs(req, res) {
             budgetMs: remaining() - WEEK_SAFETY_MARGIN_MS,
           });
           summary.steps += 1;
-          if (r.done) done = true;
-          else if (r.skipped) break; // budget insuffisant : on reprend à la prochaine exécution
+          if (r.done) {
+            done = true;
+            if (r.halted) summary.halted += 1;
+          } else if (r.skipped) {
+            break; // budget insuffisant : on reprend à la prochaine exécution
+          }
         }
 
         if (done) {
@@ -711,7 +716,6 @@ async function weekJobs(req, res) {
 }
 
 // GET|POST /api/internal/strategy-job : propose le thème et les thématiques de la prochaine semaine sans thème.
-// Un passage par espace, une semaine au plus. Appelée chaque jour par GitHub Actions.
 async function strategyJob(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
 
@@ -777,8 +781,6 @@ async function strategyJob(req, res) {
 }
 
 // GET|POST /api/internal/stats-job : statistiques des 30 derniers jours, par espace et par plateforme.
-// Chaque plateforme est synchronisée à part : une erreur sur l'une n'empêche ni les autres, ni les autres espaces.
-// Un espace sans identifiants pour une plateforme est simplement ignoré pour celle-ci.
 async function statsJob(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
 
@@ -885,8 +887,7 @@ async function statsJob(req, res) {
   }
 }
 
-// GET|POST /api/internal/comments-sync : import des commentaires récents (Facebook, Instagram, YouTube)
-// dans la table comments. Une erreur sur un réseau n'interrompt pas les autres.
+// GET|POST /api/internal/comments-sync : import des commentaires récents.
 async function commentsSyncJob(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
 
@@ -940,10 +941,7 @@ async function commentsSyncJob(req, res) {
   }
 }
 
-// GET|POST /api/internal/reminders : rappels de tournage, purge du cache média expiré (> 10 j),
-// purge des clips de shorts expirés (> 14 j, hors brouillons), purge des vidéos de brouillons
-// échus depuis plus de 3 jours. Coupure d'urgence : REMINDERS_ENABLED=false désactive l'envoi des rappels.
-// Chaque purge est isolée : son erreur est rapportée dans le résumé, sans bloquer les autres.
+// GET|POST /api/internal/reminders : rappels de tournage et purges du stockage.
 async function remindersJob(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
 
