@@ -1,5 +1,6 @@
 // socialsync-pro-backend/src/services/reminders.js
 // Rappels de tournage. L'heure et le jour sont calculés dans le fuseau du propriétaire.
+// Les shorts sont exclus : ils sont produits à partir de la vidéo longue, sans tournage.
 import { resend } from '../config/resend.js';
 import { VIDEO_FORMATS } from '../config/formats.js';
 
@@ -99,6 +100,7 @@ export async function sendVideoReminders({ admin, ownerId }) {
     .from('editorial_posts')
     .select('id, owner_id, post_date, format, brief, publish_time, reminders_sent, last_reminder_on')
     .eq('owner_id', ownerId)
+    .eq('is_short', false)
     .in('format', VIDEO_FORMATS)
     .neq('status', 'publie')
     .is('video_url', null)
