@@ -354,6 +354,7 @@ export const api = {
       request('/ai/generate-week', { method: 'POST', body: { weekStart } }),
     status: (weekStart) => request(`/ai/status?weekStart=${encodeURIComponent(weekStart)}`),
     checkKey: () => request('/ai/check-key', { method: 'POST' }),
+    proposeThemes: (weekStart) => request('/ai/propose-themes', { method: 'POST', body: { weekStart } }),
   },
 
   ctas: {
