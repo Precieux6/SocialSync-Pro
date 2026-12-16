@@ -2,6 +2,7 @@
 import express from 'express';
 import { requireRole } from '../middleware/auth.js';
 import {
+  activeFrom,
   dayIndexOf,
   ensureRange,
   isValidIsoDate,
@@ -10,11 +11,13 @@ import {
   isoWeekNumber,
   parisToday,
   startOfWeek,
+  endOfWeek,
 } from '../services/calendarBlocks.js';
 import {
+  clearAgentDailyThemes,
+  previewReset,
   resetGeneratedPost,
-  resetGeneratedPosts,
-  resetGeneratedWeek,
+  resetGeneratedPostsDetailed,
 } from '../services/regeneration.js';
 import { startShortsJob } from '../services/shortsJobs.js';
 import { FORMATS } from '../config/formats.js';
@@ -132,20 +135,6 @@ async function loadPost(req, id) {
   return data;
 }
 
-async function countValidatedOnDay(req, date) {
-  const { data, error } = await req.db
-    .from('editorial_posts')
-    .select('id')
-    .eq('owner_id', req.ownerId)
-    .eq('post_date', date)
-    .eq('is_adhoc', false)
-    .eq('status', 'brouillon')
-    .not('reviewed_at', 'is', null)
-    .is('manual_edited_at', null);
-  if (error) throw new Error(error.message);
-  return data?.length ?? 0;
-}
-
 // Déclenche le workflow de publication immédiate pour un post précis.
 async function dispatchPublishNow(postId) {
   const repo = process.env.GITHUB_REPO;
@@ -172,6 +161,17 @@ async function dispatchPublishNow(postId) {
   }
 }
 
+// Demande la rédaction des jours restants de la semaine. Le job de rédaction de semaine
+// (week-jobs) reprend la semaine ; si la ligne de thème n'existe pas, content-job prend le relais.
+async function requestWeekRegeneration(db, ownerId, weekStart) {
+  const { error } = await db
+    .from('weeks_themes')
+    .update({ gen_requested_at: new Date().toISOString(), gen_done_at: null })
+    .eq('owner_id', ownerId)
+    .eq('week_start', weekStart);
+  if (error) throw new Error(`demande de rédaction : ${error.message}`);
+}
+
 const emptyish = (v) => v === null || v === undefined || v === '' || (Array.isArray(v) && v.length === 0);
 const sameContent = (a, b) =>
   JSON.stringify(emptyish(a) ? null : a) === JSON.stringify(emptyish(b) ? null : b);
@@ -196,6 +196,7 @@ router.get('/themes', async (req, res) => {
 router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
   const weekStart = String(req.params.weekStart || '');
   const title = String(req.body?.title || '').trim().slice(0, 200);
+  const includeValidated = req.body?.includeValidated === true;
 
   if (!isWeekStart(weekStart)) {
     return res.status(400).json({ success: false, error: 'Date de semaine invalide (un lundi au format AAAA-MM-JJ).' });
@@ -215,36 +216,51 @@ router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
     if (prev && !titleChanged) {
       return res.json({
         success: true,
-        generation: { queued: false, reset: false, started: weekStarted(weekStart), weekStart },
+        generation: { queued: false, reset: 0, started: weekStarted(weekStart), weekStart },
       });
     }
 
-    const resetCount = await resetGeneratedWeek(req.db, req.ownerId, weekStart);
+    // Seuls les jours non écoulés sont concernés
+    const from = activeFrom(weekStart);
+    const to = endOfWeek(weekStart);
+    const weekOpen = from <= to;
 
+    // Le thème est enregistré d'abord : si la suite échoue, le thème reste juste
     const now = new Date().toISOString();
+    const row = {
+      owner_id: req.ownerId,
+      user_id: req.user.id,
+      week_start: weekStart,
+      week: isoWeekNumber(weekStart),
+      title,
+      ai_generated: false,
+    };
+    if (weekOpen) Object.assign(row, { gen_requested_at: now, gen_done_at: null });
+
     const { data, error } = await req.db
       .from('weeks_themes')
-      .upsert([{
-        owner_id: req.ownerId,
-        user_id: req.user.id,
-        week_start: weekStart,
-        week: isoWeekNumber(weekStart),
-        title,
-        ai_generated: false,
-        gen_requested_at: now,
-        gen_done_at: null,
-      }], { onConflict: 'owner_id,week_start' })
+      .upsert([row], { onConflict: 'owner_id,week_start' })
       .select()
       .single();
     if (error) return res.status(500).json({ success: false, error: error.message });
+
+    let reset = { reset: 0, skippedValidated: 0 };
+    let clearedDailyThemes = 0;
+    if (weekOpen) {
+      reset = await resetGeneratedPostsDetailed(req.db, req.ownerId, { from, to, includeValidated });
+      clearedDailyThemes = await clearAgentDailyThemes(req.db, req.ownerId, from, to);
+    }
 
     res.json({
       success: true,
       updatedWeek: data,
       generation: {
-        queued: true,
-        reset: true,
-        resetCount,
+        queued: weekOpen,
+        reset: reset.reset,
+        skippedValidated: reset.skippedValidated,
+        clearedDailyThemes,
+        from: weekOpen ? from : null,
+        to: weekOpen ? to : null,
         started: weekStarted(weekStart),
         weekStart,
       },
@@ -291,6 +307,12 @@ router.get('/daily-themes/:date', async (req, res) => {
 router.put('/daily-themes/:date', THEME_EDITORS, async (req, res) => {
   const date = String(req.params.date || '');
   if (!isValidIsoDate(date)) return res.status(400).json({ success: false, error: 'Date invalide.' });
+  if (date < parisToday()) {
+    return res.status(409).json({
+      success: false,
+      error: 'Ce jour est écoulé : son contenu ne peut plus être modifié.',
+    });
+  }
 
   const title = String(req.body?.title || '').trim().slice(0, 200);
   const includeValidated = req.body?.includeValidated === true;
@@ -317,21 +339,57 @@ router.put('/daily-themes/:date', THEME_EDITORS, async (req, res) => {
       if (error) return res.status(500).json({ success: false, error: error.message });
     }
 
-    const skippedValidated = includeValidated ? 0 : await countValidatedOnDay(req, date);
-    const reset = await resetGeneratedPosts(req.db, req.ownerId, {
+    // Seul ce jour est remis à neuf
+    const reset = await resetGeneratedPostsDetailed(req.db, req.ownerId, {
       from: date,
       to: date,
       includeValidated,
     });
+    await requestWeekRegeneration(req.db, req.ownerId, startOfWeek(date));
 
     res.json({
       success: true,
       date,
       dailyTheme: title || null,
-      reset,
-      skippedValidated,
+      reset: reset.reset,
+      skippedValidated: reset.skippedValidated,
       weekStart: startOfWeek(date),
     });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Aperçu avant confirmation. Un seul des deux paramètres : weekStart (semaine) ou date (un jour).
+router.get('/regeneration-preview', async (req, res) => {
+  const weekStart = String(req.query.weekStart || '');
+  const date = String(req.query.date || '');
+  const today = parisToday();
+
+  let from;
+  let to;
+  if (weekStart) {
+    if (!isWeekStart(weekStart)) {
+      return res.status(400).json({ success: false, error: 'Semaine invalide.' });
+    }
+    from = activeFrom(weekStart);
+    to = endOfWeek(weekStart);
+  } else if (date) {
+    if (!isValidIsoDate(date)) return res.status(400).json({ success: false, error: 'Date invalide.' });
+    from = date;
+    to = date;
+  } else {
+    return res.status(400).json({ success: false, error: 'weekStart ou date requis.' });
+  }
+
+  const empty = { total: 0, validated: 0, scheduled: 0, published: 0, manualEdited: 0 };
+  if (from > to || from < today) {
+    return res.json({ success: true, from: null, to: null, counts: empty });
+  }
+
+  try {
+    const counts = await previewReset(req.db, req.ownerId, { from, to });
+    res.json({ success: true, from, to, counts });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -342,9 +400,10 @@ router.get('/posts', async (req, res) => {
   if (range.error) return res.status(400).json({ success: false, error: range.error });
 
   try {
-    // Seuls les rôles qui peuvent écrire déclenchent la création des créneaux manquants
+    // Seuls les rôles qui peuvent écrire déclenchent la création des créneaux manquants.
+    // Les jours écoulés ne sont jamais réconciliés.
     if (CONTENT_EDITORS.includes(req.userRole)) {
-      await ensureRange(req.db, req.ownerId, range.from, range.to);
+      await ensureRange(req.db, req.ownerId, activeFrom(range.from), range.to);
     }
 
     const { data, error } = await req.db
