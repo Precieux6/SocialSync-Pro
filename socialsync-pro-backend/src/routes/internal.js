@@ -9,7 +9,8 @@ import { publishInstagram } from '../services/publishers/instagram.js';
 import { publishFacebook } from '../services/publishers/facebook.js';
 import { publishYouTube } from '../services/publishers/youtube.js';
 import { publishTikTok } from '../services/publishers/tiktok.js';
-import { parisToday } from '../services/calendarBlocks.js';
+import { addDays, parisToday, startOfWeek } from '../services/calendarBlocks.js';
+import { GEN_OPENS_DAYS_BEFORE } from '../services/generationWindow.js';
 import {
   MIN_STEP_START_MS,
   runContentAutomation,
@@ -625,8 +626,36 @@ async function scriptsJob(req, res) {
   }
 }
 
+// Ouvre automatiquement la rédaction des semaines dont la fenêtre est ouverte et qui n'ont jamais été demandées.
+// Une semaine déjà demandée (gen_requested_at renseigné) n'est jamais rouverte ici.
+async function openDueWeeks(admin) {
+  const today = parisToday();
+  const { data, error } = await admin
+    .from('weeks_themes')
+    .select('owner_id, week_start')
+    .is('gen_requested_at', null)
+    .not('title', 'is', null)
+    .neq('title', '')
+    .gte('week_start', startOfWeek(today))
+    .lte('week_start', addDays(today, GEN_OPENS_DAYS_BEFORE))
+    .limit(200);
+  if (error) throw new Error(`ouverture des semaines : ${error.message}`);
+
+  const now = new Date().toISOString();
+  for (const r of data || []) {
+    const { error: uErr } = await admin
+      .from('weeks_themes')
+      .update({ gen_requested_at: now, gen_done_at: null })
+      .eq('owner_id', r.owner_id)
+      .eq('week_start', r.week_start)
+      .is('gen_requested_at', null);
+    if (uErr) console.error('ouverture de la semaine', r.week_start, uErr.message);
+  }
+  return (data || []).length;
+}
+
 // GET|POST /api/internal/week-jobs : poursuit la rédaction des demandes ouvertes (gen_requested_at).
-// Une demande arrêtée ou close par le contrôle automatique renvoie done et n'est plus reprise.
+// Ouvre d'abord les semaines arrivées dans leur fenêtre, puis traite la file.
 async function weekJobs(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
 
@@ -634,6 +663,8 @@ async function weekJobs(req, res) {
     const admin = getSupabaseAdmin();
     const t0 = Date.now();
     const remaining = () => WEEK_BUDGET_MS - (Date.now() - t0);
+
+    const opened = await openDueWeeks(admin);
 
     const { data: rows, error } = await admin
       .from('weeks_themes')
@@ -646,7 +677,7 @@ async function weekJobs(req, res) {
     const pending = (rows || []).filter(
       (r) => !r.gen_done_at || new Date(r.gen_done_at) < new Date(r.gen_requested_at)
     );
-    const summary = { pending: pending.length, steps: 0, weeksDone: 0, halted: 0, errors: 0, details: [] };
+    const summary = { opened, pending: pending.length, steps: 0, weeksDone: 0, halted: 0, errors: 0, details: [] };
     const configs = new Map();
 
     for (const job of pending) {
@@ -687,7 +718,7 @@ async function weekJobs(req, res) {
             done = true;
             if (r.halted) summary.halted += 1;
           } else if (r.skipped) {
-            break; // budget insuffisant : on reprend à la prochaine exécution
+            break; // budget insuffisant ou attente de l'IA : reprise au prochain passage
           }
         }
 
