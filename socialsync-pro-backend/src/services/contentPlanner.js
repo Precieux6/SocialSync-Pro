@@ -1,6 +1,7 @@
 // socialsync-pro-backend/src/services/contentPlanner.js
 import Anthropic from '@anthropic-ai/sdk';
 import {
+  activeFrom,
   addDays,
   dayIndexOf,
   ensureRange,
@@ -465,6 +466,9 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
   const startedAt = Date.now();
   const formats = kind === 'heavy' ? HEAVY_FORMATS : LIGHT_FORMATS;
 
+  // Seuls les jours non écoulés sont rédigés
+  const from = activeFrom(weekStart);
+
   const { data: rows, error } = await db
     .from('editorial_posts')
     .select('id, post_date, format, platform, publish_time, brief, caption, first_comment, image_prompt, thumbnail_prompt, script, ai_generated_at, status, manual_edited_at')
@@ -472,7 +476,7 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
     .eq('is_adhoc', false)
     .eq('platform', MODEL_PLATFORM)
     .in('format', formats)
-    .gte('post_date', weekStart)
+    .gte('post_date', from)
     .lte('post_date', addDays(weekStart, 6))
     .order('post_date', { ascending: true })
     .order('publish_time', { ascending: true });
@@ -739,6 +743,9 @@ async function dueJobs(db, ownerId, today) {
 
   const jobs = new Map();
   for (const p of data || []) {
+    // Un jour écoulé n'est jamais rédigé
+    if (p.post_date < today) continue;
+
     const weekStart = startOfWeek(p.post_date);
     const dueOn = addDays(weekStart, -leadFor(p.format));
     if (dueOn > today) continue;
@@ -769,7 +776,7 @@ async function nextWeekJob(db, ownerId, weekStart) {
     .eq('is_adhoc', false)
     .eq('platform', MODEL_PLATFORM)
     .neq('status', 'publie')
-    .gte('post_date', weekStart)
+    .gte('post_date', activeFrom(weekStart))
     .lte('post_date', addDays(weekStart, 6))
     .order('post_date', { ascending: true });
   if (error) throw new Error(`lecture de la semaine : ${error.message}`);
@@ -789,7 +796,7 @@ async function nextWeekJob(db, ownerId, weekStart) {
 }
 
 export async function runWeekStep({ db, ownerId, apiKey, reference, weekStart, budgetMs = STEP_BUDGET_MS }) {
-  await ensureRange(db, ownerId, weekStart, addDays(weekStart, 6));
+  await ensureRange(db, ownerId, activeFrom(weekStart), addDays(weekStart, 6));
 
   const next = await nextWeekJob(db, ownerId, weekStart);
   if (!next) return { weekStart, done: true, requested: 0, generated: 0, current: [], durationMs: 0 };
@@ -855,7 +862,8 @@ export async function runContentAutomation({
   for (const [yy, mm] of months) {
     try {
       const { from, to } = monthRange(yy, mm);
-      await ensureRange(db, ownerId, from, to);
+      // Les jours écoulés ne sont jamais réconciliés
+      await ensureRange(db, ownerId, activeFrom(from), to);
     } catch (err) {
       report.errors.push(`mois ${yy}-${mm + 1} : ${err.message}`);
     }
