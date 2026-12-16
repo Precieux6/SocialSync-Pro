@@ -227,6 +227,7 @@ export const api = {
       request('/profile/password', { method: 'PUT', body: { currentPassword, newPassword } }),
     saveClaudeKey: (apiKey) => request('/profile/claude-key', { method: 'PUT', body: { apiKey } }),
     deleteClaudeKey: () => request('/profile/claude-key', { method: 'DELETE' }),
+    cutAi: () => request('/profile/cut-ai', { method: 'POST' }),
     saveReferenceCalendar: (content) =>
       request('/profile/reference-calendar', { method: 'PUT', body: { content } }),
     uploadReferenceCalendar: (file) => {
@@ -284,6 +285,9 @@ export const api = {
     themes: () => request('/calendar/themes'),
     updateTheme: (weekStart, title) =>
       request(`/calendar/themes/${weekStart}`, { method: 'PUT', body: { title } }),
+    // Ouvre la demande de rédaction d'une semaine (bouton « Rédiger ») : crée le suivi côté serveur
+    requestWeek: (weekStart) =>
+      request(`/calendar/themes/${weekStart}/request`, { method: 'POST' }),
     // Suivi de la rédaction d'une semaine (pourcentage, étape, attente, ouverture, journal)
     progress: (weekStart) => request(`/calendar/themes/${weekStart}/progress`),
     stopWeek: (weekStart) => request(`/calendar/themes/${weekStart}/stop`, { method: 'POST' }),
@@ -338,9 +342,11 @@ export const api = {
   },
 
   ai: {
-    // Légende écrite à partir du script (ou du brief) de la publication, avec contrôles
+    // Légende écrite à partir du script (ou du brief), contrôlée. Renvoie { ok, caption, reason, journal }
     captionForPost: (id) =>
       request(`/ai/posts/${encodeURIComponent(id)}/caption`, { method: 'POST' }),
+    // Journal de la dernière rédaction de légende (lu en direct pendant la rédaction)
+    postJournal: (id) => request(`/ai/posts/${encodeURIComponent(id)}/journal`),
     prompt: (theme, platform) =>
       request('/ai/generate-prompt', { method: 'POST', body: { theme, platform } }),
     generateNow: () => request('/ai/generate-now', { method: 'POST' }),
