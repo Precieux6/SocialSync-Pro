@@ -1,14 +1,9 @@
 // socialsync-pro-backend/src/services/regeneration.js
 // Remise à zéro du contenu généré par l'IA, avant une nouvelle rédaction.
-// Ne touche jamais : publications publiées ou programmées, hors plan,
-// saisies humaines (manual_edited_at), lignes qui n'ont jamais été rédigées par l'IA
-// et, sauf demande explicite, contenus validés.
+// Ne touche jamais : publications publiées ou programmées, hors plan, saisies humaines
+// (manual_edited_at), et, sauf demande explicite, contenus validés ainsi que leurs déclinaisons.
 import { endOfWeek } from './calendarBlocks.js';
 
-// Réseau principal : seul il porte le contenu rédigé par l'IA
-const MODEL_PLATFORM = 'instagram';
-
-// Champs rédigés par l'IA, remis à zéro. Le brief et le média restent intacts.
 const AI_FIELDS_RESET = {
   caption: '',
   first_comment: '',
@@ -22,18 +17,27 @@ const AI_FIELDS_RESET = {
   reviewed_at: null,
 };
 
+const CHUNK = 200;
+
+// Lignes éligibles : générées par l'IA, encore en brouillon, non modifiées à la main.
+// Les publications programmées, en cours ou publiées n'apparaissent jamais ici.
+function eligibleQuery(db, ownerId) {
+  return db
+    .from('editorial_posts')
+    .select('id, post_date, platform, status, reviewed_at, source_post_id')
+    .eq('owner_id', ownerId)
+    .eq('is_adhoc', false)
+    .eq('status', 'brouillon')
+    .not('ai_generated_at', 'is', null)
+    .is('manual_edited_at', null);
+}
+
 /**
- * Remet à zéro le contenu IA de publications.
- * @param {object} db               client Supabase (req.db ou admin)
- * @param {string} ownerId          espace concerné
- * @param {object} options
- * @param {string} [options.from]   premier jour de la plage (AAAA-MM-JJ), requis sans postId
- * @param {string} [options.to]     dernier jour de la plage (AAAA-MM-JJ), requis sans postId
- * @param {string} [options.postId] restreint la remise à zéro à une seule publication
- * @param {boolean} [options.includeValidated=false] inclut les contenus déjà validés
- * @returns {Promise<number>} nombre de publications remises à zéro
+ * Remet à zéro le contenu IA sur la plage (toutes plateformes).
+ * Un contenu validé est conservé, sauf includeValidated. Ses déclinaisons le sont aussi.
+ * Retourne { reset, skippedValidated }.
  */
-export async function resetGeneratedPosts(
+export async function resetGeneratedPostsDetailed(
   db,
   ownerId,
   { from, to, postId = null, includeValidated = false } = {}
@@ -42,32 +46,47 @@ export async function resetGeneratedPosts(
     throw new Error('Plage de dates requise pour la remise à zéro.');
   }
 
-  let q = db
-    .from('editorial_posts')
-    .update({ ...AI_FIELDS_RESET, updated_at: new Date().toISOString() })
-    .eq('owner_id', ownerId)
-    .eq('is_adhoc', false)
-    .eq('platform', MODEL_PLATFORM)
-    .eq('status', 'brouillon')
-    // Une ligne jamais rédigée par l'IA n'a rien à remettre à zéro : on protège les saisies
-    .not('ai_generated_at', 'is', null)
-    .is('manual_edited_at', null);
+  let q = eligibleQuery(db, ownerId);
+  q = postId ? q.eq('id', postId) : q.gte('post_date', from).lte('post_date', to);
+  const { data, error } = await q;
+  if (error) throw new Error(`remise à zéro (lecture) : ${error.message}`);
 
-  if (!includeValidated) q = q.is('reviewed_at', null);
+  const rows = data || [];
+  const validated = rows.filter((r) => r.reviewed_at);
+  const kept = new Set();
 
-  q = postId
-    ? q.eq('id', postId)
-    : q.gte('post_date', from).lte('post_date', to);
+  if (!includeValidated) {
+    for (const r of validated) kept.add(r.id);
+    for (const r of rows) {
+      if (r.source_post_id && kept.has(r.source_post_id)) kept.add(r.id);
+    }
+  }
 
-  const { data, error } = await q.select('id');
-  if (error) throw new Error(`remise à zéro : ${error.message}`);
-  return data?.length ?? 0;
+  const targets = rows.filter((r) => !kept.has(r.id)).map((r) => r.id);
+  let reset = 0;
+
+  for (let i = 0; i < targets.length; i += CHUNK) {
+    const { data: done, error: uErr } = await db
+      .from('editorial_posts')
+      .update({ ...AI_FIELDS_RESET, updated_at: new Date().toISOString() })
+      .eq('owner_id', ownerId)
+      .in('id', targets.slice(i, i + CHUNK))
+      .select('id');
+    if (uErr) throw new Error(`remise à zéro : ${uErr.message}`);
+    reset += done?.length ?? 0;
+  }
+
+  return {
+    reset,
+    skippedValidated: includeValidated ? 0 : validated.length,
+  };
 }
 
-/**
- * Remet à zéro toute une semaine (lundi au dimanche).
- * Les contenus validés sont protégés par défaut.
- */
+export async function resetGeneratedPosts(db, ownerId, options) {
+  const r = await resetGeneratedPostsDetailed(db, ownerId, options);
+  return r.reset;
+}
+
 export function resetGeneratedWeek(db, ownerId, weekStart, { includeValidated = false } = {}) {
   return resetGeneratedPosts(db, ownerId, {
     from: weekStart,
@@ -76,10 +95,46 @@ export function resetGeneratedWeek(db, ownerId, weekStart, { includeValidated = 
   });
 }
 
-/**
- * Remet à zéro une seule publication. Le brief modifié par l'utilisateur est conservé.
- * Les contenus validés sont inclus : le changement de brief a été confirmé côté interface.
- */
+// Une seule publication : le brief modifié est conservé, le contenu validé est remplacé
+// (le changement a été confirmé dans l'interface).
 export function resetGeneratedPost(db, ownerId, postId) {
   return resetGeneratedPosts(db, ownerId, { postId, includeValidated: true });
+}
+
+// Thématiques du jour générées par l'agent sur la plage. Celles saisies à la main sont conservées.
+export async function clearAgentDailyThemes(db, ownerId, from, to) {
+  const { data, error } = await db
+    .from('daily_themes')
+    .delete()
+    .eq('owner_id', ownerId)
+    .eq('source', 'agent')
+    .gte('post_date', from)
+    .lte('post_date', to)
+    .select('post_date');
+  if (error) throw new Error(`thématiques du jour : ${error.message}`);
+  return data?.length ?? 0;
+}
+
+// Aperçu avant confirmation : combien de contenus seraient remplacés, et ce qui est protégé.
+export async function previewReset(db, ownerId, { from, to }) {
+  const { data, error } = await db
+    .from('editorial_posts')
+    .select('status, reviewed_at, manual_edited_at, ai_generated_at')
+    .eq('owner_id', ownerId)
+    .eq('is_adhoc', false)
+    .gte('post_date', from)
+    .lte('post_date', to);
+  if (error) throw new Error(`aperçu : ${error.message}`);
+
+  const rows = data || [];
+  const regenerable = rows.filter(
+    (r) => r.status === 'brouillon' && r.ai_generated_at && !r.manual_edited_at
+  );
+  return {
+    total: regenerable.length,
+    validated: regenerable.filter((r) => r.reviewed_at).length,
+    scheduled: rows.filter((r) => r.status === 'programme').length,
+    published: rows.filter((r) => r.status === 'publie').length,
+    manualEdited: rows.filter((r) => r.manual_edited_at).length,
+  };
 }
