@@ -331,6 +331,8 @@ export default function PostEditor({
   const isVerticalVideo = post.format === 'Vidéo courte';
   const isCarrousel = post.format === 'Carrousel';
   const needsReview = Boolean(post.ai_generated_at && !post.reviewed_at);
+  // Un short est rédigé à la production de la vidéo longue : son contenu n'est pas régénéré ici
+  const isShort = Boolean(post.is_short);
 
   // Arrêt du suivi si l'éditeur se ferme ou si la publication change
   useEffect(() => () => {
@@ -735,17 +737,12 @@ export default function PostEditor({
     }, PUBLISH_POLL_MS);
   };
 
+  // Thématique du jour : enregistrée, puis remise à neuf automatique (sans confirmation) des contenus
+  // dont le sujet change, y compris validés. La rédaction est ensuite suivie par le panneau de progression.
   const regenerateDay = () =>
     withBusy(async () => {
       const title = dayDraft.trim();
-      let r = await api.calendar.saveDailyTheme(post.post_date, title, false);
-
-      if (r.skippedValidated > 0) {
-        const ok = window.confirm(
-          `${r.skippedValidated} publication(s) validée(s) ce jour-là seront aussi réécrites. Continuer ?`
-        );
-        if (ok) r = await api.calendar.saveDailyTheme(post.post_date, title, true);
-      }
+      const r = await api.calendar.saveDailyTheme(post.post_date, title, true);
 
       const weekStart = mondayOf(post.post_date);
       let produced = 0;
@@ -753,6 +750,7 @@ export default function PostEditor({
         const g = await api.ai.generateWeek(weekStart);
         if (g.done) break;
         produced += g.generated || 0;
+        if (g.failed > 0) break;
       }
 
       setDayInfo((d) => ({ ...d, title: title || null, source: title ? 'humaine' : null }));
@@ -761,7 +759,7 @@ export default function PostEditor({
 
       notify(produced
         ? `Thématique enregistrée. ${produced} élément(s) rédigé(s).`
-        : 'Thématique enregistrée. Aucun contenu à réécrire (publications modifiées à la main ou déjà programmées).');
+        : `Thématique enregistrée (${r.reset ?? 0} contenu(s) remis à neuf). Aucun contenu à rédiger pour l'instant.`);
     });
 
   const onSave = () =>
@@ -851,7 +849,7 @@ export default function PostEditor({
       <div className="flex flex-col md:flex-row md:items-start justify-between gap-4 border-b border-[#E2D5C3] pb-4">
         <div>
           <span className="text-xs font-bold text-gold-700 uppercase tracking-widest">
-            Configuration · {post.format}{post.is_adhoc ? ' (hors plan)' : ''}
+            Configuration · {post.format}{post.is_adhoc ? ' (hors plan)' : ''}{isShort ? ' (short)' : ''}
           </span>
           <h3 className="font-serif font-bold text-xl text-stone-900 mt-1">
             {post.format} · {post.post_date}
@@ -933,7 +931,8 @@ export default function PostEditor({
         />
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <p className="text-[10px] text-stone-500">
-            Laissez vide pour reprendre le thème de la semaine. Les contenus modifiés à la main ne sont pas réécrits.
+            Laissez vide pour reprendre le thème de la semaine. Les contenus dont le sujet change sont réécrits automatiquement.
+            Les shorts ne sont jamais modifiés.
           </p>
           {canEditDay && (
             <button
@@ -978,14 +977,19 @@ export default function PostEditor({
 
       {/* Brief */}
       <section className="space-y-2">
-        <label className="block text-xs font-bold uppercase tracking-wider text-stone-600">Brief éditorial</label>
+        <div className="flex items-center justify-between gap-2">
+          <label className="block text-xs font-bold uppercase tracking-wider text-stone-600">Brief éditorial</label>
+          {post.brief_manual_at && (
+            <span className="text-[10px] text-stone-500">Saisi à la main : conservé lors des régénérations</span>
+          )}
+        </div>
         <textarea
           rows={3}
           value={form.brief}
           disabled={readOnly}
           maxLength={5000}
           onChange={(e) => set('brief', e.target.value)}
-          placeholder="Intention du post, angle, points clés à aborder."
+          placeholder="Intention du post, angle, points clés à aborder. Laissé vide, il est rédigé par l'IA d'après le sujet."
           className={inputClass}
         />
       </section>
