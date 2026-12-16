@@ -385,6 +385,33 @@ router.delete('/claude-key', requireOwner, async (req, res) => {
   res.json({ success: true });
 });
 
+// POST /api/profile/cut-ai : coupe la clé, désactive la rédaction automatique et clôt les demandes en cours.
+// Réservé au propriétaire. Effet immédiat : aucun appel IA ne peut plus partir pour cet espace.
+router.post('/cut-ai', requireOwner, async (req, res) => {
+  const admin = getSupabaseAdmin();
+  const now = new Date().toISOString();
+  try {
+    const { error } = await admin
+      .from('owner_settings')
+      .update({ claude_key_encrypted: null, auto_generate: false, updated_at: now })
+      .eq('owner_id', req.ownerId);
+    if (error) return serverError(res, 'profile/cut-ai', error);
+
+    // Clôture les demandes ouvertes : week-jobs ne les reprendra plus
+    const { error: wErr } = await admin
+      .from('weeks_themes')
+      .update({ gen_done_at: now, gen_cancel_requested_at: now })
+      .eq('owner_id', req.ownerId)
+      .not('gen_requested_at', 'is', null)
+      .is('gen_done_at', null);
+    if (wErr) return serverError(res, 'profile/cut-ai weeks', wErr);
+
+    res.json({ success: true, message: 'Clé Claude coupée. Plus aucun appel ne sera lancé.' });
+  } catch (err) {
+    serverError(res, 'profile/cut-ai (global)', err);
+  }
+});
+
 // Rédaction automatique de l'espace : propriétaire, éditeur et community manager.
 router.put('/auto-generate', requireRole(...AUTOMATION_ROLES), async (req, res) => {
   const enabled = req.body?.enabled === true;
