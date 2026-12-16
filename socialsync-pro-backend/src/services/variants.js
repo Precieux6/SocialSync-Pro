@@ -10,9 +10,11 @@ import {
   NETWORK_TIME_SHIFT_MIN,
   shiftTime,
 } from '../config/platforms.js';
+import { isStale, isWritable, loadSubjectResolver } from './subjects.js';
+import { track } from './weekProgress.js';
 
 const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
-const BATCH_MAX = 8;              // déclinaisons adaptées par appel
+const BATCH_MAX = 8;
 const MAX_ATTEMPTS = 2;
 const MIN_CALL_MS = 40_000;
 const MIN_REQUEST_MS = 30_000;
@@ -33,9 +35,9 @@ const VIDEO_FORMATS = ['Vidéo courte', 'Vidéo long format', 'Séance YouTube',
 const SCRIPT_FORMATS = ['Vidéo long format', 'Séance YouTube', 'Live'];
 
 const SOURCE_COLUMNS =
-  'id, post_date, format, publish_time, brief, caption, first_comment, tags, image_prompt, thumbnail_prompt, script, slides, media_urls, video_url, status, ai_generated_at';
+  'id, post_date, format, publish_time, brief, caption, first_comment, tags, image_prompt, thumbnail_prompt, script, slides, media_urls, video_url, status, ai_generated_at, ai_subject';
 const MIRROR_COLUMNS =
-  'id, post_date, format, platform, publish_time, brief, caption, first_comment, tags, image_prompt, thumbnail_prompt, script, slides, media_urls, video_url, status, source_post_id, ai_generated_at, reviewed_at, manual_edited_at, gen_error';
+  'id, post_date, format, platform, publish_time, brief, caption, first_comment, tags, image_prompt, thumbnail_prompt, script, slides, media_urls, video_url, status, source_post_id, ai_generated_at, ai_subject, reviewed_at, manual_edited_at, gen_error, is_adhoc';
 
 const VARIANT_SYSTEM = `
 Vous adaptez des publications déjà rédigées pour d'autres réseaux sociaux. Le sujet, le message et les faits restent ceux de la publication source. Seuls le langage, la longueur, la structure et le format changent selon le réseau.
@@ -119,22 +121,6 @@ async function loadCallToActions(db, ownerId) {
     .filter((c) => c.texte);
 }
 
-// Thèmes de la plage : sujet d'un jour = thématique du jour, sinon thème de la semaine
-async function loadSubjects(db, ownerId, from, to) {
-  const [weeksRes, daysRes] = await Promise.all([
-    db.from('weeks_themes').select('week_start, title').eq('owner_id', ownerId)
-      .gte('week_start', startOfWeek(from)).lte('week_start', startOfWeek(to)),
-    db.from('daily_themes').select('post_date, title').eq('owner_id', ownerId)
-      .gte('post_date', from).lte('post_date', to),
-  ]);
-  if (weeksRes.error) throw new Error(weeksRes.error.message);
-  if (daysRes.error) throw new Error(daysRes.error.message);
-
-  const weekTitle = new Map((weeksRes.data || []).map((w) => [w.week_start, w.title?.trim() || null]));
-  const dayTitle = new Map((daysRes.data || []).map((d) => [d.post_date, d.title?.trim() || null]));
-  return (date) => dayTitle.get(date) || weekTitle.get(startOfWeek(date)) || null;
-}
-
 async function loadMirrors(db, ownerId, from, to) {
   const { data, error } = await db
     .from('editorial_posts')
@@ -160,24 +146,25 @@ async function loadSources(db, ownerId, ids) {
   return new Map((data || []).map((s) => [s.id, s]));
 }
 
-// Une déclinaison est à rédiger si sa source est rédigée et qu'elle est encore vide, non modifiée à la main
-const isPending = (m, sources) => {
+// Une déclinaison est à rédiger si sa source est rédigée pour le sujet actuel,
+// et si la déclinaison elle-même est vide, périmée, ou jamais rédigée.
+const isPending = (m, sources, subjectOf) => {
   const src = sources.get(m.source_post_id);
-  return Boolean(src?.ai_generated_at)
-    && !m.ai_generated_at
-    && !String(m.caption || '').trim()
-    && !m.manual_edited_at
-    && m.status === 'brouillon';
+  return Boolean(src)
+    && Boolean(src.ai_generated_at)
+    && !isStale(src, subjectOf(src.post_date))
+    && isWritable(m, subjectOf(m.post_date));
 };
 
-// Une déclinaison déjà travaillée (texte, validation, modification) n'est jamais supprimée
+// Une déclinaison déjà travaillée n'est jamais supprimée
 const isProtected = (m) =>
   Boolean(String(m.caption || '').trim()) || Boolean(m.reviewed_at) || Boolean(m.manual_edited_at) || m.status !== 'brouillon';
 
 async function pendingFor(db, ownerId, from, to) {
   const mirrors = await loadMirrors(db, ownerId, from, to);
   const sources = await loadSources(db, ownerId, [...new Set(mirrors.map((m) => m.source_post_id))]);
-  return { mirrors, sources, pending: mirrors.filter((m) => isPending(m, sources)) };
+  const subjectOf = await loadSubjectResolver(db, ownerId, from, to);
+  return { mirrors, sources, subjectOf, pending: mirrors.filter((m) => isPending(m, sources, subjectOf)) };
 }
 
 // Nombre de déclinaisons à rédiger dans la semaine (jours non écoulés uniquement)
@@ -210,8 +197,13 @@ async function reconcile(db, ownerId, mirrors, sources) {
     if (String(m.publish_time || '').slice(0, 5) !== wantedTime) patch.publish_time = wantedTime;
     if (!m.video_url && src.video_url) patch.video_url = src.video_url;
     if (!(m.media_urls?.length) && src.media_urls?.length) patch.media_urls = src.media_urls;
-    if (!String(m.script || '').trim() && src.script && SCRIPT_FORMATS.includes(src.format)) {
-      patch.script = src.script;
+    // Script long : copie de la source, y compris lorsque la source a été remise à neuf
+    if (
+      SCRIPT_FORMATS.includes(src.format)
+      && !m.reviewed_at
+      && String(m.script || '') !== String(src.script || '')
+    ) {
+      patch.script = src.script || '';
     }
 
     if (Object.keys(patch).length) {
@@ -250,7 +242,7 @@ async function markFailed(db, ownerId, ids, message) {
 }
 
 // Un appel à Claude pour un lot de déclinaisons. Une réponse incomplète déclenche une nouvelle tentative.
-async function callVariants({ apiKey, reference, items, ctas, deadline }) {
+async function callVariants({ apiKey, reference, items, ctas, deadline, usage }) {
   const anthropic = new Anthropic({ apiKey, maxRetries: 1 });
   const system = [{ type: 'text', text: VARIANT_SYSTEM }];
   if (reference) {
@@ -269,6 +261,7 @@ async function callVariants({ apiKey, reference, items, ctas, deadline }) {
       system,
       messages: [{ role: 'user', content: userContent }],
     }, { timeout: Math.max(MIN_REQUEST_MS, deadline - Date.now()) });
+    track(usage, response);
 
     if (response.stop_reason !== 'end_turn') {
       lastError = new Error(`réponse non terminée (stop_reason=${response.stop_reason})`);
@@ -287,24 +280,26 @@ async function callVariants({ apiKey, reference, items, ctas, deadline }) {
 }
 
 // Une étape de déclinaison pour la semaine commençant le lundi weekStart.
-// Seuls les jours non écoulés sont traités. Retourne { requested, generated, failed, current, durationMs }.
-export async function runVariantStep({ db, ownerId, apiKey, reference, weekStart, budgetMs }) {
+// Seuls les jours non écoulés sont traités.
+// Retourne { requested, generated, failed, current, durationMs, written } ;
+// written sert au contrôle automatique dans le suivi de la semaine.
+export async function runVariantStep({ db, ownerId, apiKey, reference, weekStart, budgetMs, usage }) {
   const startedAt = Date.now();
   const from = activeFrom(weekStart);
   const to = endOfWeek(weekStart);
-  const empty = { weekStart, requested: 0, generated: 0, failed: 0, current: [], durationMs: 0 };
+  const empty = { weekStart, requested: 0, generated: 0, failed: 0, current: [], durationMs: 0, written: [] };
 
   const mirrors = await loadMirrors(db, ownerId, from, to);
   const sources = await loadSources(db, ownerId, [...new Set(mirrors.map((m) => m.source_post_id))]);
+  const subjectOf = await loadSubjectResolver(db, ownerId, from, to);
   await reconcile(db, ownerId, mirrors, sources);
 
-  const pending = mirrors.filter((m) => isPending(m, sources));
+  const pending = mirrors.filter((m) => isPending(m, sources, subjectOf));
   if (!pending.length) return { ...empty, durationMs: Date.now() - startedAt };
   if (budgetMs < MIN_CALL_MS) return { ...empty, durationMs: Date.now() - startedAt };
 
   const deadline = startedAt + budgetMs;
   const ctas = await loadCallToActions(db, ownerId);
-  const subjectOf = await loadSubjects(db, ownerId, weekStart, to);
 
   const batch = pending.slice(0, BATCH_MAX);
   const items = batch.map((m) => {
@@ -332,7 +327,7 @@ export async function runVariantStep({ db, ownerId, apiKey, reference, weekStart
 
   let posts;
   try {
-    posts = await callVariants({ apiKey, reference, items, ctas, deadline });
+    posts = await callVariants({ apiKey, reference, items, ctas, deadline, usage });
   } catch (err) {
     await markFailed(db, ownerId, batch.map((m) => m.id), err.message);
     throw err;
@@ -341,6 +336,7 @@ export async function runVariantStep({ db, ownerId, apiKey, reference, weekStart
   const byId = new Map(posts.filter((p) => p && typeof p === 'object').map((p) => [String(p.id), p]));
   const now = new Date().toISOString();
   const perPost = Math.round((Date.now() - startedAt) / Math.max(1, batch.length));
+  const written = [];
   let generated = 0;
   const failedIds = [];
 
@@ -357,6 +353,7 @@ export async function runVariantStep({ db, ownerId, apiKey, reference, weekStart
       continue;
     }
 
+    const subject = subjectOf(m.post_date);
     const update = {
       brief: clip(post.brief, 2000) || m.brief || '',
       caption: composed.caption,
@@ -367,6 +364,7 @@ export async function runVariantStep({ db, ownerId, apiKey, reference, weekStart
       slides: (Array.isArray(post.slides) ? post.slides : [])
         .map((s) => clip(s, SLIDE_MAX)).filter(Boolean).slice(0, SLIDES_MAX),
       ai_generated_at: now,
+      ai_subject: subject,
       reviewed_at: null,
       updated_at: now,
       gen_error: null,
@@ -387,6 +385,14 @@ export async function runVariantStep({ db, ownerId, apiKey, reference, weekStart
       failedIds.push([m.id, `enregistrement impossible : ${error.message}`]);
       continue;
     }
+    written.push({
+      id: m.id,
+      date: m.post_date,
+      format: `${m.format} · ${m.platform}`,
+      subject,
+      field: 'caption',
+      text: composed.caption,
+    });
     generated += 1;
   }
 
@@ -405,5 +411,6 @@ export async function runVariantStep({ db, ownerId, apiKey, reference, weekStart
     failed: batch.length - generated,
     current: batch.map((m) => ({ date: m.post_date, format: `${m.format} · ${m.platform}` })),
     durationMs: Date.now() - startedAt,
+    written,
   };
 }
