@@ -3,7 +3,8 @@ socialsync-pro-frontend/
 ├── src/
 │   ├── components/          # Composants modulaires de l'interface
 │   │   ├── calendar/        # Éléments du calendrier éditorial
-│   │   │   ├── AiStatusPanel.jsx        # Progression de la rédaction d'une semaine
+│   │   │   ├── AiProgressPanel.jsx      # Suivi en direct de la rédaction d'une semaine (pourcentage, verdict, arrêt, reprise, coupure de clé)
+│   │   │   ├── AiStatusPanel.jsx        # Progression de la rédaction d'une semaine (état des contenus)
 │   │   │   ├── PostEditor.jsx           # Édition d'une publication
 │   │   │   ├── ShortDeleteButton.jsx    # Suppression d'un short sur tous les réseaux
 │   │   │   └── ShortsPanel.jsx          # Découpe d'une vidéo long format en shorts
@@ -14,6 +15,7 @@ socialsync-pro-frontend/
 │   │   │   ├── ExamplesManager.jsx      # Exemples validés pour la rédaction
 │   │   │   ├── OAuthConnectButtons.jsx  # Connexion Meta, YouTube, TikTok
 │   │   │   ├── Onboarding.jsx           # Parcours de configuration initiale
+│   │   │   ├── OwnershipTransfer.jsx    # Transfert de la propriété d'un espace
 │   │   │   ├── PlatformDisconnect.jsx   # Déconnexion d'une plateforme
 │   │   │   ├── SetupForms.jsx           # Comptes réseaux, clé Claude, calendrier de référence
 │   │   │   └── ShortsPlanForm.jsx       # Horaires et nombre de shorts par semaine
@@ -21,12 +23,16 @@ socialsync-pro-frontend/
 │   │   │   ├── DayConfigPanel.jsx
 │   │   │   ├── SlotEditor.jsx
 │   │   │   └── WeeklyTemplate.jsx
+│   │   ├── Landing.jsx      # Page de présentation publique
 │   │   ├── Login.jsx        # Page d'authentification Supabase
+│   │   ├── IncidentReportButton.jsx # Signalement d'un problème (bouton flottant)
+│   │   ├── ResetPassword.jsx        # Nouveau mot de passe après réinitialisation
+│   │   ├── TermsGate.jsx            # Acceptation des CGU avant accès
 │   │   └── Sidebar.jsx      # Barre latérale de navigation et bouton de déconnexion
 │   ├── constants/
 │   │   └── formats.js       # Formats et champs de référence (aligné avec le backend)
-│   ├── data/
-│   │   └── mockData.js      # Données mockées (génération des 28 jours, scripts, créneaux)
+│   ├── context/
+│   │   └── AuthContext.jsx  # Session, espaces, profils et rôle actif
 │   ├── pages/
 │   │   ├── AdminPages.jsx       # Équipes et APIs réseaux (propriétaire)
 │   │   ├── CalendarPage.jsx     # Calendrier éditorial (semaine et mois)
