@@ -13,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       job:
-        description: 'Tâche à lancer (vide = selon le déclencheur)'
+        description: 'Tâche à lancer (ex. week-jobs). Vide = selon le déclencheur.'
         required: false
         default: ''
 
@@ -60,6 +60,15 @@ jobs:
             echo "Secret manquant : API_BASE_URL ou CRON_SECRET absent."
             exit 1
           fi
+
+          # Seules les tâches connues sont appelables, y compris par déclenchement manuel
+          ALLOWED=" publish-due week-jobs reminders comments-sync strategy-job oauth-refresh stats-job content-job scripts-job storage-janitor "
+          for job in $PATHS; do
+            case "$ALLOWED" in
+              *" $job "*) ;;
+              *) echo "Tâche inconnue refusée : $job"; exit 1 ;;
+            esac
+          done
 
           BASE_URL="${API_BASE_URL%/}"
           RESP=$(mktemp)
@@ -135,34 +144,55 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           }
 
+          # Bilan d'un passage de la rédaction dans le résumé
+          summarize_weeks() {
+            [ -n "${GITHUB_STEP_SUMMARY:-}" ] || return 0
+            {
+              echo "### Rédaction des semaines (passage)"
+              jq -r '
+                "- Semaines en file : \(.pending // 0)",
+                "- Étapes exécutées : \(.steps // 0)",
+                "- Semaines terminées : \(.weeksDone // 0)",
+                "- Demandes arrêtées : \(.halted // 0)",
+                "- Erreurs : \(.errors // 0)"
+              ' "$RESP" 2>/dev/null || echo "- Réponse non lisible"
+            } >> "$GITHUB_STEP_SUMMARY"
+          }
+
           # week-jobs fait une étape par appel. On relance jusqu'à pending = 0.
-          # 12 passages au plus : la file reprend au prochain déclenchement si elle n'est pas vide.
+          # 20 passages au plus. Une attente de l'IA rend la main vite : le passage suivant la reprend,
+          # et le cron de 10 minutes assure la suite si la file n'est pas vide à la fin.
           drain_weeks() {
-            for i in $(seq 1 12); do
+            for i in $(seq 1 20); do
               if ! call week-jobs; then
                 echo "week-jobs en échec"
+                summarize_weeks
                 return 1
               fi
               echo "week-jobs #$i terminé"
               if ! is_ok; then
                 echo "week-jobs : success = false"
+                summarize_weeks
                 return 1
               fi
 
               errors=$(jq -r '.errors // 0' "$RESP" 2>/dev/null || echo 0)
               if [ "$errors" != "0" ]; then
                 echo "Erreurs détectées : arrêt (voir la réponse ci-dessus)."
+                summarize_weeks
                 return 1
               fi
 
               pending=$(jq -r '.pending // 0' "$RESP" 2>/dev/null || echo 0)
               if [ "$pending" = "0" ]; then
                 echo "Toutes les semaines en file sont rédigées."
+                summarize_weeks
                 return 0
               fi
               sleep 2
             done
             echo "Limite de passages atteinte : la suite se fera au prochain déclenchement."
+            summarize_weeks
             return 0
           }
 
