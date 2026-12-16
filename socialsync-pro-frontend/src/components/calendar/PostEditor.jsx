@@ -10,9 +10,11 @@ import {
   BorderStyle,
 } from 'docx';
 import { jsPDF } from 'jspdf';
-import { api, uploadFile, uploadFileWithProgress } from '../../services/api';
+import { api, uploadFile, uploadFileWithProgress, isGenerationNotOpen } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import ShortsPanel from './ShortsPanel';
+import BriefEditor from './BriefEditor';
+import ContentProgressPanel from './ContentProgressPanel';
 
 const PLATFORMS = [
   { id: 'instagram', label: 'Instagram' },
@@ -331,6 +333,8 @@ export default function PostEditor({
   const isVerticalVideo = post.format === 'Vidéo courte';
   const isCarrousel = post.format === 'Carrousel';
   const needsReview = Boolean(post.ai_generated_at && !post.reviewed_at);
+  // La légende part du script s'il existe, sinon du brief : l'un des deux suffit
+  const hasScript = Boolean(form.script.trim() || form.brief.trim());
 
   // Arrêt du suivi si l'éditeur se ferme ou si la publication change
   useEffect(() => () => {
@@ -680,6 +684,24 @@ export default function PostEditor({
     }
   };
 
+  // Après enregistrement du brief : le serveur peut avoir effacé et régénéré les contenus IA.
+  // Les champs rédigés par l'IA sont repris ; les autres saisies (média, vidéo, plateforme) restent.
+  const onBriefSaved = (saved) => {
+    if (!saved) return;
+    onUpdated(saved);
+    setForm((f) => ({
+      ...f,
+      brief: saved.brief || '',
+      caption: saved.caption || '',
+      script: saved.script || '',
+      image_prompt: saved.image_prompt || '',
+      thumbnail_prompt: saved.thumbnail_prompt || '',
+      slides: saved.slides?.length ? saved.slides : [''],
+      tags: saved.tags || [],
+      first_comment: saved.first_comment || '',
+    }));
+  };
+
   // Suivi de la publication immédiate jusqu'à un état final (publié, échec) ou délai dépassé
   const trackPublication = () => {
     if (pollRef.current) clearInterval(pollRef.current);
@@ -748,20 +770,38 @@ export default function PostEditor({
       }
 
       const weekStart = mondayOf(post.post_date);
+
+      // Ouvre la demande de la semaine : sans elle, la rédaction ne démarre pas et aucune progression n'apparaît
+      let opened = true;
+      try {
+        await api.calendar.requestWeek(weekStart);
+      } catch (e) {
+        if (!isGenerationNotOpen(e)) throw e;
+        opened = false;
+      }
+
       let produced = 0;
-      for (let step = 0; step < 120; step++) {
-        const g = await api.ai.generateWeek(weekStart);
-        if (g.done) break;
-        produced += g.generated || 0;
+      if (opened) {
+        for (let step = 0; step < 120; step++) {
+          const g = await api.ai.generateWeek(weekStart);
+          // Arrêt si la semaine est terminée ou si la rédaction ne peut pas avancer (hors fenêtre, budget)
+          if (g.done || g.skipped) break;
+          produced += g.generated || 0;
+          if (g.failed > 0) break;
+        }
       }
 
       setDayInfo((d) => ({ ...d, title: title || null, source: title ? 'humaine' : null }));
       await reloadPost();
       if (onRefresh) await onRefresh();
 
-      notify(produced
-        ? `Thématique enregistrée. ${produced} élément(s) rédigé(s).`
-        : 'Thématique enregistrée. Aucun contenu à réécrire (publications modifiées à la main ou déjà programmées).');
+      if (!opened) {
+        notify('Thématique enregistrée. La rédaction de cette semaine s’ouvrira à sa date d’ouverture.');
+      } else {
+        notify(produced
+          ? `Thématique enregistrée. ${produced} élément(s) rédigé(s).`
+          : 'Thématique enregistrée. Aucun contenu à réécrire (publications modifiées à la main ou déjà programmées).');
+      }
     });
 
   const onSave = () =>
@@ -776,17 +816,6 @@ export default function PostEditor({
       const r = await api.calendar.validate(post.id);
       onUpdated(r.post);
       notify('Contenu validé.');
-    });
-
-  // Légende écrite à partir du script (ou du brief). Le brief et le script sont enregistrés d'abord,
-  // pour que la légende soit rédigée à partir de la version actuelle.
-  const onGenerateCaption = () =>
-    withBusy(async () => {
-      await save();
-      const r = await api.ai.captionForPost(post.id);
-      set('caption', r.caption || '');
-      if (r.post) onUpdated(r.post);
-      notify('Légende générée. Relisez-la puis validez le contenu.');
     });
 
   const onCopyText = async (text, label) => {
@@ -980,19 +1009,13 @@ export default function PostEditor({
         </div>
       )}
 
-      {/* Brief */}
-      <section className="space-y-2">
-        <label className="block text-xs font-bold uppercase tracking-wider text-stone-600">Brief éditorial</label>
-        <textarea
-          rows={3}
-          value={form.brief}
-          disabled={readOnly}
-          maxLength={5000}
-          onChange={(e) => set('brief', e.target.value)}
-          placeholder="Intention du post, angle, points clés à aborder."
-          className={inputClass}
-        />
-      </section>
+      {/* Brief : lecture par défaut, « Modifier » pour changer. Enregistré pour toute l'équipe. */}
+      <BriefEditor
+        post={{ ...post, brief: form.brief }}
+        canEdit={canEditDay && !readOnly}
+        notify={notify}
+        onSaved={onBriefSaved}
+      />
 
       {/* Médias / vidéo */}
       {!isVideo ? (
@@ -1288,28 +1311,18 @@ export default function PostEditor({
         </section>
       )}
 
-      {/* Légende */}
+      {/* Légende : rédigée à partir du script (ou du brief), avec progression et journal */}
       <section className="space-y-2">
         <div className="flex items-center justify-between">
           <label className="block text-xs font-bold uppercase tracking-wider text-stone-600">Légende à publier</label>
-          <div className="flex gap-2">
-            <button
-              onClick={onGenerateCaption}
-              disabled={busy || readOnly}
-              type="button"
-              className="bg-gold-600 hover:bg-gold-700 text-white text-xs font-bold px-3 py-1.5 rounded-xl shadow disabled:opacity-50"
-            >
-              Générer 🤖
-            </button>
-            <button
-              onClick={() => onCopyText(form.caption, 'Légende')}
-              disabled={!form.caption}
-              type="button"
-              className="bg-[#F4EFE6] border border-[#E2D5C3] text-stone-800 text-xs font-bold px-3 py-1.5 rounded-xl hover:bg-[#E8DFC9] disabled:opacity-50"
-            >
-              Copier
-            </button>
-          </div>
+          <button
+            onClick={() => onCopyText(form.caption, 'Légende')}
+            disabled={!form.caption}
+            type="button"
+            className="bg-[#F4EFE6] border border-[#E2D5C3] text-stone-800 text-xs font-bold px-3 py-1.5 rounded-xl hover:bg-[#E8DFC9] disabled:opacity-50"
+          >
+            Copier
+          </button>
         </div>
         <textarea
           rows={5}
@@ -1320,6 +1333,15 @@ export default function PostEditor({
           className={inputClass}
         />
         <span className="text-[10px] text-stone-500">{form.caption.length} / 2200 caractères</span>
+        {!readOnly && (
+          <ContentProgressPanel
+            postId={post.id}
+            hasScript={hasScript}
+            onBeforeRun={save}
+            onDone={(caption) => set('caption', caption)}
+            notify={notify}
+          />
+        )}
       </section>
 
       {/* Prompt image / miniature */}
