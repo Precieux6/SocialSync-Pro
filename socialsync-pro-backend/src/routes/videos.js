@@ -45,7 +45,8 @@ const titleOf = (p) => {
   return firstLine || p.format;
 };
 
-// GET /api/videos/to-film : vidéos à tourner de l'espace actif, lues dans editorial_posts
+// GET /api/videos/to-film : vidéos à tourner de l'espace actif, lues dans editorial_posts.
+// Les shorts sont exclus : ils sont déjà produits à partir de la vidéo longue, sans tournage.
 router.get('/to-film', async (req, res) => {
   try {
     const { data, error } = await req.db
@@ -53,6 +54,7 @@ router.get('/to-film', async (req, res) => {
       .select('id, post_date, format, platform, brief, caption, script, status, video_url, ai_generated_at, reviewed_at')
       .eq('owner_id', req.ownerId)
       .eq('is_adhoc', false)
+      .eq('is_short', false)
       .in('format', VIDEO_FORMATS)
       .neq('status', 'publie')
       .order('post_date', { ascending: true });
