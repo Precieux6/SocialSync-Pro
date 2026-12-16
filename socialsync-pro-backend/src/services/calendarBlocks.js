@@ -2,6 +2,7 @@
 // Calendrier : dates, et réconciliation avec le modèle hebdomadaire.
 // Une publication est identifiée par (propriétaire, date, réseau, format, slot_index).
 // slot_index numérote les publications d'un même format, sur un même réseau, un même jour.
+// Les shorts (is_short) ne font jamais partie du modèle : ils sont exclus de toutes les réconciliations.
 import { loadTemplate } from './weeklyTemplate.js';
 import {
   NETWORK_TIME_SHIFT_MIN,
@@ -17,7 +18,7 @@ const UNIQUE_VIOLATION = '23505';
 const CHUNK = 200;
 const FUTURE_DAYS = 90;
 const SELECT_COLUMNS =
-  'id, owner_id, post_date, format, platform, publish_time, slot_index, source_post_id, status, is_adhoc, reviewed_at, manual_edited_at, video_url, media_urls, caption, ai_generated_at';
+  'id, owner_id, post_date, format, platform, publish_time, slot_index, source_post_id, status, is_adhoc, is_short, reviewed_at, manual_edited_at, video_url, media_urls, caption, ai_generated_at';
 
 export const isValidIsoDate = (s) =>
   DATE_RE.test(String(s || '')) && !Number.isNaN(Date.parse(`${s}T00:00:00Z`));
@@ -66,6 +67,7 @@ const hhmm = (t) => String(t || '').slice(0, 5);
 export const isRemovable = (r) =>
   r.status === 'brouillon'
   && !r.is_adhoc
+  && !r.is_short
   && !r.reviewed_at
   && !r.manual_edited_at
   && !r.video_url
@@ -77,6 +79,7 @@ async function selectRange(db, ownerId, from, to, onlyPrimary) {
     .select(SELECT_COLUMNS)
     .eq('owner_id', ownerId)
     .eq('is_adhoc', false)
+    .eq('is_short', false)
     .gte('post_date', from)
     .lte('post_date', to);
   q = onlyPrimary ? q.eq('platform', PRIMARY_NETWORK) : q.neq('platform', PRIMARY_NETWORK);
@@ -199,6 +202,7 @@ function primaryRow(ownerId, date, format, slot, time) {
     brief: '',
     status: 'brouillon',
     is_adhoc: false,
+    is_short: false,
   };
 }
 
@@ -322,6 +326,7 @@ async function ensureDeclinations(db, ownerId, from, to) {
         brief: '',
         status: 'brouillon',
         is_adhoc: false,
+        is_short: false,
         source_post_id: s.id,
       });
     }
