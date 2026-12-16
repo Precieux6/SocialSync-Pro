@@ -72,6 +72,8 @@ export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
   // Groupe de la publication courante : la source et toutes ses déclinaisons
   const group = current ? dayPosts.filter((p) => groupRoot(p) === groupRoot(current)) : [];
   const toValidate = group.filter(needsValidation);
+  // Un short est déjà produit sur les quatre réseaux : pas de déclinaison manuelle
+  const isShort = Boolean(current?.is_short);
 
   const switchNetwork = (net) => {
     setPlatform(net);
@@ -110,7 +112,7 @@ export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
   };
 
   const cloneToNetwork = async (targetNet) => {
-    if (!current) return;
+    if (!current || current.is_short) return;
     setBusy(true);
     try {
       const r = await api.calendar.createPost({
@@ -249,7 +251,7 @@ export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
                       : 'bg-white text-stone-700 border-[#E2D5C3] hover:bg-[#F4EFE6]'
                   }`}
                 >
-                  #{idx + 1} · {item.format}
+                  #{idx + 1} · {item.format}{item.is_short ? ' · short' : ''}
                 </button>
               );
             })}
@@ -275,7 +277,7 @@ export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
           </div>
         )}
 
-        {canEdit && current && (
+        {canEdit && current && !isShort && (
           <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-[#E2D5C3]">
             <span className="text-[11px] text-stone-500 font-semibold">Décliner vers :</span>
             {otherNetworks.map((n) => (
