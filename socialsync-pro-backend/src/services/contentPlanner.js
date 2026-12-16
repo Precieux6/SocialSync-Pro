@@ -11,6 +11,7 @@
 // Une erreur transitoire de l'IA (surcharge, délai, limite de débit) met la demande en attente avec un
 // délai croissant, puis elle reprend seule. Seule une clé refusée arrête la demande.
 // Une étape = un appel à Claude. Tout l'état est dans gen_progress : la demande continue côté serveur.
+// La rédaction n'est possible qu'à l'intérieur de la fenêtre d'ouverture de la semaine (generationWindow.js).
 import Anthropic from '@anthropic-ai/sdk';
 import {
   activeFrom,
@@ -27,6 +28,7 @@ import { PRIMARY_NETWORK } from '../config/platforms.js';
 import { looksComplete } from './textGuards.js';
 import { countPendingVariants, runVariantStep } from './variants.js';
 import { isStale, loadSubjectResolver } from './subjects.js';
+import { genOpensOn, isGenerationOpen } from './generationWindow.js';
 import {
   MAX_CALLS_PER_REQUEST,
   MAX_CONSECUTIVE_FAILURES,
@@ -790,10 +792,15 @@ async function finishWeek(db, ownerId, weekStart, progress) {
 
 /**
  * Une étape de rédaction pour la semaine commençant le lundi weekStart.
- * Retourne done (fin de la demande), halted (raison d'un arrêt) ou skipped (attente, budget).
+ * Retourne done (fin de la demande), halted (raison d'un arrêt), skipped (attente, budget, hors fenêtre).
  * Un rejet de contrôle est corrigé automatiquement. Une erreur transitoire de l'IA met la demande en attente.
  */
 export async function runWeekStep({ db, ownerId, apiKey, reference, weekStart, budgetMs = STEP_BUDGET_MS }) {
+  // Rien n'est rédigé avant l'ouverture de la semaine : les jetons ne partent pas sur un thème non validé
+  if (!isGenerationOpen(weekStart)) {
+    return stepResult(weekStart, { done: false, skipped: 'hors_fenetre', opensOn: genOpensOn(weekStart) });
+  }
+
   await ensureRange(db, ownerId, activeFrom(weekStart), addDays(weekStart, 6));
 
   const weekRow = await loadWeekRow(db, ownerId, weekStart);
@@ -947,7 +954,9 @@ export async function runContentAutomation({
   }
 
   const first = startOfWeek(today);
-  const weeks = Array.from({ length: AUTO_WEEKS }, (_, i) => addDays(first, 7 * i));
+  // Seules les semaines dont la fenêtre de rédaction est ouverte sont traitées
+  const weeks = Array.from({ length: AUTO_WEEKS }, (_, i) => addDays(first, 7 * i))
+    .filter((w) => isGenerationOpen(w, today));
 
   while (Date.now() < deadline - AUTO_MIN_MS && report.errors.length < 20) {
     let job = null;
