@@ -20,6 +20,9 @@ const UPLOAD_RULES = {
 // Événement émis quand le serveur refuse l'accès tant que les CGU ne sont pas acceptées
 export const TERMS_REQUIRED_EVENT = 'socialsync:terms-required';
 
+// Code renvoyé par le serveur quand la rédaction d'une semaine n'est pas encore ouverte
+export const GENERATION_NOT_OPEN = 'GENERATION_NOT_OPEN';
+
 // Routes qui ne concernent jamais un espace : aucun en-tête X-Owner-Id n'est envoyé
 const SPACELESS_PREFIXES = ['/account', '/team/accept', '/auth/'];
 
@@ -76,6 +79,10 @@ export class ApiError extends Error {
     this.status = status;
   }
 }
+
+// Vrai si l'erreur signifie « la rédaction de cette semaine n'est pas encore ouverte »
+export const isGenerationNotOpen = (err) =>
+  err instanceof ApiError && err.code === GENERATION_NOT_OPEN;
 
 async function request(path, { method = 'GET', body, space, timeoutMs } = {}) {
   // Par défaut, une route est liée à l'espace actif sauf si elle est listée comme sans espace
@@ -279,7 +286,7 @@ export const api = {
     themes: () => request('/calendar/themes'),
     updateTheme: (weekStart, title) =>
       request(`/calendar/themes/${weekStart}`, { method: 'PUT', body: { title } }),
-    // Suivi de la rédaction d'une semaine (pourcentage, étape, contrôles, jetons)
+    // Suivi de la rédaction d'une semaine (pourcentage, étape, attente, ouverture, journal)
     progress: (weekStart) => request(`/calendar/themes/${weekStart}/progress`),
     stopWeek: (weekStart) => request(`/calendar/themes/${weekStart}/stop`, { method: 'POST' }),
     resumeWeek: (weekStart) => request(`/calendar/themes/${weekStart}/resume`, { method: 'POST' }),
