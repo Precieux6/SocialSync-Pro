@@ -18,6 +18,13 @@ const labelOf = (id) => NETWORKS.find((n) => n.id === id)?.label || id;
 
 // Une publication principale et ses déclinaisons forment un groupe
 const groupRoot = (p) => p.source_post_id || p.id;
+
+// Groupe d'une publication. Un short est un groupe à part : les quatre réseaux partagent le même clip.
+// Il n'appartient jamais au groupe de la vidéo longue, même s'ils ont la même source.
+const groupOf = (p, list) => (p.is_short
+  ? list.filter((x) => x.is_short && x.video_url === p.video_url)
+  : list.filter((x) => !x.is_short && groupRoot(x) === groupRoot(p)));
+
 const needsValidation = (p) =>
   p.status !== 'publie'
   && Boolean(p.ai_generated_at)
@@ -69,8 +76,7 @@ export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
   const theme = themes[startOfWeek(date)] || 'Thème à définir';
   const postsForNetwork = dayPosts.filter((p) => p.platform === network);
 
-  // Groupe de la publication courante : la source et toutes ses déclinaisons
-  const group = current ? dayPosts.filter((p) => groupRoot(p) === groupRoot(current)) : [];
+  const group = current ? groupOf(current, dayPosts) : [];
   const toValidate = group.filter(needsValidation);
   // Un short est déjà produit sur les quatre réseaux : pas de déclinaison manuelle
   const isShort = Boolean(current?.is_short);
@@ -261,7 +267,9 @@ export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
         {canEdit && current && group.length > 1 && (
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-[#E2D5C3]">
             <div className="text-[11px] text-stone-600">
-              <span className="font-bold text-stone-800">Même publication sur :</span>{' '}
+              <span className="font-bold text-stone-800">
+                {isShort ? 'Même short sur :' : 'Même publication sur :'}
+              </span>{' '}
               {group.map((g) => `${labelOf(g.platform)} (${g.reviewed_at ? 'validé' : g.ai_generated_at ? 'à valider' : 'à rédiger'})`).join(' · ')}
             </div>
             {toValidate.length > 0 && (
@@ -295,7 +303,7 @@ export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
           </div>
         )}
 
-        {canEdit && current?.source_post_id && (
+        {canEdit && current && isShort && (
           <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-[#E2D5C3]">
             <span className="text-[11px] text-stone-500 font-semibold">Ce short (tous réseaux) :</span>
             <ShortDeleteButton
