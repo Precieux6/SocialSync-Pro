@@ -7,6 +7,7 @@ import { requireRole } from '../middleware/auth.js';
 import { endOfWeek, isWeekStart } from '../services/calendarBlocks.js';
 import { runContentAutomation, runWeekStep } from '../services/contentPlanner.js';
 import { looksComplete } from '../services/textGuards.js';
+import { isGenerationOpen, opensOnLabel } from '../services/generationWindow.js';
 
 const router = express.Router();
 const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
@@ -240,6 +241,8 @@ router.get('/status', requireRole(...WRITE_ROLES), async (req, res) => {
       model: CLAUDE_MODEL,
       theme: theme?.title ?? null,
       inProgress,
+      generationOpen: isGenerationOpen(weekStart),
+      opensOnLabel: opensOnLabel(weekStart),
       requestedAt: theme?.gen_requested_at ?? null,
       doneAt: theme?.gen_done_at ?? null,
       summary: {
@@ -300,10 +303,18 @@ router.post('/check-key', requireRole(...WRITE_ROLES), async (req, res) => {
 });
 
 // POST /api/ai/generate-week : une étape de rédaction pour la semaine commençant le lundi weekStart.
+// Refusé avant l'ouverture de la fenêtre : aucun jeton n'est dépensé sur un thème encore modifiable.
 router.post('/generate-week', requireRole(...WRITE_ROLES), async (req, res) => {
   const weekStart = String(req.body?.weekStart || '');
   if (!isWeekStart(weekStart)) {
     return res.status(400).json({ success: false, error: 'Semaine invalide (un lundi au format AAAA-MM-JJ).' });
+  }
+  if (!isGenerationOpen(weekStart)) {
+    return res.status(409).json({
+      success: false,
+      code: 'GENERATION_NOT_OPEN',
+      error: `La rédaction de cette semaine s'ouvre ${opensOnLabel(weekStart)}.`,
+    });
   }
 
   try {
