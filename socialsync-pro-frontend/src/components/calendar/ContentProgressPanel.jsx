@@ -19,7 +19,7 @@ const LEVEL_CLS = {
 
 const clockFr = (iso) => new Date(iso).toLocaleTimeString('fr-FR');
 
-export default function ContentProgressPanel({ postId, hasScript, onDone, notify }) {
+export default function ContentProgressPanel({ postId, hasScript, onBeforeRun, onDone, notify }) {
   const [journal, setJournal] = useState(null);
   const [busy, setBusy] = useState(false);
   const mounted = useRef(true);
@@ -45,7 +45,7 @@ export default function ContentProgressPanel({ postId, hasScript, onDone, notify
     load();
   }, [postId, load]);
 
-  // Suivi en direct tant que la rédaction tourne côté serveur
+  // Suivi en direct tant que la rédaction tourne (côté serveur ou dans cet onglet)
   const running = busy || journal?.status === 'en_cours';
   useEffect(() => {
     if (!running) return undefined;
@@ -56,6 +56,8 @@ export default function ContentProgressPanel({ postId, hasScript, onDone, notify
   const generate = async () => {
     setBusy(true);
     try {
+      // Le brief et le script affichés sont enregistrés avant la rédaction
+      await onBeforeRun?.();
       const r = await api.ai.captionForPost(postId);
       if (mounted.current) setJournal(r.journal);
       if (r.ok && r.caption) {
@@ -95,7 +97,7 @@ export default function ContentProgressPanel({ postId, hasScript, onDone, notify
 
       {!hasScript && (
         <p className="text-[11px] text-amber-700">
-          Rédigez d’abord le script : la légende en dépend.
+          Rédigez d’abord le brief ou le script : la légende en dépend.
         </p>
       )}
 
