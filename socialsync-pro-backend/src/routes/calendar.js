@@ -4,6 +4,7 @@ import { requireRole } from '../middleware/auth.js';
 import {
   activeFrom,
   dayIndexOf,
+  endOfWeek,
   ensureRange,
   isValidIsoDate,
   isWeekEnd,
@@ -11,7 +12,6 @@ import {
   isoWeekNumber,
   parisToday,
   startOfWeek,
-  endOfWeek,
 } from '../services/calendarBlocks.js';
 import {
   clearAgentDailyThemes,
@@ -19,6 +19,17 @@ import {
   resetGeneratedPost,
   resetGeneratedPostsDetailed,
 } from '../services/regeneration.js';
+import {
+  STALE_MESSAGE,
+  currentSubjectFor,
+  isStale,
+  loadSubjectResolver,
+} from '../services/subjects.js';
+import {
+  closeRequest,
+  emptyProgress,
+  loadWeekRow,
+} from '../services/weekProgress.js';
 import { startShortsJob } from '../services/shortsJobs.js';
 import { FORMATS } from '../config/formats.js';
 
@@ -161,15 +172,20 @@ async function dispatchPublishNow(postId) {
   }
 }
 
-// Demande la rédaction des jours restants de la semaine. Le job de rédaction de semaine
-// (week-jobs) reprend la semaine ; si la ligne de thème n'existe pas, content-job prend le relais.
+// Demande la rédaction des jours restants de la semaine (le job week-jobs reprend la demande).
 async function requestWeekRegeneration(db, ownerId, weekStart) {
   const { error } = await db
     .from('weeks_themes')
-    .update({ gen_requested_at: new Date().toISOString(), gen_done_at: null })
+    .update({ gen_requested_at: new Date().toISOString(), gen_done_at: null, gen_cancel_requested_at: null })
     .eq('owner_id', ownerId)
     .eq('week_start', weekStart);
   if (error) throw new Error(`demande de rédaction : ${error.message}`);
+}
+
+// Contenu périmé : le sujet a changé depuis sa rédaction. Renvoie le message à afficher, ou null.
+async function staleReason(req, post) {
+  const subject = await currentSubjectFor(req.db, req.ownerId, post.post_date);
+  return isStale(post, subject) ? STALE_MESSAGE : null;
 }
 
 const emptyish = (v) => v === null || v === undefined || v === '' || (Array.isArray(v) && v.length === 0);
@@ -177,6 +193,19 @@ const sameContent = (a, b) =>
   JSON.stringify(emptyish(a) ? null : a) === JSON.stringify(emptyish(b) ? null : b);
 
 const weekStarted = (weekStart) => weekStart <= parisToday();
+
+const idleProgress = () => ({
+  status: 'inactif',
+  percent: 0,
+  planned: 0,
+  written: 0,
+  verified: 0,
+  rejected: 0,
+  current: null,
+  usage: { calls: 0, inputTokens: 0, outputTokens: 0 },
+  checks: [],
+  events: [],
+});
 
 router.get('/themes', async (req, res) => {
   try {
@@ -235,7 +264,9 @@ router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
       title,
       ai_generated: false,
     };
-    if (weekOpen) Object.assign(row, { gen_requested_at: now, gen_done_at: null });
+    if (weekOpen) {
+      Object.assign(row, { gen_requested_at: now, gen_done_at: null, gen_cancel_requested_at: null });
+    }
 
     const { data, error } = await req.db
       .from('weeks_themes')
@@ -265,6 +296,120 @@ router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
         weekStart,
       },
     });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Progression de la rédaction d'une semaine (barre, pourcentage, contrôles, jetons)
+router.get('/themes/:weekStart/progress', async (req, res) => {
+  const weekStart = String(req.params.weekStart || '');
+  if (!isWeekStart(weekStart)) {
+    return res.status(400).json({ success: false, error: 'Date de semaine invalide.' });
+  }
+
+  try {
+    const row = await loadWeekRow(req.db, req.ownerId, weekStart);
+    if (!row?.gen_requested_at) {
+      return res.json({
+        success: true,
+        weekStart,
+        requestedAt: null,
+        doneAt: null,
+        canStop: false,
+        progress: idleProgress(),
+      });
+    }
+
+    const stored = row.gen_progress || {};
+    const p = stored.requestId === row.gen_requested_at
+      ? stored
+      : { ...idleProgress(), status: 'en_attente' };
+
+    res.json({
+      success: true,
+      weekStart,
+      requestedAt: row.gen_requested_at,
+      doneAt: row.gen_done_at,
+      canStop: p.status === 'en_cours' || p.status === 'en_attente',
+      progress: {
+        ...p,
+        checks: (p.checks || []).slice(-20),
+        events: (p.events || []).slice(-20),
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Arrêt demandé par l'utilisateur : plus aucun appel n'est lancé pour cette demande.
+router.post('/themes/:weekStart/stop', THEME_EDITORS, async (req, res) => {
+  const weekStart = String(req.params.weekStart || '');
+  if (!isWeekStart(weekStart)) {
+    return res.status(400).json({ success: false, error: 'Date de semaine invalide.' });
+  }
+
+  try {
+    const row = await loadWeekRow(req.db, req.ownerId, weekStart);
+    if (!row?.gen_requested_at) {
+      return res.status(409).json({ success: false, error: 'Aucune rédaction en cours pour cette semaine.' });
+    }
+
+    const stored = row.gen_progress || {};
+    const progress = stored.requestId === row.gen_requested_at
+      ? { ...stored }
+      : emptyProgress(row.gen_requested_at, 0);
+
+    if (progress.status === 'termine') {
+      return res.status(409).json({ success: false, error: 'La rédaction est déjà terminée.' });
+    }
+    if (progress.status === 'arrete' || progress.status === 'arret_auto') {
+      return res.status(409).json({ success: false, error: 'La rédaction est déjà arrêtée.' });
+    }
+
+    await closeRequest(req.db, req.ownerId, weekStart, progress, 'arrete', 'Arrêtée par l’utilisateur');
+    const { error } = await req.db
+      .from('weeks_themes')
+      .update({ gen_cancel_requested_at: new Date().toISOString() })
+      .eq('owner_id', req.ownerId)
+      .eq('week_start', weekStart);
+    if (error) return res.status(500).json({ success: false, error: error.message });
+
+    res.json({ success: true, weekStart, status: 'arrete' });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Reprise d'une rédaction arrêtée : nouvelle demande, qui ne réécrit que les contenus encore à écrire.
+router.post('/themes/:weekStart/resume', THEME_EDITORS, async (req, res) => {
+  const weekStart = String(req.params.weekStart || '');
+  if (!isWeekStart(weekStart)) {
+    return res.status(400).json({ success: false, error: 'Date de semaine invalide.' });
+  }
+  if (activeFrom(weekStart) > endOfWeek(weekStart)) {
+    return res.status(409).json({ success: false, error: 'Cette semaine est écoulée : rien à reprendre.' });
+  }
+
+  try {
+    const row = await loadWeekRow(req.db, req.ownerId, weekStart);
+    if (!row) return res.status(404).json({ success: false, error: 'Semaine introuvable.' });
+
+    const now = new Date().toISOString();
+    const { error } = await req.db
+      .from('weeks_themes')
+      .update({
+        gen_requested_at: now,
+        gen_done_at: null,
+        gen_cancel_requested_at: null,
+        gen_progress: {},
+      })
+      .eq('owner_id', req.ownerId)
+      .eq('week_start', weekStart);
+    if (error) return res.status(500).json({ success: false, error: error.message });
+
+    res.json({ success: true, weekStart, requestedAt: now });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -416,11 +561,19 @@ router.get('/posts', async (req, res) => {
       .order('publish_time', { ascending: true });
     if (error) return res.status(500).json({ success: false, error: error.message });
 
-    const [themes, timezone] = await Promise.all([
+    const [themes, timezone, subjectOf] = await Promise.all([
       loadThemes(req, range.from, range.to),
       spaceTimezone(req),
+      loadSubjectResolver(req.db, req.ownerId, range.from, range.to),
     ]);
-    res.json({ success: true, from: range.from, to: range.to, themes, timezone, posts: data || [] });
+
+    // subject_stale : le contenu a été rédigé pour un autre sujet et doit être réécrit
+    const posts = (data || []).map((p) => ({
+      ...p,
+      subject_stale: isStale(p, subjectOf(p.post_date)),
+    }));
+
+    res.json({ success: true, from: range.from, to: range.to, themes, timezone, posts });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -595,9 +748,6 @@ router.put('/posts/:id', async (req, res) => {
     }
 
     // Découpe automatique en shorts : dès qu'une vidéo R2 est liée à une « Vidéo long format ».
-    // Le lien est enregistré en base avant le déclenchement. startShortsJob lit la configuration
-    // de l'espace (shorts_plan), la valide et la copie dans le job : les dates des shorts sont
-    // calculées à partir de la date de la vidéo source (voir services/shortsPlan.js).
     let shorts = null;
     const videoLinked = 'video_url' in patch
       && Boolean(patch.video_url)
@@ -631,6 +781,9 @@ router.post('/posts/:id/validate', async (req, res) => {
     if (!post || post.status === 'publie') {
       return res.status(404).json({ success: false, error: 'Publication introuvable ou déjà publiée.' });
     }
+
+    const stale = await staleReason(req, post);
+    if (stale) return res.status(409).json({ success: false, error: stale });
 
     const now = new Date().toISOString();
     const { data, error } = await req.db
@@ -704,6 +857,8 @@ router.post('/posts/:id/schedule', async (req, res) => {
     if (post.ai_generated_at && !post.reviewed_at) {
       return res.status(409).json({ success: false, error: 'Validez le contenu généré avant de programmer ou publier.' });
     }
+    const stale = await staleReason(req, post);
+    if (stale) return res.status(409).json({ success: false, error: stale });
 
     const { data, error } = await req.db
       .from('editorial_posts')
@@ -743,6 +898,8 @@ router.post('/posts/:id/publish-now', async (req, res) => {
     if (post.ai_generated_at && !post.reviewed_at) {
       return res.status(409).json({ success: false, error: 'Validez le contenu généré avant de programmer ou publier.' });
     }
+    const stale = await staleReason(req, post);
+    if (stale) return res.status(409).json({ success: false, error: stale });
 
     const now = new Date().toISOString();
     const { data, error } = await req.db
