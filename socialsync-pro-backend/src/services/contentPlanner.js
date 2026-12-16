@@ -14,11 +14,21 @@ import { loadTemplate, referencesFor } from './weeklyTemplate.js';
 import { HEAVY_FORMATS, LIGHT_FORMATS, LONG_SCRIPT_PARTS, PART_WORDS } from '../config/formats.js';
 import { PRIMARY_NETWORK } from '../config/platforms.js';
 import { looksComplete } from './textGuards.js';
+import { countPendingVariants, pendingVariantWeeks, runVariantStep } from './variants.js';
+import { isStale, isWritable, loadSubjectResolver } from './subjects.js';
 import {
-  countPendingVariants,
-  pendingVariantWeeks,
-  runVariantStep,
-} from './variants.js';
+  MAX_CALLS_PER_REQUEST,
+  MAX_CONSECUTIVE_FAILURES,
+  cancelRequested,
+  closeRequest,
+  emptyProgress,
+  loadWeekRow,
+  pushChecks,
+  pushEvent,
+  saveProgress,
+  track,
+  verifyWritten,
+} from './weekProgress.js';
 
 const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
 // Rédaction et modèle hebdomadaire : une seule ligne par créneau, sur le réseau principal
@@ -77,6 +87,9 @@ const KIND_LABEL = {
 };
 
 const DAYS = ['lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi', 'dimanche'];
+
+const STATE_COLUMNS = 'id, post_date, format, platform, status, is_adhoc, brief, caption, script, ai_subject, ai_generated_at, reviewed_at, manual_edited_at, updated_at';
+const PLAN_COLUMNS = 'id, post_date, format, platform, publish_time, brief, caption, first_comment, image_prompt, thumbnail_prompt, script, ai_generated_at, ai_subject, status, is_adhoc, reviewed_at, manual_edited_at';
 
 export class BudgetExceeded extends Error {
   constructor() {
@@ -147,8 +160,8 @@ Règles :
 - Terminez la partie par une phrase complète.
 `;
 
-// Texte nettoyé, sans limite (la longueur est contrôlée par l'appelant, jamais tronquée silencieusement)
 const cleanText = (v) => (typeof v === 'string' ? v.trim() : '');
+const hasText = (v) => cleanText(v).length > 0;
 
 const clean = (v, max) => Array.from(cleanText(v)).slice(0, max).join('');
 
@@ -163,7 +176,6 @@ function clip(v, max) {
 }
 
 // Légende complète : corps + call-to-action. Ne tronque jamais.
-// Si l'ensemble dépasse la limite de la plateforme, la légende est refusée et la publication passe en erreur.
 function composeCaption(body, cta) {
   const text = cleanText(body);
   if (!text) return { error: 'Légende vide renvoyée par Claude.' };
@@ -177,7 +189,7 @@ function composeCaption(body, cta) {
   return { caption: full };
 }
 
-// CTA proposé par Claude s'il existe dans la liste active, sinon le premier actif (le CTA est toujours appliqué)
+// CTA proposé par Claude s'il existe dans la liste active, sinon le premier actif
 function pickCta(ctas, ctaId) {
   if (!ctas.length) return null;
   return ctas.find((c) => c.id === ctaId) || ctas[0];
@@ -199,7 +211,6 @@ function wrapStepError(kind, err) {
 }
 
 // Enregistre l'erreur de rédaction sur chaque publication concernée, pour que l'interface la montre.
-// Un échec d'écriture ici ne masque jamais l'erreur d'origine.
 async function markPostsFailed(db, ownerId, ids, message) {
   if (!ids.length) return;
   const { error } = await db
@@ -255,7 +266,6 @@ function formatExamples(examples) {
 }
 
 // Call-to-action actifs de l'espace, dans l'ordre choisi par le propriétaire.
-// Une erreur de lecture arrête la rédaction : une publication ne doit pas partir sans CTA alors qu'il est activé.
 async function loadCallToActions(db, ownerId) {
   const { data, error } = await db
     .from('call_to_actions')
@@ -282,20 +292,6 @@ async function loadTheme(db, ownerId, weekStart) {
   if (error) throw new Error(`Lecture du thème impossible : ${error.message}`);
   return data?.title?.trim() || null;
 }
-
-async function loadDayThemes(db, ownerId, weekStart) {
-  const { data, error } = await db
-    .from('daily_themes')
-    .select('post_date, title')
-    .eq('owner_id', ownerId)
-    .gte('post_date', weekStart)
-    .lte('post_date', addDays(weekStart, 6));
-  if (error) throw new Error(`lecture des thématiques : ${error.message}`);
-  return new Map((data || []).map((d) => [d.post_date, d.title]));
-}
-
-// Sujet d'une date : thématique du jour, sinon thème de la semaine
-const subjectFor = (dayThemes, date, theme) => dayThemes.get(date)?.trim() || theme || null;
 
 async function saveProposedTheme(db, ownerId, weekStart, title) {
   const { data: row, error: rErr } = await db
@@ -362,9 +358,8 @@ function checkPlan(plan) {
   return plan;
 }
 
-// Un appel de rédaction de semaine. Une réponse non terminée, ou une légende coupée,
-// déclenche une nouvelle tentative au lieu d'être acceptée.
-export async function generateWeek({ apiKey, reference, theme, posts, examples = [], ctas = [], deadline }) {
+// Un appel de rédaction. Une réponse non terminée, ou une légende coupée, déclenche une nouvelle tentative.
+export async function generateWeek({ apiKey, reference, theme, posts, examples = [], ctas = [], deadline, usage }) {
   const anthropic = client(apiKey);
   const system = buildSystem(PLANNER_SYSTEM, reference, examples);
   const userContent = JSON.stringify({
@@ -381,6 +376,7 @@ export async function generateWeek({ apiKey, reference, theme, posts, examples =
       system,
       messages: [{ role: 'user', content: userContent }],
     }, requestOptions(deadline));
+    track(usage, response);
 
     if (response.stop_reason !== 'end_turn') {
       console.warn(JSON.stringify({ event: 'generate_week_stop', stop: response.stop_reason, attempt }));
@@ -405,7 +401,7 @@ export async function generateWeek({ apiKey, reference, theme, posts, examples =
   throw lastError;
 }
 
-async function generatePart({ apiKey, reference, examples, post, subject, theme, part, total, previous, references, deadline }) {
+async function generatePart({ apiKey, reference, examples, post, subject, theme, part, total, previous, references, deadline, usage }) {
   const anthropic = client(apiKey);
   const system = buildSystem(PART_SYSTEM, reference, examples);
 
@@ -432,6 +428,7 @@ async function generatePart({ apiKey, reference, examples, post, subject, theme,
       system,
       messages: [{ role: 'user', content: user }],
     }, requestOptions(deadline));
+    track(usage, response);
 
     if (response.stop_reason !== 'end_turn') {
       lastError = new Error(`Partie ${part} non terminée (stop_reason=${response.stop_reason}).`);
@@ -462,35 +459,43 @@ function occurrencesOf(rows) {
   return out;
 }
 
-async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadline }) {
+// Un script long est à rédiger si la légende est fraîche, le script vide, et si le sujet est à jour.
+const isScriptDue = (p, subject) =>
+  SCRIPT_FORMATS.includes(p.format)
+  && p.status === 'brouillon'
+  && !p.is_adhoc
+  && Boolean(p.ai_generated_at)
+  && !hasText(p.script)
+  && !p.reviewed_at
+  && !p.manual_edited_at
+  && !isStale(p, subject);
+
+async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadline, usage }) {
   const startedAt = Date.now();
   const formats = kind === 'heavy' ? HEAVY_FORMATS : LIGHT_FORMATS;
-
-  // Seuls les jours non écoulés sont rédigés
   const from = activeFrom(weekStart);
+  const to = addDays(weekStart, 6);
 
   const { data: rows, error } = await db
     .from('editorial_posts')
-    .select('id, post_date, format, platform, publish_time, brief, caption, first_comment, image_prompt, thumbnail_prompt, script, ai_generated_at, status, manual_edited_at')
+    .select(PLAN_COLUMNS)
     .eq('owner_id', ownerId)
     .eq('is_adhoc', false)
     .eq('platform', MODEL_PLATFORM)
     .in('format', formats)
     .gte('post_date', from)
-    .lte('post_date', addDays(weekStart, 6))
+    .lte('post_date', to)
     .order('post_date', { ascending: true })
     .order('publish_time', { ascending: true });
   if (error) throw new Error(`lecture des publications : ${error.message}`);
 
+  const subjectOf = await loadSubjectResolver(db, ownerId, from, to);
   const occurrence = occurrencesOf(rows || []);
 
-  const todo = (rows || []).filter(
-    (p) => p.status !== 'publie' && !p.ai_generated_at && !p.caption?.trim()
-  );
-  if (!todo.length) return { weekStart, kind, requested: 0, generated: 0, current: [], durationMs: 0 };
+  const todo = (rows || []).filter((p) => isWritable(p, subjectOf(p.post_date)));
+  if (!todo.length) return { weekStart, kind, requested: 0, generated: 0, current: [], durationMs: 0, written: [] };
 
   const theme = await loadTheme(db, ownerId, weekStart);
-  const dayThemes = await loadDayThemes(db, ownerId, weekStart);
   const ctas = await loadCallToActions(db, ownerId);
   const batch = todo.slice(0, kind === 'heavy' ? 1 : MAX_LIGHT_PER_CALL);
   const template = await loadTemplate(db, ownerId);
@@ -514,7 +519,7 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
       id: p.id,
       date: p.post_date,
       format: p.format,
-      sujet: subjectFor(dayThemes, p.post_date, theme),
+      sujet: subjectOf(p.post_date),
       plateformes_cibles: [MODEL_PLATFORM],
       script_mode: SCRIPT_FORMATS.includes(p.format) ? 'vide' : 'complet',
       ...(references ? { references } : {}),
@@ -532,6 +537,7 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
       ctas,
       posts: payloadPosts,
       deadline,
+      usage,
     });
   } catch (err) {
     await markPostsFailed(db, ownerId, batchIds, err.message);
@@ -551,9 +557,9 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
 
   const allowed = new Map(batch.map((p) => [p.id, p]));
   const answered = new Set();
+  const written = [];
   let generated = 0;
 
-  // Durée de l'appel, répartie entre les publications du lot
   const elapsed = Date.now() - startedAt;
   const perPost = Math.round(elapsed / Math.max(1, batch.length));
 
@@ -562,7 +568,7 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
     if (!original) continue;
     answered.add(original.id);
 
-    // Garde-fou : une légende coupée n'est jamais enregistrée, même si elle a passé la vérification du lot
+    // Garde-fou : une légende coupée n'est jamais enregistrée
     if (!looksComplete(row.caption)) {
       console.warn(JSON.stringify({
         event: 'caption_incomplete',
@@ -592,29 +598,32 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
       ? row.slides.map((s) => clip(s, SLIDE_MAX)).filter(Boolean).slice(0, SLIDES_MAX)
       : [];
 
-    const keep = (field, value) =>
-      original.manual_edited_at && String(original[field] || '').trim() ? original[field] : value;
-
+    const subject = subjectOf(original.post_date);
     const briefKept = original.brief?.trim() ? original.brief : clip(row.brief, 5000);
 
     const now = new Date().toISOString();
     const update = {
       brief: briefKept,
-      caption: keep('caption', caption),
-      first_comment: keep('first_comment', clip(row.first_comment, 2200)),
+      caption,
+      first_comment: clip(row.first_comment, 2200),
       tags,
-      image_prompt: keep('image_prompt', clip(row.image_prompt, PROMPT_MAX)),
-      thumbnail_prompt: keep('thumbnail_prompt', clip(row.thumbnail_prompt, PROMPT_MAX)),
+      image_prompt: clip(row.image_prompt, PROMPT_MAX),
+      thumbnail_prompt: clip(row.thumbnail_prompt, PROMPT_MAX),
       slides,
       ai_generated_at: now,
+      ai_subject: subject,
       reviewed_at: null,
       updated_at: now,
       gen_error: null,
       gen_error_at: null,
       gen_duration_ms: perPost,
     };
-    if (!SCRIPT_FORMATS.includes(original.format)) {
-      update.script = keep('script', clip(row.script, SCRIPT_MAX));
+    if (SCRIPT_FORMATS.includes(original.format)) {
+      // Le script long est réécrit après la légende, pour le sujet actuel
+      update.script = '';
+      update.script_parts = [];
+    } else {
+      update.script = clip(row.script, SCRIPT_MAX);
     }
 
     const { error: uErr } = await db
@@ -629,6 +638,14 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
       continue;
     }
 
+    written.push({
+      id: original.id,
+      date: original.post_date,
+      format: original.format,
+      subject,
+      field: 'caption',
+      text: caption,
+    });
     generated += 1;
   }
 
@@ -643,28 +660,34 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
     current: batch.map((p) => ({ date: p.post_date, format: p.format })),
     failed: batchIds.length - generated,
     durationMs: elapsed,
+    written,
   };
 }
 
-async function scriptJob({ db, ownerId, apiKey, reference, post, deadline, maxParts = Infinity }) {
+async function scriptJob({ db, ownerId, apiKey, reference, post, deadline, maxParts = Infinity, usage }) {
   const startedAt = Date.now();
   const parts = LONG_SCRIPT_PARTS[post.format];
   const weekStart = startOfWeek(post.post_date);
 
   const { data: row, error: rErr } = await db
     .from('editorial_posts')
-    .select('script_parts')
+    .select('script_parts, ai_subject, caption, status, reviewed_at, manual_edited_at, ai_generated_at')
     .eq('id', post.id)
     .eq('owner_id', ownerId)
     .maybeSingle();
   if (rErr) throw new Error(`lecture du script : ${rErr.message}`);
+  if (!row) return { weekStart, kind: 'script', requested: 0, generated: 0, current: [], durationMs: 0, written: [] };
 
-  const texts = Array.isArray(row?.script_parts) ? [...row.script_parts] : [];
+  const subjectOf = await loadSubjectResolver(db, ownerId, post.post_date, post.post_date);
+  const subject = subjectOf(post.post_date);
+  // Un script ne se rédige jamais sur une légende périmée : la légende est réécrite d'abord
+  if (isStale(row, subject)) {
+    return { weekStart, kind: 'script', requested: 0, generated: 0, skipped: 'sujet périmé', current: [], durationMs: 0, written: [] };
+  }
+
+  const texts = Array.isArray(row.script_parts) ? [...row.script_parts] : [];
 
   if (texts.length < parts) {
-    const theme = await loadTheme(db, ownerId, weekStart);
-    const dayThemes = await loadDayThemes(db, ownerId, weekStart);
-    const subject = subjectFor(dayThemes, post.post_date, theme);
     const template = await loadTemplate(db, ownerId);
     const references = referencesFor(template, dayIndexOf(post.post_date), post.format, 0);
     const examples = await selectExamples(db, ownerId, {
@@ -680,8 +703,8 @@ async function scriptJob({ db, ownerId, apiKey, reference, post, deadline, maxPa
       let text;
       try {
         text = await generatePart({
-          apiKey, reference, examples, post, subject, theme,
-          part: i, total: parts, previous, references, deadline,
+          apiKey, reference, examples, post, subject, theme: null,
+          part: i, total: parts, previous, references, deadline, usage,
         });
       } catch (err) {
         await markPostsFailed(db, ownerId, [post.id], `Script partie ${i}/${parts} : ${err.message}`);
@@ -702,15 +725,19 @@ async function scriptJob({ db, ownerId, apiKey, reference, post, deadline, maxPa
   const durationMs = Date.now() - startedAt;
 
   if (texts.length < parts) {
-    return { weekStart, kind: 'script', requested: 1, generated: 1, partial: true, durationMs, current: [{ date: post.post_date, format: post.format }] };
+    return {
+      weekStart, kind: 'script', requested: 1, generated: 1, partial: true, durationMs,
+      current: [{ date: post.post_date, format: post.format }], written: [],
+    };
   }
 
   const script = clean(texts.join('\n\n'), SCRIPT_MAX);
   if (!script) {
     await markPostsFailed(db, ownerId, [post.id], 'Script vide après assemblage.');
-    return { weekStart, kind: 'script', requested: 1, generated: 0, durationMs, current: [] };
+    return { weekStart, kind: 'script', requested: 1, generated: 0, durationMs, current: [], written: [] };
   }
 
+  const now = new Date().toISOString();
   const { error } = await db
     .from('editorial_posts')
     .update({
@@ -719,44 +746,66 @@ async function scriptJob({ db, ownerId, apiKey, reference, post, deadline, maxPa
       gen_error: null,
       gen_error_at: null,
       gen_duration_ms: durationMs,
-      updated_at: new Date().toISOString(),
+      updated_at: now,
     })
     .eq('id', post.id)
     .eq('owner_id', ownerId)
     .neq('status', 'publie');
   if (error) throw new Error(`enregistrement du script : ${error.message}`);
-  return { weekStart, kind: 'script', requested: 1, generated: 1, durationMs, current: [{ date: post.post_date, format: post.format }] };
+
+  return {
+    weekStart,
+    kind: 'script',
+    requested: 1,
+    generated: 1,
+    durationMs,
+    current: [{ date: post.post_date, format: post.format }],
+    written: [{
+      id: post.id,
+      date: post.post_date,
+      format: post.format,
+      subject,
+      field: 'script',
+      text: script,
+    }],
+  };
 }
 
+// Jobs quotidiens : chaque job de rédaction disponible, par semaine et par type.
 async function dueJobs(db, ownerId, today) {
+  const from = startOfWeek(today);
+  const horizon = addDays(from, 120);
   const { data, error } = await db
     .from('editorial_posts')
-    .select('id, post_date, format, brief, caption, script, ai_generated_at')
+    .select(STATE_COLUMNS)
     .eq('owner_id', ownerId)
     .eq('is_adhoc', false)
     .eq('platform', MODEL_PLATFORM)
     .neq('status', 'publie')
-    .gte('post_date', startOfWeek(today))
+    .gte('post_date', from)
+    .lte('post_date', horizon)
     .order('post_date', { ascending: true })
     .limit(500);
   if (error) throw new Error(error.message);
 
+  const subjectOf = await loadSubjectResolver(db, ownerId, from, horizon);
   const jobs = new Map();
   for (const p of data || []) {
     // Un jour écoulé n'est jamais rédigé
     if (p.post_date < today) continue;
 
+    const subject = subjectOf(p.post_date);
     const weekStart = startOfWeek(p.post_date);
     const dueOn = addDays(weekStart, -leadFor(p.format));
     if (dueOn > today) continue;
 
-    if (SCRIPT_FORMATS.includes(p.format) && p.ai_generated_at && !String(p.script || '').trim()) {
+    if (isScriptDue(p, subject)) {
       const key = `script|${p.id}`;
       jobs.set(key, { kind: 'script', key, weekStart, dueOn, post: p });
       continue;
     }
 
-    if (p.ai_generated_at || p.caption?.trim()) continue;
+    if (!isWritable(p, subject)) continue;
     const kind = HEAVY_FORMATS.includes(p.format) ? 'heavy' : 'light';
     const key = `${weekStart}|${kind}`;
     jobs.set(key, { kind, key, weekStart, dueOn });
@@ -769,79 +818,231 @@ async function dueJobs(db, ownerId, today) {
 
 // Prochaine étape d'une semaine : publications principales, scripts, puis déclinaisons
 async function nextWeekJob(db, ownerId, weekStart) {
+  const from = activeFrom(weekStart);
+  const to = addDays(weekStart, 6);
   const { data, error } = await db
     .from('editorial_posts')
-    .select('id, post_date, format, brief, caption, script, ai_generated_at, status')
+    .select(STATE_COLUMNS)
     .eq('owner_id', ownerId)
     .eq('is_adhoc', false)
     .eq('platform', MODEL_PLATFORM)
     .neq('status', 'publie')
-    .gte('post_date', activeFrom(weekStart))
-    .lte('post_date', addDays(weekStart, 6))
+    .gte('post_date', from)
+    .lte('post_date', to)
     .order('post_date', { ascending: true });
   if (error) throw new Error(`lecture de la semaine : ${error.message}`);
 
+  const subjectOf = await loadSubjectResolver(db, ownerId, from, to);
   const rows = data || [];
-  const todo = rows.filter((p) => !p.ai_generated_at && !p.caption?.trim());
-  if (todo.some((p) => HEAVY_FORMATS.includes(p.format))) return { kind: 'heavy' };
-  if (todo.length) return { kind: 'light' };
+  const writable = rows.filter((r) => isWritable(r, subjectOf(r.post_date)));
 
-  const script = rows.find(
-    (p) => SCRIPT_FORMATS.includes(p.format) && p.ai_generated_at && !String(p.script || '').trim()
-  );
+  if (writable.some((p) => HEAVY_FORMATS.includes(p.format))) return { kind: 'heavy' };
+  if (writable.length) return { kind: 'light' };
+
+  const script = rows.find((p) => isScriptDue(p, subjectOf(p.post_date)));
   if (script) return { kind: 'script', post: script };
 
   if (await countPendingVariants(db, ownerId, weekStart) > 0) return { kind: 'variants' };
   return null;
 }
 
+// Nombre de contenus que la demande va écrire (base de la barre de progression)
+async function countWritable(db, ownerId, weekStart) {
+  const from = activeFrom(weekStart);
+  const to = addDays(weekStart, 6);
+  const { data, error } = await db
+    .from('editorial_posts')
+    .select(STATE_COLUMNS)
+    .eq('owner_id', ownerId)
+    .eq('is_adhoc', false)
+    .gte('post_date', from)
+    .lte('post_date', to);
+  if (error) throw new Error(`comptage des contenus : ${error.message}`);
+
+  const subjectOf = await loadSubjectResolver(db, ownerId, from, to);
+  return (data || []).filter((r) => isWritable(r, subjectOf(r.post_date))).length;
+}
+
+function describeJob(next) {
+  if (next.kind === 'heavy') return 'Rédaction des formats vidéo';
+  if (next.kind === 'light') return 'Rédaction des formats légers';
+  if (next.kind === 'script') return `Script long : ${next.post.format} du ${next.post.post_date}`;
+  return 'Déclinaison sur les autres réseaux';
+}
+
+const stepResult = (weekStart, extra) => ({
+  weekStart,
+  done: false,
+  kind: null,
+  requested: 0,
+  generated: 0,
+  current: [],
+  durationMs: 0,
+  ...extra,
+});
+
+function runJob(db, ownerId, apiKey, reference, weekStart, next, deadline, budgetMs, usage) {
+  if (next.kind === 'script') {
+    return scriptJob({ db, ownerId, apiKey, reference, post: next.post, deadline, maxParts: 1, usage });
+  }
+  if (next.kind === 'variants') {
+    return runVariantStep({ db, ownerId, apiKey, reference, weekStart, budgetMs, usage });
+  }
+  return planJob({ db, ownerId, apiKey, reference, weekStart, kind: next.kind, deadline, usage });
+}
+
+/**
+ * Une étape de rédaction pour la semaine commençant le lundi weekStart.
+ * Suit la progression, contrôle chaque lot écrit, et s'arrête sur demande ou automatiquement.
+ * Retourne toujours done (fin de la demande) ; halted précise la raison d'un arrêt.
+ */
 export async function runWeekStep({ db, ownerId, apiKey, reference, weekStart, budgetMs = STEP_BUDGET_MS }) {
   await ensureRange(db, ownerId, activeFrom(weekStart), addDays(weekStart, 6));
 
+  const weekRow = await loadWeekRow(db, ownerId, weekStart);
+  const requestId = weekRow?.gen_requested_at ?? null;
+  let progress = weekRow?.gen_progress;
+
+  if (!progress || progress.requestId !== requestId) {
+    progress = emptyProgress(requestId, await countWritable(db, ownerId, weekStart));
+    pushEvent(progress, 'info', `Rédaction démarrée : ${progress.planned} contenu(s) à écrire`);
+  }
+
+  // Demande déjà close (arrêt, arrêt automatique ou terminée) : aucun appel n'est lancé
+  if (progress.status !== 'en_cours') {
+    return stepResult(weekStart, {
+      done: true,
+      halted: progress.status === 'termine' ? null : progress.status,
+    });
+  }
+
+  if (cancelRequested(weekRow)) {
+    await closeRequest(db, ownerId, weekStart, progress, 'arrete', 'Arrêtée par l’utilisateur');
+    return stepResult(weekStart, { done: true, halted: 'arrete' });
+  }
+
   const next = await nextWeekJob(db, ownerId, weekStart);
-  if (!next) return { weekStart, done: true, requested: 0, generated: 0, current: [], durationMs: 0 };
+  if (!next) {
+    await closeRequest(db, ownerId, weekStart, progress, 'termine', 'Semaine rédigée et contrôlée');
+    return stepResult(weekStart, { done: true });
+  }
+
+  if (progress.usage.calls >= MAX_CALLS_PER_REQUEST) {
+    await closeRequest(
+      db, ownerId, weekStart, progress, 'arret_auto',
+      `Plafond de ${MAX_CALLS_PER_REQUEST} appels atteint pour cette demande : arrêt automatique.`
+    );
+    return stepResult(weekStart, { done: true, halted: 'arret_auto' });
+  }
 
   if (budgetMs < MIN_STEP_START_MS) {
-    return { weekStart, done: false, kind: next.kind, requested: 0, generated: 0, skipped: 'budget', current: [], durationMs: 0 };
+    await saveProgress(db, ownerId, weekStart, progress);
+    return stepResult(weekStart, { done: false, kind: next.kind, skipped: 'budget' });
   }
 
   const deadline = Date.now() + budgetMs;
+  progress.current = describeJob(next);
+  progress = await saveProgress(db, ownerId, weekStart, progress);
+  if (progress.status !== 'en_cours') {
+    return stepResult(weekStart, { done: true, halted: progress.status });
+  }
+
+  const startedAt = Date.now();
+  let result;
   try {
-    let r;
-    if (next.kind === 'script') {
-      r = await scriptJob({ db, ownerId, apiKey, reference, post: next.post, deadline, maxParts: 1 });
-    } else if (next.kind === 'variants') {
-      r = await runVariantStep({ db, ownerId, apiKey, reference, weekStart, budgetMs });
-    } else {
-      r = await planJob({ db, ownerId, apiKey, reference, weekStart, kind: next.kind, deadline });
+    result = await runJob(db, ownerId, apiKey, reference, weekStart, next, deadline, budgetMs, progress.usage);
+    if (!result.partial && result.requested > 0 && result.generated === 0) {
+      throw new Error(`aucune publication ${next.kind} enregistrée (réponse de Claude sans identifiant attendu)`);
     }
-
-    if (!r.partial && r.generated === 0) {
-      throw new Error(
-        `aucune publication ${next.kind} enregistrée (réponse de Claude sans identifiant attendu, ou publications déjà rédigées)`
-      );
-    }
-
-    return {
-      weekStart,
-      done: false,
-      kind: next.kind,
-      requested: r.requested,
-      generated: r.generated,
-      failed: r.failed ?? 0,
-      partial: Boolean(r.partial),
-      durationMs: r.durationMs ?? 0,
-      current: r.current
-        || (next.kind === 'script' ? [{ date: next.post.post_date, format: next.post.format }] : []),
-    };
   } catch (err) {
     if (err instanceof BudgetExceeded) {
-      return { weekStart, done: false, kind: next.kind, requested: 1, generated: 0, partial: true, durationMs: 0, current: [] };
+      progress.current = null;
+      await saveProgress(db, ownerId, weekStart, progress);
+      return stepResult(weekStart, { done: false, kind: next.kind, requested: 1, partial: true });
     }
+
+    progress.consecutiveFailures += 1;
+    pushEvent(progress, 'error', `${describeJob(next)} : ${err.message}`);
+    if (progress.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+      await closeRequest(
+        db, ownerId, weekStart, progress, 'arret_auto',
+        'Deux échecs consécutifs : arrêt automatique pour ne pas dépenser inutilement.'
+      );
+      return stepResult(weekStart, { done: true, halted: 'arret_auto' });
+    }
+    await saveProgress(db, ownerId, weekStart, progress);
     throw wrapStepError(next.kind, err);
   }
+
+  // Contrôle automatique du lot écrit
+  const written = result.written || [];
+  let verified = 0;
+  let rejected = 0;
+  if (written.length) {
+    const verdicts = await verifyWritten({
+      db, ownerId, apiKey, written, startedAt, usage: progress.usage, deadline,
+    });
+    const bad = verdicts.filter((v) => !v.ok);
+    verified = verdicts.length - bad.length;
+    rejected = bad.length;
+
+    progress.written += verdicts.length;
+    progress.verified += verified;
+    progress.rejected += rejected;
+
+    const at = new Date().toISOString();
+    pushChecks(progress, verdicts.map((v) => ({
+      at,
+      id: v.id,
+      date: v.date,
+      format: v.format,
+      ok: v.ok,
+      detail: v.detail,
+    })));
+
+    if (bad.length) {
+      await markPostsFailed(
+        db, ownerId, bad.map((b) => b.id),
+        `Contrôle automatique : ${bad[0].detail}. Relancer la rédaction.`
+      );
+      progress.consecutiveFailures += 1;
+      pushEvent(
+        progress,
+        'warn',
+        `${bad.length} contenu(s) non conforme(s) : ${bad.map((b) => `${b.date} ${b.format} (${b.detail})`).join(' ; ')}`
+      );
+    } else {
+      progress.consecutiveFailures = 0;
+      pushEvent(progress, 'info', `${verdicts.length} contenu(s) vérifié(s) : sujet et contenu conformes`);
+    }
+  }
+
+  if (progress.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+    await closeRequest(
+      db, ownerId, weekStart, progress, 'arret_auto',
+      'Contrôles non conformes répétés : arrêt automatique. Vérifiez le sujet puis relancez la rédaction.'
+    );
+    return stepResult(weekStart, { done: true, halted: 'arret_auto', kind: next.kind, verified, rejected });
+  }
+
+  progress.current = null;
+  await saveProgress(db, ownerId, weekStart, progress);
+
+  return stepResult(weekStart, {
+    done: false,
+    kind: next.kind,
+    requested: result.requested,
+    generated: result.generated,
+    failed: result.failed ?? 0,
+    verified,
+    rejected,
+    partial: Boolean(result.partial),
+    durationMs: result.durationMs ?? 0,
+    current: result.current || [],
+  });
 }
 
+// Rédaction automatique quotidienne (content-job, scripts-job, template). Pas de suivi par semaine.
 export async function runContentAutomation({
   db,
   ownerId,
@@ -871,7 +1072,7 @@ export async function runContentAutomation({
 
   const failed = new Set();
 
-  const runJob = async (job) => {
+  const runDailyJob = async (job) => {
     try {
       const r = job.kind === 'script'
         ? await scriptJob({ db, ownerId, apiKey, reference, post: job.post, deadline })
@@ -899,7 +1100,7 @@ export async function runContentAutomation({
     while (!stop && left() > SCRIPT_START_MS) {
       const next = (await dueJobs(db, ownerId, today)).find((j) => j.kind === 'script' && !failed.has(j.key));
       if (!next) break;
-      if ((await runJob(next)) === 'stop') stop = true;
+      if ((await runDailyJob(next)) === 'stop') stop = true;
     }
   }
 
@@ -907,7 +1108,7 @@ export async function runContentAutomation({
     while (!stop && left() > LIGHT_START_MS) {
       const next = (await dueJobs(db, ownerId, today)).find((j) => j.kind !== 'script' && !failed.has(j.key));
       if (!next) break;
-      if ((await runJob(next)) === 'stop') stop = true;
+      if ((await runDailyJob(next)) === 'stop') stop = true;
     }
   }
 
