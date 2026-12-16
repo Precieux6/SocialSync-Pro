@@ -340,8 +340,10 @@ export const api = {
   },
 
   ai: {
-    caption: (title, theme, platform) =>
-      request('/ai/generate-caption', { method: 'POST', body: { title, theme, platform } }),
+    // Légende écrite à partir du script de la publication, avec contrôles et journal
+    captionForPost: (id) => request(`/ai/posts/${id}/caption`, { method: 'POST' }),
+    // Journal de la dernière rédaction de la légende, pour le suivi en direct
+    postJournal: (id) => request(`/ai/posts/${id}/journal`),
     prompt: (theme, platform) =>
       request('/ai/generate-prompt', { method: 'POST', body: { theme, platform } }),
     generateNow: () => request('/ai/generate-now', { method: 'POST' }),
