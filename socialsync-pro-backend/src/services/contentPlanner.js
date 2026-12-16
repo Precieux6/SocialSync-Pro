@@ -3,10 +3,13 @@
 //   1. « brief » : le brief et, pour « Vidéo courte », le script ;
 //   2. « parts » : le script long, partie par partie (Vidéo long format, Séance YouTube, Live) ;
 //   3. « caption » : la légende, dérivée du script (ou du brief pour les formats sans script).
-// Priorité : toutes les étapes brief et parts de la semaine passent avant les légendes.
-// Chaque résultat est jugé AVANT enregistrement. Un rejet relance la même étape avec la raison
-// (auto-correction), jusqu'à MAX_ATTEMPTS_PER_STAGE tentatives. Au-delà, l'élément est mis de côté
-// et signalé. La relance automatique reprend ces éléments jusqu'à MAX_RELAUNCHES fois par demande.
+// Ordre : contenu par contenu, chronologiquement. Pour un même contenu, le script passe toujours avant
+// la légende. Un contenu bloqué ne bloque ni les suivants, ni les légendes des autres contenus.
+// Chaque résultat est jugé AVANT enregistrement. Un rejet relance la même étape avec le motif
+// (correction automatique), jusqu'à MAX_ATTEMPTS_PER_STAGE tentatives. Au-delà, l'étape est mise de côté
+// pour ce contenu. La relance automatique reprend ces étapes jusqu'à MAX_RELAUNCHES fois par demande.
+// Une erreur transitoire de l'IA (surcharge, délai, limite de débit) met la demande en attente avec un
+// délai croissant, puis elle reprend seule. Seule une clé refusée arrête la demande.
 // Une étape = un appel à Claude. Tout l'état est dans gen_progress : la demande continue côté serveur.
 import Anthropic from '@anthropic-ai/sdk';
 import {
@@ -39,8 +42,8 @@ import {
 
 const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
 const MODEL_PLATFORM = PRIMARY_NETWORK;
-const MAX_ATTEMPTS_PER_STAGE = 2;
-const MAX_RELAUNCHES = 2;
+const MAX_ATTEMPTS_PER_STAGE = 3;
+const MAX_RELAUNCHES = 3;
 const STEP_BUDGET_MS = 45_000;
 export const MIN_STEP_START_MS = 40_000;
 const TIME_BUDGET_MS = 50_000;
@@ -48,6 +51,12 @@ const AUTO_MIN_MS = 30_000;
 const VARIANT_MIN_MS = 40_000;
 const AUTO_WEEKS = 17;
 const MIN_REQUEST_MS = 30_000;
+const MAX_TRANSIENT_STREAK = 10;
+const BACKOFF_BASE_MS = 60_000;
+const BACKOFF_MAX_MS = 10 * 60_000;
+const TRANSIENT_STATUS = new Set([408, 409, 429, 500, 502, 503, 504, 529]);
+const TRANSIENT_RE = /overloaded|timeout|timed out|ECONNRESET|ETIMEDOUT|socket hang up|fetch failed|rate limit|temporarily/i;
+const AUTH_STATUS = new Set([401, 403]);
 const CAPTION_SEPARATOR = '\n\n';
 const CAPTION_MAX = 2_200;
 const SCRIPT_MAX = 40_000;
@@ -119,6 +128,7 @@ function clip(v, max) {
 }
 
 const unitKey = (id, stage) => `${id}:${stage}`;
+const skipKey = (id, stage) => `${id}:${stage}`;
 const itemLabel = (post) => `${post.post_date} ${post.format}`;
 const subjectText = (subject) => subject ?? 'non précisé';
 const withDefaults = (p) => ({
@@ -128,6 +138,8 @@ const withDefaults = (p) => ({
   skipped: p.skipped || {},
   relaunches: p.relaunches || 0,
   consecutiveFailures: p.consecutiveFailures || 0,
+  transientStreak: p.transientStreak || 0,
+  waitUntil: p.waitUntil || null,
   written: p.written || 0,
   events: p.events || [],
   usage: p.usage || { calls: 0, inputTokens: 0, outputTokens: 0 },
@@ -137,6 +149,21 @@ const requestOptions = (deadline) => ({
   timeout: Math.max(MIN_REQUEST_MS, deadline - Date.now()),
 });
 const client = (apiKey) => new Anthropic({ apiKey, maxRetries: 1 });
+
+// ---------- Erreurs de l'IA ----------
+
+function isTransientAiError(err) {
+  return TRANSIENT_STATUS.has(err?.status) || TRANSIENT_RE.test(String(err?.message || ''));
+}
+
+function isAuthError(err) {
+  return AUTH_STATUS.has(err?.status);
+}
+
+// 60 s, 120 s, 240 s… plafonné à 10 min
+const backoffMs = (n) => Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** n);
+
+const timeFr = (iso) => new Date(iso).toLocaleTimeString('fr-FR', { timeZone: 'Europe/Paris' });
 
 function parseJson(text) {
   const cleaned = String(text).replace(/```json|```/g, '').trim();
@@ -305,7 +332,7 @@ async function callJson({ apiKey, reference, examples, system, payload, maxToken
   }
 }
 
-// Contrôle de cohérence. Une erreur de l'API remonte (elle compte comme erreur d'IA).
+// Contrôle de cohérence. Une erreur de l'API remonte (elle est traitée comme erreur d'IA).
 async function judgeAll(ctx, items) {
   if (!items.length) return new Map();
   return judgeCoherence({
@@ -339,7 +366,8 @@ function resetUnit(state, id, stage) {
   delete state.corrections[key];
 }
 
-// Rejet d'une étape. Retourne « retry » tant qu'il reste une tentative, sinon met l'élément de côté.
+// Rejet d'une étape. Retourne « retry » tant qu'il reste une tentative, sinon met l'étape de côté
+// pour ce seul contenu : les autres contenus continuent.
 async function failUnit(ctx, post, stage, reason) {
   const { state } = ctx;
   const key = unitKey(post.id, stage);
@@ -352,7 +380,7 @@ async function failUnit(ctx, post, stage, reason) {
     return { status: 'retry' };
   }
 
-  state.skipped[post.id] = stage;
+  state.skipped[skipKey(post.id, stage)] = stage;
   pushEvent(state, 'error', `${itemLabel(post)} · ${STAGE_LABEL[stage]} : ${reason}. Mis de côté après ${n} tentatives.`);
   await saveFields(ctx.db, ctx.ownerId, post.id, {
     gen_error: `${STAGE_LABEL[stage]} : ${reason}`.slice(0, GEN_ERROR_MAX),
@@ -363,7 +391,7 @@ async function failUnit(ctx, post, stage, reason) {
 
 // ---------- Étapes ----------
 
-// Étape 1 : brief, et script pour les formats « Vidéo courte ». Jugée avant écriture.
+// Étape brief : brief, et script pour les formats « Vidéo courte ». Jugée avant écriture.
 async function produceBrief(ctx) {
   const { post, subject } = ctx.job;
   const manual = Boolean(post.brief_manual_at) && hasText(post.brief);
@@ -429,7 +457,7 @@ async function produceBrief(ctx) {
   return { status: 'written' };
 }
 
-// Étape 2 : script long, une partie par appel. Le script complet est jugé avant écriture.
+// Étape parts : script long, une partie par appel. Le script complet est jugé avant écriture.
 async function producePart(ctx) {
   const { post, subject } = ctx.job;
   const parts = LONG_SCRIPT_PARTS[post.format];
@@ -502,7 +530,7 @@ async function producePart(ctx) {
   return { status: 'written' };
 }
 
-// Étape 3 : légende dérivée du script (ou du brief). Jugée avant écriture.
+// Étape caption : légende dérivée du script (ou du brief). Jugée avant écriture.
 async function produceCaption(ctx) {
   const { post, subject } = ctx.job;
   const scripted = hasScript(post.format);
@@ -622,6 +650,15 @@ function stageOf(r, subject) {
   return null;
 }
 
+// Nombre d'étapes réellement écrites pour un contenu : brief (et script), parties, légende.
+function unitsFor(r, subject) {
+  const stage = stageOf(r, subject);
+  if (!stage) return 0;
+  if (stage === 'caption') return 1;
+  if (stage === 'parts') return 2;
+  return isLong(r.format) ? 3 : 2;
+}
+
 function occurrencesOf(rows) {
   const counter = new Map();
   const out = new Map();
@@ -656,27 +693,23 @@ async function loadWeekItems(db, ownerId, weekStart) {
   return { rows, subjectOf, occurrence: occurrencesOf(rows) };
 }
 
-// Prochaine étape. Priorité : brief et script (toutes les lignes), puis légendes, puis déclinaisons.
-// allowed : liste des étapes autorisées (null = toutes).
+// Prochaine étape : contenu par contenu, dans l'ordre chronologique. Le premier contenu qui a
+// une étape disponible passe. Ses étapes mises de côté sont ignorées, pas le contenu entier.
+// Les déclinaisons passent après tous les contenus de la semaine.
 async function nextJob(db, ownerId, weekStart, state, allowed) {
   const { rows, subjectOf, occurrence } = await loadWeekItems(db, ownerId, weekStart);
   const allow = (stage) => !allowed || allowed.includes(stage);
 
-  const pending = [];
   for (const r of rows) {
-    if (state.skipped[r.id]) continue;
     const subject = subjectOf(r.post_date);
     const stage = stageOf(r, subject);
-    if (stage && allow(stage)) pending.push({ post: r, subject, stage });
-  }
-
-  const pick = pending.find((x) => x.stage !== 'caption') || pending.find((x) => x.stage === 'caption');
-  if (pick) {
+    if (!stage || !allow(stage)) continue;
+    if (state.skipped[skipKey(r.id, stage)]) continue;
     return {
-      stage: pick.stage,
-      post: pick.post,
-      subject: pick.subject,
-      occurrence: occurrence.get(pick.post.id) ?? 0,
+      stage,
+      post: r,
+      subject,
+      occurrence: occurrence.get(r.id) ?? 0,
       weekStart,
     };
   }
@@ -687,9 +720,10 @@ async function nextJob(db, ownerId, weekStart, state, allowed) {
   return null;
 }
 
-async function countPlanned(db, ownerId, weekStart) {
+// Nombre d'étapes à réaliser sur la semaine. Sert de base au pourcentage.
+export async function countPlanned(db, ownerId, weekStart) {
   const { rows, subjectOf } = await loadWeekItems(db, ownerId, weekStart);
-  return rows.filter((r) => stageOf(r, subjectOf(r.post_date))).length;
+  return rows.reduce((n, r) => n + unitsFor(r, subjectOf(r.post_date)), 0);
 }
 
 // Contexte d'une étape : modèle de semaine, call-to-action, exemples pertinents pour l'étape.
@@ -732,7 +766,7 @@ const stepResult = (weekStart, extra) => ({
   ...extra,
 });
 
-// Fin de la demande, avec relance automatique des éléments mis de côté.
+// Fin de la demande, avec relance automatique des étapes mises de côté.
 async function finishWeek(db, ownerId, weekStart, progress) {
   const skipped = Object.keys(progress.skipped);
 
@@ -740,13 +774,13 @@ async function finishWeek(db, ownerId, weekStart, progress) {
     progress.relaunches += 1;
     progress.skipped = {};
     progress.attempts = {};
-    pushEvent(progress, 'warn', `Relance automatique ${progress.relaunches}/${MAX_RELAUNCHES} : ${skipped.length} élément(s) repris avec les corrections demandées.`);
+    pushEvent(progress, 'warn', `Relance automatique ${progress.relaunches}/${MAX_RELAUNCHES} : ${skipped.length} étape(s) reprises avec les corrections demandées.`);
     await saveProgress(db, ownerId, weekStart, progress);
     return stepResult(weekStart, { done: false, kind: 'relance' });
   }
 
   const reason = skipped.length
-    ? `Semaine traitée : ${skipped.length} élément(s) restent en erreur après les relances. Vérifiez-les puis relancez la rédaction.`
+    ? `Semaine traitée : ${skipped.length} étape(s) restent en erreur après les relances. Vérifiez-les puis relancez la rédaction.`
     : 'Semaine rédigée et contrôlée';
   await closeRequest(db, ownerId, weekStart, progress, 'termine', reason);
   return stepResult(weekStart, { done: true });
@@ -756,8 +790,8 @@ async function finishWeek(db, ownerId, weekStart, progress) {
 
 /**
  * Une étape de rédaction pour la semaine commençant le lundi weekStart.
- * Retourne done (fin de la demande) et halted (raison d'un arrêt).
- * Une erreur de l'IA est comptée ; un rejet de contrôle est corrigé automatiquement et ne bloque rien.
+ * Retourne done (fin de la demande), halted (raison d'un arrêt) ou skipped (attente, budget).
+ * Un rejet de contrôle est corrigé automatiquement. Une erreur transitoire de l'IA met la demande en attente.
  */
 export async function runWeekStep({ db, ownerId, apiKey, reference, weekStart, budgetMs = STEP_BUDGET_MS }) {
   await ensureRange(db, ownerId, activeFrom(weekStart), addDays(weekStart, 6));
@@ -768,7 +802,7 @@ export async function runWeekStep({ db, ownerId, apiKey, reference, weekStart, b
 
   if (!progress || progress.requestId !== requestId) {
     progress = emptyProgress(requestId, await countPlanned(db, ownerId, weekStart));
-    pushEvent(progress, 'info', `Rédaction démarrée : ${progress.planned} contenu(s) à traiter. Brief et script d'abord, légendes ensuite.`);
+    pushEvent(progress, 'info', `Rédaction démarrée : ${progress.planned} étape(s) à traiter. Script d'abord, légende ensuite, contenu par contenu.`);
   }
   progress = withDefaults(progress);
 
@@ -792,6 +826,11 @@ export async function runWeekStep({ db, ownerId, apiKey, reference, weekStart, b
     return stepResult(weekStart, { done: true, halted: 'arret_auto' });
   }
 
+  // Attente après une erreur transitoire de l'IA : rien n'est lancé avant l'heure prévue
+  if (progress.waitUntil && Date.parse(progress.waitUntil) > Date.now()) {
+    return stepResult(weekStart, { done: false, skipped: 'attente_ia', waitUntil: progress.waitUntil });
+  }
+
   if (budgetMs < MIN_STEP_START_MS) {
     await saveProgress(db, ownerId, weekStart, progress);
     return stepResult(weekStart, { done: false, skipped: 'budget' });
@@ -801,6 +840,7 @@ export async function runWeekStep({ db, ownerId, apiKey, reference, weekStart, b
   if (!job) return finishWeek(db, ownerId, weekStart, progress);
 
   progress.current = describeJob(job);
+  progress.waitUntil = null;
   progress = await saveProgress(db, ownerId, weekStart, progress);
   if (progress.status !== 'en_cours') {
     return stepResult(weekStart, { done: true, halted: progress.status });
@@ -817,14 +857,40 @@ export async function runWeekStep({ db, ownerId, apiKey, reference, weekStart, b
   try {
     outcome = await runUnit(ctx);
   } catch (err) {
-    progress.consecutiveFailures += 1;
     progress.current = null;
+
+    if (isAuthError(err)) {
+      await closeRequest(
+        db, ownerId, weekStart, progress, 'arret_auto',
+        'Clé Claude refusée par Anthropic : vérifiez la clé dans Mon profil, puis relancez la rédaction.'
+      );
+      return stepResult(weekStart, { done: true, halted: 'arret_auto' });
+    }
+
+    if (isTransientAiError(err)) {
+      const n = progress.transientStreak;
+      progress.transientStreak = n + 1;
+      if (progress.transientStreak > MAX_TRANSIENT_STREAK) {
+        await closeRequest(
+          db, ownerId, weekStart, progress, 'arret_auto',
+          'Service IA indisponible de façon prolongée : arrêt automatique. Relancez la rédaction plus tard.'
+        );
+        return stepResult(weekStart, { done: true, halted: 'arret_auto' });
+      }
+      const waitUntil = new Date(Date.now() + backoffMs(n)).toISOString();
+      progress.waitUntil = waitUntil;
+      pushEvent(progress, 'warn', `Service IA momentanément indisponible (${String(err.message).slice(0, 120)}) : nouvelle tentative automatique à ${timeFr(waitUntil)}.`);
+      await saveProgress(db, ownerId, weekStart, progress);
+      return stepResult(weekStart, { done: false, kind: job.stage, skipped: 'attente_ia', waitUntil });
+    }
+
+    progress.consecutiveFailures += 1;
     pushEvent(progress, 'error', `${describeJob(job)} : erreur de l'IA (${err.message})`);
 
     if (progress.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
       await closeRequest(
         db, ownerId, weekStart, progress, 'arret_auto',
-        'Erreurs répétées de l’IA : arrêt automatique. Relancez la rédaction quand le service répond.'
+        'Erreurs répétées de l’IA : arrêt automatique. Relancez la rédaction une fois le problème résolu.'
       );
       return stepResult(weekStart, { done: true, halted: 'arret_auto' });
     }
@@ -833,9 +899,11 @@ export async function runWeekStep({ db, ownerId, apiKey, reference, weekStart, b
   }
 
   progress.consecutiveFailures = 0;
+  progress.transientStreak = 0;
   progress.current = null;
+
   if (outcome.status === 'written') {
-    if (job.stage === 'caption') progress.written += 1;
+    if (job.stage !== 'variants') progress.written += 1;
     pushEvent(progress, 'info', `${describeJob(job)} : enregistré et contrôlé`);
   }
   await saveProgress(db, ownerId, weekStart, progress);
@@ -864,7 +932,7 @@ export async function runContentAutomation({
 }) {
   const deadline = Date.now() + budgetMs;
   const state = withDefaults(emptyProgress('automation', 0));
-  const allowed = scriptsOnly ? ['parts'] : skipScripts ? ['brief', 'caption', 'variants'] : null;
+  const allowed = scriptsOnly ? ['parts', 'brief'] : skipScripts ? ['brief', 'caption', 'variants'] : null;
   const report = { requested: 0, generated: 0, jobs: [], errors: [] };
 
   const [y, m] = today.split('-').map(Number);
@@ -903,6 +971,10 @@ export async function runContentAutomation({
       }
       if (outcome.status === 'partial') break;
     } catch (err) {
+      if (isTransientAiError(err) || isAuthError(err)) {
+        report.errors.push(`${describeJob(job)} : ${err.message}`);
+        break;
+      }
       state.consecutiveFailures += 1;
       report.errors.push(`${describeJob(job)} : ${err.message}`);
       if (state.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) break;
