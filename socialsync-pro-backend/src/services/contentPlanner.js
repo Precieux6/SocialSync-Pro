@@ -156,6 +156,13 @@ function aiUnavailable(message) {
   return err;
 }
 
+// Clé refusée signalée par captionFromScript.js : elle remonte comme erreur d'authentification
+function aiAuthRejected() {
+  const err = new Error('clé Claude refusée par Anthropic');
+  err.status = 401;
+  return err;
+}
+
 function parseJson(text) {
   const cleaned = String(text).replace(/```json|```/g, '').trim();
   const start = cleaned.indexOf('{');
@@ -485,7 +492,8 @@ async function producePart(ctx) {
 }
 
 // Étape caption : légende écrite à partir du script, contrôlée et comparée (captionFromScript.js).
-// Un échec définitif met la légende de côté pour ce seul contenu ; une erreur de l'IA est relancée sur place.
+// Un échec définitif met la légende de côté pour ce seul contenu ; une erreur de l'IA est relancée sur place ;
+// une clé refusée arrête la demande.
 async function produceCaption(ctx) {
   const { post, subject } = ctx.job;
   const result = await generateCaptionFromScript({
@@ -503,6 +511,9 @@ async function produceCaption(ctx) {
     return { status: 'written' };
   }
 
+  if (result.reason === 'AUTH') {
+    throw aiAuthRejected();
+  }
   if (result.reason === 'AI') {
     throw aiUnavailable('service IA indisponible pendant la rédaction de la légende');
   }
