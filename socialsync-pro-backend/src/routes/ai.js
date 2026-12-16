@@ -160,6 +160,7 @@ router.post('/generate-prompt', (req, res) => {
 });
 
 // GET /api/ai/status?weekStart=AAAA-MM-JJ : progression de la rédaction d'une semaine.
+// Les shorts sont exclus du décompte : ils sont produits par la découpe, jamais par la rédaction.
 router.get('/status', requireRole(...WRITE_ROLES), async (req, res) => {
   const weekStart = String(req.query?.weekStart || '');
   if (!isWeekStart(weekStart)) {
@@ -194,6 +195,7 @@ router.get('/status', requireRole(...WRITE_ROLES), async (req, res) => {
       .select('id, post_date, format, status, caption, ai_generated_at, gen_error, gen_error_at, gen_duration_ms, updated_at')
       .eq('owner_id', req.ownerId)
       .eq('is_adhoc', false)
+      .eq('is_short', false)
       .eq('platform', 'instagram')
       .neq('status', 'publie')
       .gte('post_date', weekStart)
