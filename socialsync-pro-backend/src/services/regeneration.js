@@ -1,13 +1,15 @@
 // socialsync-pro-backend/src/services/regeneration.js
-// Remise à neuf du contenu généré par l'IA, sur une plage de jours.
-// Ne touche jamais : publications publiées ou programmées, hors plan, saisies humaines (manual_edited_at).
-// Un contenu validé n'est remis à neuf que si includeValidated est demandé explicitement,
-// et ses déclinaisons avec lui.
+// Remise à neuf du contenu généré par l'IA.
+// Règle : un contenu est remis à neuf quand son sujet change (ai_subject différent du sujet actuel).
+// Ne touche jamais : publications publiées ou programmées, hors plan, shorts (is_short),
+// saisies humaines (manual_edited_at). Le champ brief n'est pas effacé ici : le planificateur le réécrit,
+// sauf s'il a été saisi à la main (brief_manual_at).
 import { endOfWeek } from './calendarBlocks.js';
-import { isResettable } from './subjects.js';
+import { isResettable, isStale, loadSubjectResolver } from './subjects.js';
 
 const CHUNK = 200;
-const SELECT = 'id, post_date, platform, status, reviewed_at, source_post_id, is_adhoc, manual_edited_at, ai_generated_at, ai_subject, caption';
+const SELECT =
+  'id, post_date, platform, status, reviewed_at, source_post_id, is_adhoc, is_short, manual_edited_at, ai_generated_at, ai_subject, caption';
 
 const RESET_FIELDS = {
   caption: '',
@@ -32,15 +34,17 @@ function candidatesQuery(db, ownerId, { from, to, postId }) {
     .eq('owner_id', ownerId)
     .eq('status', 'brouillon')
     .eq('is_adhoc', false)
+    .eq('is_short', false)
     .is('manual_edited_at', null);
   q = postId ? q.eq('id', postId) : q.gte('post_date', from).lte('post_date', to);
   return q;
 }
 
 /**
- * Remet à neuf le contenu IA sur la plage (toutes plateformes).
- * Un contenu validé est conservé, sauf includeValidated. Ses déclinaisons le sont aussi.
+ * Remet à neuf le contenu IA dont le sujet a changé sur la plage.
+ * Un contenu validé est réécrit seulement si son sujet a changé (ou si includeValidated est demandé).
  * Retourne { reset, skippedValidated }.
+ * L'appelant doit avoir enregistré le nouveau thème (et supprimé les thématiques de l'agent) avant l'appel.
  */
 export async function resetGeneratedPostsDetailed(
   db,
@@ -55,35 +59,30 @@ export async function resetGeneratedPostsDetailed(
   if (error) throw new Error(`remise à zéro (lecture) : ${error.message}`);
 
   const rows = (data || []).filter(isResettable);
-  const validated = rows.filter((r) => r.reviewed_at);
-  const kept = new Set();
+  const subjectOf = from && to
+    ? await loadSubjectResolver(db, ownerId, from, to)
+    : () => null;
 
-  if (!includeValidated) {
-    for (const r of validated) kept.add(r.id);
-    // Une déclinaison d'un contenu conservé est conservée aussi
-    for (const r of rows) {
-      if (r.source_post_id && kept.has(r.source_post_id)) kept.add(r.id);
-    }
-  }
+  const targets = rows.filter(
+    (r) => includeValidated || !r.reviewed_at || isStale(r, subjectOf(r.post_date))
+  );
+  const targetIds = new Set(targets.map((r) => r.id));
+  const skippedValidated = rows.filter((r) => r.reviewed_at && !targetIds.has(r.id)).length;
 
-  const targets = rows.filter((r) => !kept.has(r.id)).map((r) => r.id);
   let reset = 0;
-
-  for (let i = 0; i < targets.length; i += CHUNK) {
+  const ids = [...targetIds];
+  for (let i = 0; i < ids.length; i += CHUNK) {
     const { data: done, error: uErr } = await db
       .from('editorial_posts')
       .update({ ...RESET_FIELDS, updated_at: new Date().toISOString() })
       .eq('owner_id', ownerId)
-      .in('id', targets.slice(i, i + CHUNK))
+      .in('id', ids.slice(i, i + CHUNK))
       .select('id');
     if (uErr) throw new Error(`remise à zéro : ${uErr.message}`);
     reset += done?.length ?? 0;
   }
 
-  return {
-    reset,
-    skippedValidated: includeValidated ? 0 : validated.length,
-  };
+  return { reset, skippedValidated };
 }
 
 export async function resetGeneratedPosts(db, ownerId, options) {
@@ -99,8 +98,7 @@ export function resetGeneratedWeek(db, ownerId, weekStart, { includeValidated = 
   });
 }
 
-// Une seule publication : le brief modifié est conservé, le contenu validé est remplacé
-// (le changement a été confirmé dans l'interface).
+// Une seule publication : le contenu est remis à neuf dans tous les cas (action confirmée côté interface).
 export function resetGeneratedPost(db, ownerId, postId) {
   return resetGeneratedPosts(db, ownerId, { postId, includeValidated: true });
 }
@@ -123,7 +121,7 @@ export async function clearAgentDailyThemes(db, ownerId, from, to) {
 export async function previewReset(db, ownerId, { from, to }) {
   const { data, error } = await db
     .from('editorial_posts')
-    .select('status, is_adhoc, reviewed_at, manual_edited_at, ai_generated_at, ai_subject, caption')
+    .select('status, is_adhoc, is_short, reviewed_at, manual_edited_at, ai_generated_at, ai_subject, caption')
     .eq('owner_id', ownerId)
     .gte('post_date', from)
     .lte('post_date', to);
@@ -137,5 +135,6 @@ export async function previewReset(db, ownerId, { from, to }) {
     scheduled: rows.filter((r) => r.status === 'programme').length,
     published: rows.filter((r) => r.status === 'publie').length,
     manualEdited: rows.filter((r) => r.manual_edited_at).length,
+    shortsProtected: rows.filter((r) => r.is_short).length,
   };
 }
