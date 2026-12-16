@@ -1,10 +1,10 @@
 // socialsync-pro-backend/src/services/draftVideoPurge.js
 // Purge des vidéos oubliées en brouillon.
 // Règle : une publication encore en brouillon dont la date est échue depuis 3 jours
-// (mercredi -> purge le samedi) perd son lien vidéo, et son fichier est supprimé s'il n'est
-// plus utilisé. Il disparaît aussi de la médiathèque. Les publications programmées, en cours
-// ou publiées ne sont jamais touchées. Un fichier encore utilisé par une publication récente
-// n'est jamais supprimé.
+// perd son lien vidéo, et son fichier est supprimé s'il n'est plus utilisé.
+// Les shorts (is_short) ne sont jamais concernés : leur clip est géré par la vidéo longue source.
+// Les publications programmées, en cours ou publiées ne sont jamais touchées.
+// Un fichier encore utilisé par une publication vivante ou récente n'est jamais supprimé.
 import { deleteR2Object, resolveR2Target } from './r2Storage.js';
 import { addDays, parisToday } from './calendarBlocks.js';
 
@@ -107,6 +107,7 @@ export async function purgeStaleDraftVideos({ admin, today = parisToday() }) {
     .from('editorial_posts')
     .select('id, owner_id, post_date, status, video_url')
     .eq('status', 'brouillon')
+    .eq('is_short', false)
     .not('video_url', 'is', null)
     .lte('post_date', cutoff)
     .limit(MAX_ROWS);
