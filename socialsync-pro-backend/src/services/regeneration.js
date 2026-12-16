@@ -2,15 +2,16 @@
 // Remise à neuf du contenu généré par l'IA.
 // Règle : un contenu est remis à neuf quand son sujet change (ai_subject différent du sujet actuel).
 // Ne touche jamais : publications publiées ou programmées, hors plan, shorts (is_short),
-// saisies humaines (manual_edited_at). Le champ brief n'est pas effacé ici : le planificateur le réécrit,
-// sauf s'il a été saisi à la main (brief_manual_at).
+// saisies humaines (manual_edited_at). Le brief saisi à la main (brief_manual_at) n'est jamais effacé.
 import { endOfWeek } from './calendarBlocks.js';
 import { isResettable, isStale, loadSubjectResolver } from './subjects.js';
 
 const CHUNK = 200;
 const SELECT =
-  'id, post_date, platform, status, reviewed_at, source_post_id, is_adhoc, is_short, manual_edited_at, ai_generated_at, ai_subject, caption';
+  'id, post_date, platform, status, reviewed_at, source_post_id, is_adhoc, is_short, manual_edited_at, ai_generated_at, ai_subject, caption, brief_manual_at';
 
+// Contenu effacé. Le sujet (ai_subject) est volontairement CONSERVÉ : il permet de détecter
+// qu'un contenu a été écrit pour un autre sujet. L'effacer rendait le contenu invisible au contrôle.
 const RESET_FIELDS = {
   caption: '',
   first_comment: '',
@@ -21,7 +22,6 @@ const RESET_FIELDS = {
   script: '',
   script_parts: [],
   ai_generated_at: null,
-  ai_subject: null,
   reviewed_at: null,
   gen_error: null,
   gen_error_at: null,
@@ -44,7 +44,6 @@ function candidatesQuery(db, ownerId, { from, to, postId }) {
  * Remet à neuf le contenu IA dont le sujet a changé sur la plage.
  * Un contenu validé est réécrit seulement si son sujet a changé (ou si includeValidated est demandé).
  * Retourne { reset, skippedValidated }.
- * L'appelant doit avoir enregistré le nouveau thème (et supprimé les thématiques de l'agent) avant l'appel.
  */
 export async function resetGeneratedPostsDetailed(
   db,
@@ -72,14 +71,27 @@ export async function resetGeneratedPostsDetailed(
   let reset = 0;
   const ids = [...targetIds];
   for (let i = 0; i < ids.length; i += CHUNK) {
+    const chunk = ids.slice(i, i + CHUNK);
+    const now = new Date().toISOString();
+
     const { data: done, error: uErr } = await db
       .from('editorial_posts')
-      .update({ ...RESET_FIELDS, updated_at: new Date().toISOString() })
+      .update({ ...RESET_FIELDS, updated_at: now })
       .eq('owner_id', ownerId)
-      .in('id', ids.slice(i, i + CHUNK))
+      .in('id', chunk)
       .select('id');
     if (uErr) throw new Error(`remise à zéro : ${uErr.message}`);
     reset += done?.length ?? 0;
+
+    // Le brief écrit par l'IA est effacé, sauf s'il a été saisi à la main.
+    // Sans cela, la légende était réécrite à partir de l'ancien brief.
+    const { error: bErr } = await db
+      .from('editorial_posts')
+      .update({ brief: '', updated_at: now })
+      .eq('owner_id', ownerId)
+      .in('id', chunk)
+      .is('brief_manual_at', null);
+    if (bErr) throw new Error(`remise à zéro du brief : ${bErr.message}`);
   }
 
   return { reset, skippedValidated };
@@ -98,7 +110,7 @@ export function resetGeneratedWeek(db, ownerId, weekStart, { includeValidated = 
   });
 }
 
-// Une seule publication : le contenu est remis à neuf dans tous les cas (action confirmée côté interface).
+// Une seule publication : remise à neuf dans tous les cas (action confirmée côté interface).
 export function resetGeneratedPost(db, ownerId, postId) {
   return resetGeneratedPosts(db, ownerId, { postId, includeValidated: true });
 }
