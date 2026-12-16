@@ -3,7 +3,7 @@
 // pour chaque autre réseau où son format est publiable (Facebook, TikTok, YouTube).
 // Le sujet et le message restent ceux de la source. Le langage, la longueur et la structure changent.
 import Anthropic from '@anthropic-ai/sdk';
-import { addDays, endOfWeek, startOfWeek } from './calendarBlocks.js';
+import { activeFrom, addDays, endOfWeek, startOfWeek } from './calendarBlocks.js';
 import { looksComplete } from './textGuards.js';
 import {
   NETWORK_CAPTION_MAX,
@@ -180,15 +180,15 @@ async function pendingFor(db, ownerId, from, to) {
   return { mirrors, sources, pending: mirrors.filter((m) => isPending(m, sources)) };
 }
 
-// Nombre de déclinaisons à rédiger dans la semaine
+// Nombre de déclinaisons à rédiger dans la semaine (jours non écoulés uniquement)
 export async function countPendingVariants(db, ownerId, weekStart) {
-  const { pending } = await pendingFor(db, ownerId, weekStart, endOfWeek(weekStart));
+  const { pending } = await pendingFor(db, ownerId, activeFrom(weekStart), endOfWeek(weekStart));
   return pending.length;
 }
 
 // Semaines (lundi) contenant des déclinaisons à rédiger, à partir de la date donnée
 export async function pendingVariantWeeks(db, ownerId, from) {
-  const { pending } = await pendingFor(db, ownerId, from, addDays(from, HORIZON_DAYS - 1));
+  const { pending } = await pendingFor(db, ownerId, activeFrom(from), addDays(from, HORIZON_DAYS - 1));
   return [...new Set(pending.map((m) => startOfWeek(m.post_date)))].sort();
 }
 
@@ -287,13 +287,14 @@ async function callVariants({ apiKey, reference, items, ctas, deadline }) {
 }
 
 // Une étape de déclinaison pour la semaine commençant le lundi weekStart.
-// Retourne { requested, generated, failed, current, durationMs }.
+// Seuls les jours non écoulés sont traités. Retourne { requested, generated, failed, current, durationMs }.
 export async function runVariantStep({ db, ownerId, apiKey, reference, weekStart, budgetMs }) {
   const startedAt = Date.now();
+  const from = activeFrom(weekStart);
   const to = endOfWeek(weekStart);
   const empty = { weekStart, requested: 0, generated: 0, failed: 0, current: [], durationMs: 0 };
 
-  const mirrors = await loadMirrors(db, ownerId, weekStart, to);
+  const mirrors = await loadMirrors(db, ownerId, from, to);
   const sources = await loadSources(db, ownerId, [...new Set(mirrors.map((m) => m.source_post_id))]);
   await reconcile(db, ownerId, mirrors, sources);
 
