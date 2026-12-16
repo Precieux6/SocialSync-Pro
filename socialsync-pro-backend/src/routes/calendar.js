@@ -205,15 +205,48 @@ async function dispatchWeekJobs() {
   }
 }
 
-// Demande la rédaction d'une semaine dont la fenêtre est ouverte, puis la lance immédiatement.
-async function requestWeekRegeneration(db, ownerId, weekStart) {
-  if (!isGenerationOpen(weekStart)) return { dispatched: false, reason: 'fenêtre non ouverte' };
-  const { error } = await db
+// Ouvre la demande de rédaction d'une semaine. Crée la ligne de semaine si elle n'existe pas
+// (une semaine sans thème n'a pas de ligne dans weeks_themes). Réinitialise le suivi précédent.
+async function openWeekRequest(db, ownerId, weekStart, userId = ownerId) {
+  const now = new Date().toISOString();
+  const { data: existing, error: eErr } = await db
     .from('weeks_themes')
-    .update({ gen_requested_at: new Date().toISOString(), gen_done_at: null, gen_cancel_requested_at: null })
+    .select('week_start')
     .eq('owner_id', ownerId)
-    .eq('week_start', weekStart);
-  if (error) throw new Error(`demande de rédaction : ${error.message}`);
+    .eq('week_start', weekStart)
+    .maybeSingle();
+  if (eErr) throw new Error(`lecture de la semaine : ${eErr.message}`);
+
+  if (existing) {
+    const { error } = await db
+      .from('weeks_themes')
+      .update({ gen_requested_at: now, gen_done_at: null, gen_cancel_requested_at: null })
+      .eq('owner_id', ownerId)
+      .eq('week_start', weekStart);
+    if (error) throw new Error(`demande de rédaction : ${error.message}`);
+  } else {
+    const { error } = await db
+      .from('weeks_themes')
+      .insert([{
+        owner_id: ownerId,
+        user_id: userId,
+        week_start: weekStart,
+        week: isoWeekNumber(weekStart),
+        title: '',
+        ai_generated: false,
+        gen_requested_at: now,
+        gen_done_at: null,
+        gen_cancel_requested_at: null,
+      }]);
+    if (error) throw new Error(`création de la semaine : ${error.message}`);
+  }
+  return now;
+}
+
+// Demande la rédaction d'une semaine dont la fenêtre est ouverte, puis la lance immédiatement.
+async function requestWeekRegeneration(db, ownerId, weekStart, userId = ownerId) {
+  if (!isGenerationOpen(weekStart)) return { dispatched: false, reason: 'fenêtre non ouverte' };
+  await openWeekRequest(db, ownerId, weekStart, userId);
   return dispatchWeekJobs();
 }
 
@@ -291,7 +324,6 @@ router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
     // La rédaction n'est lancée que si la fenêtre de la semaine est ouverte
     const genOpen = weekOpen && isGenerationOpen(weekStart);
 
-    const now = new Date().toISOString();
     const row = {
       owner_id: req.ownerId,
       user_id: req.user.id,
@@ -300,9 +332,6 @@ router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
       title,
       ai_generated: false,
     };
-    if (genOpen) {
-      Object.assign(row, { gen_requested_at: now, gen_done_at: null, gen_cancel_requested_at: null });
-    }
 
     const { data, error } = await req.db
       .from('weeks_themes')
@@ -313,13 +342,16 @@ router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
 
     let reset = { reset: 0, skippedValidated: 0 };
     let clearedDailyThemes = 0;
-    let dispatch = null;
     if (weekOpen) {
       // Les contenus rédigés pour l'ancien sujet sont remis à neuf, même hors fenêtre
       clearedDailyThemes = await clearAgentDailyThemes(req.db, req.ownerId, from, to);
       reset = await resetGeneratedPostsDetailed(req.db, req.ownerId, { from, to, includeValidated });
     }
+
+    // Ouverture de la demande et lancement, uniquement si la fenêtre est ouverte
+    let dispatch = { dispatched: false };
     if (genOpen) {
+      await openWeekRequest(req.db, req.ownerId, weekStart, req.user.id);
       dispatch = await dispatchWeekJobs();
     }
 
@@ -328,7 +360,7 @@ router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
       updatedWeek: data,
       generation: {
         queued: genOpen,
-        dispatched: dispatch?.dispatched ?? false,
+        dispatched: dispatch.dispatched,
         reset: reset.reset,
         skippedValidated: reset.skippedValidated,
         clearedDailyThemes,
@@ -340,6 +372,45 @@ router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
         weekStart,
       },
     });
+  } catch (err) {
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// POST /api/calendar/themes/:weekStart/request : ouvre la demande de rédaction (bouton « Rédiger »).
+// Même logique que la fin de PUT /themes/:weekStart : une semaine sans thème a désormais un suivi.
+router.post('/themes/:weekStart/request', THEME_EDITORS, async (req, res) => {
+  const weekStart = String(req.params.weekStart || '');
+  if (!isWeekStart(weekStart)) {
+    return res.status(400).json({ success: false, error: 'Date de semaine invalide.' });
+  }
+  if (activeFrom(weekStart) > endOfWeek(weekStart)) {
+    return res.status(409).json({ success: false, error: 'Cette semaine est écoulée : rien à rédiger.' });
+  }
+  if (!isGenerationOpen(weekStart)) {
+    return res.status(409).json({
+      success: false,
+      code: 'GENERATION_NOT_OPEN',
+      error: `La rédaction de cette semaine s'ouvre ${opensOnLabel(weekStart)}.`,
+    });
+  }
+
+  try {
+    const row = await loadWeekRow(req.db, req.ownerId, weekStart);
+    const stored = row?.gen_progress || {};
+    const running = Boolean(row?.gen_requested_at)
+      && (!row.gen_done_at || Date.parse(row.gen_done_at) < Date.parse(row.gen_requested_at))
+      && ['en_cours', 'en_attente'].includes(stored.status);
+
+    if (running) {
+      // Une rédaction tourne déjà : son suivi n'est pas réinitialisé
+      const dispatch = await dispatchWeekJobs();
+      return res.json({ success: true, weekStart, alreadyRunning: true, dispatched: dispatch.dispatched });
+    }
+
+    const requestedAt = await openWeekRequest(req.db, req.ownerId, weekStart, req.user.id);
+    const dispatch = await dispatchWeekJobs();
+    res.json({ success: true, weekStart, requestedAt, dispatched: dispatch.dispatched });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -477,7 +548,7 @@ router.post('/themes/:weekStart/resume', THEME_EDITORS, async (req, res) => {
       percent: 0,
       current: null,
       consecutiveFailures: 0,
-      transientStreak: 0,
+      aiErrorStreak: 0,
       waitUntil: null,
       relaunches: 0,
       attempts: {},
@@ -583,7 +654,7 @@ router.put('/daily-themes/:date', THEME_EDITORS, async (req, res) => {
       to: date,
       includeValidated,
     });
-    const dispatch = await requestWeekRegeneration(req.db, req.ownerId, weekStart);
+    const dispatch = await requestWeekRegeneration(req.db, req.ownerId, weekStart, req.user.id);
 
     res.json({
       success: true,
@@ -847,7 +918,7 @@ router.put('/posts/:id', async (req, res) => {
       await resetGeneratedPost(req.db, req.ownerId, req.params.id);
       post = (await loadPost(req, req.params.id)) || data;
       if (isGenerationOpen(generation.weekStart)) {
-        const dispatch = await requestWeekRegeneration(req.db, req.ownerId, generation.weekStart);
+        const dispatch = await requestWeekRegeneration(req.db, req.ownerId, generation.weekStart, req.user.id);
         generation = { ...generation, queued: true, dispatched: dispatch.dispatched };
       } else {
         generation = {
