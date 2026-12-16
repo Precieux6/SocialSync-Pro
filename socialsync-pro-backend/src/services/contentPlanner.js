@@ -105,8 +105,9 @@ Vous êtes le directeur éditorial de ce studio. Vous rédigez les publications 
 
 Règles :
 - Le SUJET de chaque publication est son champ « sujet » : la thématique du jour si elle existe, sinon le thème de la semaine. Toute la publication traite ce sujet, et uniquement lui.
-- Les champs « references », « brief », les exemples validés et le calendrier de référence ne fixent que la forme : ton, structure, longueur, type de visuel. Ne reprenez jamais leur sujet, leurs thèmes ni leurs exemples de contenu. Si un exemple ou le calendrier traite d'un autre domaine, n'en tenez pas compte pour le fond.
-- Le champ « brief » est l'intention éditoriale du post : réécrivez-le entièrement pour qu'il corresponde au sujet actuel. Il ne doit jamais reprendre un ancien sujet.
+- Les champs « references », « brief_precedent », les exemples validés et le calendrier de référence ne fixent que la forme : ton, structure, longueur, type de visuel. Ne reprenez jamais leur sujet, leurs thèmes ni leurs exemples de contenu. Si un exemple ou le calendrier traite d'un autre domaine, n'en tenez pas compte pour le fond.
+- Le champ « brief » est l'intention éditoriale du post : il doit annoncer exactement le contenu qui suit, pour le sujet actuel. Ne reprenez jamais un brief précédent qui décrit un autre sujet ou une autre séance. Le brief et le texte de la publication doivent traiter le même sujet.
+- Si un champ « brief_saisi » est fourni, il a été écrit à la main par le propriétaire : conservez-le tel quel dans la réponse, sans le réécrire.
 - Respectez le ton, le vocabulaire et la ligne éditoriale du calendrier de référence. N'inventez aucun fait, chiffre, offre ou témoignage absent du calendrier ou du sujet.
 - Si une publication contient un champ « references », c'est la consigne de forme de son créneau, définie par le propriétaire : son prompt image ou miniature (à suivre dans sa structure), son exemple de légende ou de script et sa note.
 - Si des exemples validés sont fournis, reproduisez leur ton, leur structure et leur longueur. Ne copiez pas leur contenu. Un exemple de prompt image d'un jour donné ne s'applique qu'aux publications de ce jour.
@@ -118,7 +119,7 @@ Règles :
   "posts": [
     {
       "id": "<id reçu>",
-      "brief": "intention du post en une phrase, dérivée du sujet actuel",
+      "brief": "intention du post en une ou deux phrases, qui annonce le contenu réel pour le sujet actuel (ou brief_saisi tel quel si fourni)",
       "caption": "corps de la légende avec emojis et sauts de ligne, sans call-to-action final",
       "cta_id": "<id d'un call-to-action reçu, ou null>",
       "first_comment": "premier commentaire, ou chaîne vide",
@@ -155,7 +156,7 @@ const PART_SYSTEM = `
 Vous êtes le rédacteur de scripts vidéo de ce studio. Vous rédigez UNE partie d'un script à lire à voix haute, en français.
 
 Règles :
-- Traitez uniquement le sujet indiqué. Le calendrier de référence, les exemples et les consignes du créneau ne fixent que le ton, le vocabulaire et la structure. N'inventez aucun fait, chiffre ou témoignage.
+- Traitez uniquement le sujet indiqué, et tenez-vous à l'intention annoncée par le brief fourni. Le calendrier de référence, les exemples et les consignes du créneau ne fixent que le ton, le vocabulaire et la structure. N'inventez aucun fait, chiffre ou témoignage.
 - Écrivez uniquement le texte à lire. Les indications de mise en scène sont entre crochets, par exemple [plan large].
 - Pas de titre, pas de numérotation, pas de JSON, pas de commentaire avant ou après le texte.
 - N'utilisez jamais le guillemet droit ("). Utilisez « et ».
@@ -404,19 +405,21 @@ export async function generateWeek({ apiKey, reference, theme, posts, examples =
   throw lastError;
 }
 
-async function generatePart({ apiKey, reference, examples, post, subject, theme, part, total, previous, references, deadline, usage }) {
+// Une partie de script. Le brief annoncé est fourni comme consigne : le script doit l'honorer.
+async function generatePart({ apiKey, reference, examples, post, subject, brief, theme, part, total, previous, references, deadline, usage }) {
   const anthropic = client(apiKey);
   const system = buildSystem(PART_SYSTEM, reference, examples);
 
   const role = part === 1
-    ? 'Cette partie ouvre la vidéo : accroche et présentation du sujet.'
+    ? 'Cette partie ouvre la vidéo : accroche et présentation du sujet annoncé.'
     : part === total
-      ? 'Cette partie conclut la vidéo : synthèse et invitation à agir.'
-      : 'Cette partie développe le sujet, sans répéter ce qui a déjà été dit.';
+      ? 'Cette partie conclut la vidéo : synthèse et invitation à agir, conformes au brief.'
+      : 'Cette partie développe le sujet annoncé, sans répéter ce qui a déjà été dit.';
 
   const user = [
     `Format : ${post.format}. Partie ${part} sur ${total}.`,
     `Sujet de la publication : ${subject || theme || 'non précisé'}.`,
+    brief ? `Brief annoncé (le script doit correspondre à ce contenu) :\n${brief}` : '',
     `Longueur de cette partie : environ ${PART_WORDS[post.format]} mots.`,
     role,
     references ? `Consignes de forme du créneau (à suivre pour le ton et la structure) :\n${JSON.stringify(references)}` : '',
@@ -475,6 +478,10 @@ const isScriptDue = (p, subject) =>
   && !isStale(p, subject)
   && p.ai_subject === (subject ?? null);
 
+// Brief à conserver : saisi à la main (et non vide) ou, à défaut, réécrit par l'IA.
+// Un brief vide n'est jamais considéré comme saisi : il est toujours réécrit.
+const keepsManualBrief = (row) => Boolean(row.brief_manual_at) && hasText(row.brief);
+
 async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadline, usage }) {
   const startedAt = Date.now();
   const formats = kind === 'heavy' ? HEAVY_FORMATS : LIGHT_FORMATS;
@@ -521,13 +528,15 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
       p.format,
       occurrence.get(p.id) ?? 0
     );
+    const kept = keepsManualBrief(p);
     return {
       id: p.id,
       date: p.post_date,
       format: p.format,
       sujet: subjectOf(p.post_date),
-      // Brief saisi à la main : fourni comme consigne, à conserver tel quel
-      brief_saisi: p.brief_manual_at ? clip(p.brief, 2000) : null,
+      // Brief saisi à la main : à conserver tel quel. Sinon, le brief précédent sert seulement d'indice
+      // de forme et ne doit jamais imposer son sujet.
+      ...(kept ? { brief_saisi: clip(p.brief, 2000) } : { brief_precedent: clip(p.brief, 2000) || null }),
       plateformes_cibles: [MODEL_PLATFORM],
       script_mode: SCRIPT_FORMATS.includes(p.format) ? 'vide' : 'complet',
       ...(references ? { references } : {}),
@@ -608,10 +617,18 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
 
     const subject = subjectOf(original.post_date);
 
-    // Le brief est réécrit à chaque changement de sujet, sauf s'il a été saisi à la main
-    const briefValue = original.brief_manual_at
-      ? original.brief
-      : (clip(row.brief, 5000) || original.brief || '');
+    // Le brief est toujours réécrit pour le sujet actuel, sauf brief saisi à la main (non vide).
+    // Un brief vide ou resté sur l'ancien sujet ne peut pas être conservé.
+    let briefValue;
+    if (keepsManualBrief(original)) {
+      briefValue = original.brief;
+    } else {
+      briefValue = clip(row.brief, 5000);
+    }
+    if (!hasText(briefValue)) {
+      await markPostsFailed(db, ownerId, [original.id], 'Brief absent de la réponse de Claude : relancer la rédaction.');
+      continue;
+    }
 
     const now = new Date().toISOString();
     const update = {
@@ -631,7 +648,7 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
       gen_duration_ms: perPost,
     };
     if (SCRIPT_FORMATS.includes(original.format)) {
-      // Le script long est rédigé ensuite, pour le sujet actuel
+      // Le script long est rédigé ensuite, pour le sujet et le brief actuels
       update.script = '';
       update.script_parts = [];
     } else {
@@ -657,6 +674,7 @@ async function planJob({ db, ownerId, apiKey, reference, weekStart, kind, deadli
       subject,
       field: 'caption',
       text: caption,
+      brief: briefValue,
     });
     generated += 1;
   }
@@ -683,7 +701,7 @@ async function scriptJob({ db, ownerId, apiKey, reference, post, deadline, maxPa
 
   const { data: row, error: rErr } = await db
     .from('editorial_posts')
-    .select('script_parts, ai_subject, caption, status, reviewed_at, manual_edited_at, ai_generated_at')
+    .select('script_parts, brief, ai_subject, caption, status, reviewed_at, manual_edited_at, ai_generated_at')
     .eq('id', post.id)
     .eq('owner_id', ownerId)
     .maybeSingle();
@@ -715,7 +733,7 @@ async function scriptJob({ db, ownerId, apiKey, reference, post, deadline, maxPa
       let text;
       try {
         text = await generatePart({
-          apiKey, reference, examples, post, subject, theme: null,
+          apiKey, reference, examples, post, subject, brief: text_(row.brief), theme: null,
           part: i, total: parts, previous, references, deadline, usage,
         });
       } catch (err) {
@@ -780,8 +798,14 @@ async function scriptJob({ db, ownerId, apiKey, reference, post, deadline, maxPa
       subject,
       field: 'script',
       text: script,
+      brief: row.brief,
     }],
   };
+}
+
+// Petit utilitaire : texte nettoyé ou chaîne vide
+function text_(v) {
+  return cleanText(v) || '';
 }
 
 // Jobs quotidiens : chaque job de rédaction disponible, par semaine et par type.
@@ -990,7 +1014,7 @@ export async function runWeekStep({ db, ownerId, apiKey, reference, weekStart, b
     throw wrapStepError(next.kind, err);
   }
 
-  // Contrôle automatique du lot écrit
+  // Contrôle automatique du lot écrit (texte et brief)
   const written = result.written || [];
   let verified = 0;
   let rejected = 0;
@@ -1029,7 +1053,7 @@ export async function runWeekStep({ db, ownerId, apiKey, reference, weekStart, b
       );
     } else {
       progress.consecutiveFailures = 0;
-      pushEvent(progress, 'info', `${verdicts.length} contenu(s) vérifié(s) : sujet et contenu conformes`);
+      pushEvent(progress, 'info', `${verdicts.length} contenu(s) vérifié(s) : texte et brief conformes au sujet`);
     }
   }
 
