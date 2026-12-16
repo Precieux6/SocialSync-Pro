@@ -6,14 +6,14 @@
 //   2. Gemini propose N passages, N = nombre de créneaux configurés.
 //   3. ffmpeg découpe chaque passage en 9:16 sur la source pleine qualité, avec une marge.
 //   4. faster-whisper donne le début de chaque mot (source unique des temps).
-//   5. Le script ajuste début et fin sur des phrases complètes, entre 45 et 90 secondes.
+//   5. Le script ajuste début et fin sur des phrases complètes, entre 90 et 120 secondes.
 //   6. Claude corrige des mots par position, rédige la légende, les hashtags et le titre,
 //      et choisit les mots à mettre en valeur. Une correction douteuse est ignorée.
 //   7. Sous-titres ASS : un mot apparaît à l'instant où il est prononcé ; les mots en valeur
 //      sont en script cyan.
 //   8. Le clip est envoyé sur R2, son adresse publique est vérifiée, puis les publications sont créées.
-//      Le champ script reçoit le texte corrigé ; le champ caption reçoit la légende, l'appel à l'action
-//      et les hashtags.
+//      Chaque ligne est marquée is_short = true : elle n'entre ni dans la rédaction automatique,
+//      ni dans la remise à neuf, ni dans les déclinaisons, ni dans la réconciliation du modèle.
 import 'dotenv/config';
 import fs from 'fs';
 import os from 'os';
@@ -1077,6 +1077,8 @@ async function uploadClip(ownerId, localPath) {
   return url;
 }
 
+// Une ligne de short est identifiée par (espace, date, réseau, source). Seules les lignes de shorts
+// sont concernées : une ligne du modèle n'est jamais remplacée par un short.
 async function saveShortRow(row, sourcePostId) {
   const { data: found, error: fErr } = await db
     .from('editorial_posts')
@@ -1086,6 +1088,7 @@ async function saveShortRow(row, sourcePostId) {
     .eq('format', SHORT_FORMAT)
     .eq('platform', row.platform)
     .eq('is_adhoc', false)
+    .eq('is_short', true)
     .limit(1);
   if (fErr) throw new Error(`lecture des publications : ${fErr.message}`);
   const existing = found?.[0];
@@ -1267,6 +1270,7 @@ async function processLongPost(post, reference, ctas, claudeKey, plan) {
           source_post_id: post.id,
           status: 'brouillon',
           is_adhoc: false,
+          is_short: true,
           ai_generated_at: now,
           reviewed_at: null,
         };
