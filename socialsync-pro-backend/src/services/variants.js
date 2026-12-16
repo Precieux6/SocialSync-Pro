@@ -1,6 +1,7 @@
 // socialsync-pro-backend/src/services/variants.js
 // Déclinaison automatique : chaque publication Instagram rédigée donne une version adaptée
 // pour chaque autre réseau où son format est publiable (Facebook, TikTok, YouTube).
+// Les shorts (is_short) ne sont pas déclinés : ils sont déjà produits pour chaque réseau.
 // Le sujet et le message restent ceux de la source. Le langage, la longueur et la structure changent.
 import Anthropic from '@anthropic-ai/sdk';
 import { activeFrom, addDays, endOfWeek, startOfWeek } from './calendarBlocks.js';
@@ -37,7 +38,7 @@ const SCRIPT_FORMATS = ['Vidéo long format', 'Séance YouTube', 'Live'];
 const SOURCE_COLUMNS =
   'id, post_date, format, publish_time, brief, caption, first_comment, tags, image_prompt, thumbnail_prompt, script, slides, media_urls, video_url, status, ai_generated_at, ai_subject';
 const MIRROR_COLUMNS =
-  'id, post_date, format, platform, publish_time, brief, caption, first_comment, tags, image_prompt, thumbnail_prompt, script, slides, media_urls, video_url, status, source_post_id, ai_generated_at, ai_subject, reviewed_at, manual_edited_at, gen_error, is_adhoc';
+  'id, post_date, format, platform, publish_time, brief, caption, first_comment, tags, image_prompt, thumbnail_prompt, script, slides, media_urls, video_url, status, source_post_id, ai_generated_at, ai_subject, reviewed_at, manual_edited_at, gen_error, is_adhoc, is_short';
 
 const VARIANT_SYSTEM = `
 Vous adaptez des publications déjà rédigées pour d'autres réseaux sociaux. Le sujet, le message et les faits restent ceux de la publication source. Seuls le langage, la longueur, la structure et le format changent selon le réseau.
@@ -121,12 +122,14 @@ async function loadCallToActions(db, ownerId) {
     .filter((c) => c.texte);
 }
 
+// Déclinaisons de la plage. Les shorts sont exclus : ils ne passent pas par ce circuit.
 async function loadMirrors(db, ownerId, from, to) {
   const { data, error } = await db
     .from('editorial_posts')
     .select(MIRROR_COLUMNS)
     .eq('owner_id', ownerId)
     .eq('is_adhoc', false)
+    .eq('is_short', false)
     .not('source_post_id', 'is', null)
     .neq('status', 'publie')
     .gte('post_date', from)
@@ -147,7 +150,7 @@ async function loadSources(db, ownerId, ids) {
 }
 
 // Une déclinaison est à rédiger si sa source est rédigée pour le sujet actuel,
-// et si la déclinaison elle-même est vide, périmée, ou jamais rédigée.
+// et si la déclinaison elle-même est à écrire pour ce sujet.
 const isPending = (m, sources, subjectOf) => {
   const src = sources.get(m.source_post_id);
   return Boolean(src)
