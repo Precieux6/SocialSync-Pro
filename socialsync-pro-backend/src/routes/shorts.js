@@ -32,16 +32,18 @@ const serverError = (res, where, err) => {
   return res.status(500).json({ success: false, error: 'Erreur serveur. Réessayez plus tard.' });
 };
 
+// Vidéo longue source. Les publications « frères » (même vidéo, même jour, hors shorts) sont
+// recherchées pour retrouver la ligne de référence ; les shorts déjà produits n'entrent pas dans ce calcul.
 async function resolveLongPost(req, postId) {
   const { data: post, error } = await req.db
     .from('editorial_posts')
-    .select('id, owner_id, post_date, format, video_url, platform')
+    .select('id, owner_id, post_date, format, video_url, platform, is_short')
     .eq('id', postId)
     .eq('owner_id', req.ownerId)
     .maybeSingle();
   if (error) throw new Error(error.message);
   if (!post) return { status: 404, error: 'Publication introuvable.' };
-  if (post.format !== LONG_FORMAT) {
+  if (post.is_short || post.format !== LONG_FORMAT) {
     return { status: 400, error: 'Seule une « Vidéo long format » peut être découpée en shorts.' };
   }
   if (!post.video_url || !String(post.video_url).startsWith('r2://')) {
@@ -53,6 +55,7 @@ async function resolveLongPost(req, postId) {
     .select('id, platform')
     .eq('owner_id', req.ownerId)
     .eq('format', LONG_FORMAT)
+    .eq('is_short', false)
     .eq('post_date', post.post_date)
     .eq('video_url', post.video_url);
   if (sErr) throw new Error(sErr.message);
