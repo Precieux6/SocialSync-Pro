@@ -34,6 +34,7 @@ import {
 } from '../services/weekProgress.js';
 import { countPlanned } from '../services/contentPlanner.js';
 import { startShortsJob } from '../services/shortsJobs.js';
+import { genOpensOn, isGenerationOpen, opensOnLabel } from '../services/generationWindow.js';
 import { FORMATS } from '../config/formats.js';
 
 const router = express.Router();
@@ -204,8 +205,9 @@ async function dispatchWeekJobs() {
   }
 }
 
-// Demande la rédaction de la semaine, puis la lance immédiatement.
+// Demande la rédaction d'une semaine dont la fenêtre est ouverte, puis la lance immédiatement.
 async function requestWeekRegeneration(db, ownerId, weekStart) {
+  if (!isGenerationOpen(weekStart)) return { dispatched: false, reason: 'fenêtre non ouverte' };
   const { error } = await db
     .from('weeks_themes')
     .update({ gen_requested_at: new Date().toISOString(), gen_done_at: null, gen_cancel_requested_at: null })
@@ -254,7 +256,8 @@ router.get('/themes', async (req, res) => {
 
 // PUT /api/calendar/themes/:weekStart
 // Ordre : 1) enregistrer le thème, 2) supprimer les thématiques proposées par l'agent pour la semaine,
-// 3) remettre à neuf les contenus dont le sujet a changé, 4) lancer la rédaction immédiatement.
+// 3) remettre à neuf les contenus dont le sujet a changé, 4) lancer la rédaction si la fenêtre est ouverte.
+// Hors fenêtre, le thème est seulement enregistré : la rédaction s'ouvrira automatiquement plus tard.
 router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
   const weekStart = String(req.params.weekStart || '');
   const title = String(req.body?.title || '').trim().slice(0, 200);
@@ -282,12 +285,12 @@ router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
       });
     }
 
-    // Seuls les jours non écoulés sont concernés
     const from = activeFrom(weekStart);
     const to = endOfWeek(weekStart);
     const weekOpen = from <= to;
+    // La rédaction n'est lancée que si la fenêtre de la semaine est ouverte
+    const genOpen = weekOpen && isGenerationOpen(weekStart);
 
-    // 1. Le thème est enregistré d'abord : si la suite échoue, le thème reste juste
     const now = new Date().toISOString();
     const row = {
       owner_id: req.ownerId,
@@ -297,7 +300,7 @@ router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
       title,
       ai_generated: false,
     };
-    if (weekOpen) {
+    if (genOpen) {
       Object.assign(row, { gen_requested_at: now, gen_done_at: null, gen_cancel_requested_at: null });
     }
 
@@ -312,11 +315,11 @@ router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
     let clearedDailyThemes = 0;
     let dispatch = null;
     if (weekOpen) {
-      // 2. Les thématiques proposées par l'agent ne doivent plus servir de sujet
+      // Les contenus rédigés pour l'ancien sujet sont remis à neuf, même hors fenêtre
       clearedDailyThemes = await clearAgentDailyThemes(req.db, req.ownerId, from, to);
-      // 3. Remise à neuf des contenus dont le sujet a changé
       reset = await resetGeneratedPostsDetailed(req.db, req.ownerId, { from, to, includeValidated });
-      // 4. Lancement immédiat
+    }
+    if (genOpen) {
       dispatch = await dispatchWeekJobs();
     }
 
@@ -324,13 +327,15 @@ router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
       success: true,
       updatedWeek: data,
       generation: {
-        queued: weekOpen,
+        queued: genOpen,
         dispatched: dispatch?.dispatched ?? false,
         reset: reset.reset,
         skippedValidated: reset.skippedValidated,
         clearedDailyThemes,
         from: weekOpen ? from : null,
         to: weekOpen ? to : null,
+        opensOn: genOpensOn(weekStart),
+        opensOnLabel: opensOnLabel(weekStart),
         started: weekStarted(weekStart),
         weekStart,
       },
@@ -340,7 +345,7 @@ router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
   }
 });
 
-// Progression de la rédaction d'une semaine (barre, pourcentage, boutons, journal)
+// Progression de la rédaction d'une semaine (barre, pourcentage, boutons, journal, ouverture)
 router.get('/themes/:weekStart/progress', async (req, res) => {
   const weekStart = String(req.params.weekStart || '');
   if (!isWeekStart(weekStart)) {
@@ -349,6 +354,12 @@ router.get('/themes/:weekStart/progress', async (req, res) => {
 
   try {
     const row = await loadWeekRow(req.db, req.ownerId, weekStart);
+    const generation = {
+      open: isGenerationOpen(weekStart),
+      opensOn: genOpensOn(weekStart),
+      opensOnLabel: opensOnLabel(weekStart),
+    };
+
     if (!row?.gen_requested_at) {
       return res.json({
         success: true,
@@ -357,6 +368,7 @@ router.get('/themes/:weekStart/progress', async (req, res) => {
         doneAt: null,
         canStop: false,
         canResume: false,
+        generation,
         progress: idleProgress(),
       });
     }
@@ -375,7 +387,8 @@ router.get('/themes/:weekStart/progress', async (req, res) => {
       requestedAt: row.gen_requested_at,
       doneAt: row.gen_done_at,
       canStop: running,
-      canResume: resumable && activeFrom(weekStart) <= endOfWeek(weekStart),
+      canResume: resumable && generation.open && activeFrom(weekStart) <= endOfWeek(weekStart),
+      generation,
       progress: {
         ...current,
         waiting: Boolean(current.waitUntil) && Date.parse(current.waitUntil) > Date.now(),
@@ -435,6 +448,13 @@ router.post('/themes/:weekStart/resume', THEME_EDITORS, async (req, res) => {
   }
   if (activeFrom(weekStart) > endOfWeek(weekStart)) {
     return res.status(409).json({ success: false, error: 'Cette semaine est écoulée : rien à reprendre.' });
+  }
+  if (!isGenerationOpen(weekStart)) {
+    return res.status(409).json({
+      success: false,
+      code: 'GENERATION_NOT_OPEN',
+      error: `La rédaction de cette semaine s'ouvre ${opensOnLabel(weekStart)}.`,
+    });
   }
 
   try {
@@ -521,7 +541,7 @@ router.get('/daily-themes/:date', async (req, res) => {
 });
 
 // PUT /api/calendar/daily-themes/:date
-// Thématique enregistrée, remise à neuf du seul jour concerné, puis rédaction lancée immédiatement.
+// Thématique enregistrée, remise à neuf du seul jour concerné, puis rédaction lancée si la fenêtre est ouverte.
 router.put('/daily-themes/:date', THEME_EDITORS, async (req, res) => {
   const date = String(req.params.date || '');
   if (!isValidIsoDate(date)) return res.status(400).json({ success: false, error: 'Date invalide.' });
@@ -557,12 +577,13 @@ router.put('/daily-themes/:date', THEME_EDITORS, async (req, res) => {
       if (error) return res.status(500).json({ success: false, error: error.message });
     }
 
+    const weekStart = startOfWeek(date);
     const reset = await resetGeneratedPostsDetailed(req.db, req.ownerId, {
       from: date,
       to: date,
       includeValidated,
     });
-    const dispatch = await requestWeekRegeneration(req.db, req.ownerId, startOfWeek(date));
+    const dispatch = await requestWeekRegeneration(req.db, req.ownerId, weekStart);
 
     res.json({
       success: true,
@@ -570,7 +591,9 @@ router.put('/daily-themes/:date', THEME_EDITORS, async (req, res) => {
       dailyTheme: title || null,
       reset: reset.reset,
       skippedValidated: reset.skippedValidated,
-      weekStart: startOfWeek(date),
+      weekStart,
+      genOpen: isGenerationOpen(weekStart),
+      opensOn: genOpensOn(weekStart),
       dispatched: dispatch.dispatched,
     });
   } catch (err) {
@@ -823,9 +846,17 @@ router.put('/posts/:id', async (req, res) => {
     if (generation?.reset) {
       await resetGeneratedPost(req.db, req.ownerId, req.params.id);
       post = (await loadPost(req, req.params.id)) || data;
-      // Le contenu est réécrit tout de suite, comme pour un changement de thème
-      const dispatch = await requestWeekRegeneration(req.db, req.ownerId, generation.weekStart);
-      generation = { ...generation, queued: true, dispatched: dispatch.dispatched };
+      if (isGenerationOpen(generation.weekStart)) {
+        const dispatch = await requestWeekRegeneration(req.db, req.ownerId, generation.weekStart);
+        generation = { ...generation, queued: true, dispatched: dispatch.dispatched };
+      } else {
+        generation = {
+          ...generation,
+          queued: false,
+          opensOn: genOpensOn(generation.weekStart),
+          message: `Contenu réinitialisé. La rédaction de cette semaine s'ouvre ${opensOnLabel(generation.weekStart)}.`,
+        };
+      }
     }
 
     // Découpe automatique en shorts : dès qu'une vidéo R2 est liée à une « Vidéo long format ».
