@@ -3,10 +3,13 @@
 // puis une thématique par jour. Écrit dans weeks_themes et daily_themes (source = 'agent').
 // Ne modifie jamais une saisie humaine. Un passage = une semaine au plus (plan Hobby, 60 s).
 // Contrôle anti-doublon côté serveur : aucun titre déjà utilisé n'est accepté, même reformulé.
+// La proposition ne déclenche jamais la rédaction : elle n'ouvre la fenêtre de rédaction que si la
+// semaine est déjà ouverte (generationWindow.js). Sinon la semaine attend son ouverture.
 import Anthropic from '@anthropic-ai/sdk';
 import { addDays, isoWeekNumber, parisToday, startOfWeek } from './calendarBlocks.js';
 import { loadTemplate } from './weeklyTemplate.js';
 import { resetGeneratedWeek } from './regeneration.js';
+import { isGenerationOpen } from './generationWindow.js';
 
 const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
 const HORIZON_WEEKS = 12;        // fenêtre de planification, à partir de la semaine suivante
@@ -250,7 +253,8 @@ export async function runStrategyStep({ db, ownerId, apiKey, reference, today = 
 
   const now = new Date().toISOString();
 
-  // 1. Thème de la semaine. Déclenche la rédaction via week-jobs.
+  // 1. Thème de la semaine. La rédaction n'est demandée que si la fenêtre de la semaine est ouverte.
+  const genOpen = isGenerationOpen(weekStart, today);
   const { error: tErr } = await db
     .from('weeks_themes')
     .upsert([{
@@ -260,7 +264,7 @@ export async function runStrategyStep({ db, ownerId, apiKey, reference, today = 
       week: isoWeekNumber(weekStart),
       title: plan.theme,
       ai_generated: true,
-      gen_requested_at: now,
+      gen_requested_at: genOpen ? now : null,
       gen_done_at: null,
     }], { onConflict: 'owner_id,week_start' });
   if (tErr) throw new Error(`enregistrement du thème : ${tErr.message}`);
@@ -303,6 +307,7 @@ export async function runStrategyStep({ db, ownerId, apiKey, reference, today = 
     proposed: true,
     weekStart,
     theme: plan.theme,
+    genOpen,
     dailyWritten: dailyRows.length,
     dailyKeptHuman: human.size,
     resetCount,
