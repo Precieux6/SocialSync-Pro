@@ -67,6 +67,46 @@ const libelleOf = (c) => {
   return `${jour} · ${c.format}`;
 };
 
+// Trois propositions de thème, à la demande. Choisir l'une d'elles la renseigne comme thème de la semaine.
+function ThemeProposalsPanel({ state, busy, onPick, onClose }) {
+  return (
+    <div className="bg-white border border-[#D6AC66] rounded-2xl p-4 space-y-3">
+      <div className="flex items-center justify-between gap-3">
+        <span className="text-[10px] font-bold text-gold-700 uppercase tracking-widest">Propositions de thème</span>
+        <button type="button" onClick={onClose} className="text-xs font-bold text-stone-500 hover:text-stone-900">
+          Fermer
+        </button>
+      </div>
+
+      {state.loading && <p className="text-xs text-stone-500">Recherche des idées en cours...</p>}
+      {!state.loading && state.items.length === 0 && (
+        <p className="text-xs italic text-stone-400">Aucune proposition.</p>
+      )}
+
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        {state.items.map((p, i) => (
+          <div key={`${p.titre}-${i}`} className="bg-[#FAF7F2] border border-[#E2D5C3] rounded-xl p-3 space-y-2 flex flex-col">
+            <h4 className="font-serif font-bold text-sm text-stone-900">{p.titre}</h4>
+            <p className="text-[11px] text-stone-600 flex-1">{p.angle}</p>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => onPick(p.titre)}
+              className="px-3 py-2 rounded-xl bg-stone-900 text-amber-200 text-xs font-bold disabled:opacity-50"
+            >
+              Choisir ce thème
+            </button>
+          </div>
+        ))}
+      </div>
+
+      <p className="text-[10px] text-stone-500">
+        Le thème choisi remplace le thème actuel de la semaine. La rédaction démarre si la semaine est ouverte.
+      </p>
+    </div>
+  );
+}
+
 function AddPostModal({ date, onClose, onCreated, notify }) {
   const [busy, setBusy] = useState(false);
 
@@ -141,6 +181,8 @@ export default function CalendarPage({ notify }) {
   const [adding, setAdding] = useState(null);
   // Progression de la rédaction manuelle : contenu en cours (libellé complet), nombre rédigé
   const [progress, setProgress] = useState(null);
+  // Propositions de thème, par semaine : { [weekStart]: { loading, items } }
+  const [proposals, setProposals] = useState({});
 
   useEffect(() => {
     const onHash = () => setRoute(routeFromHash());
@@ -290,12 +332,14 @@ export default function CalendarPage({ notify }) {
     await generateWeek(weekStart);
   }, [generateWeek, notify]);
 
-  const saveTheme = async (weekStart) => {
-    const title = draftTitle.trim();
+  // Enregistrement du thème. Un titre passé en argument (proposition choisie) remplace la saisie.
+  const saveTheme = async (weekStart, forcedTitle = null) => {
+    const title = String(forcedTitle ?? draftTitle).trim();
     if (!title) return;
     try {
       const r = await api.calendar.updateTheme(weekStart, title);
       setEditingWeek(null);
+      closeProposals(weekStart);
       await load();
 
       const g = r?.generation || {};
@@ -310,6 +354,25 @@ export default function CalendarPage({ notify }) {
     } catch (e) {
       notify(e.message);
     }
+  };
+
+  const proposeThemes = async (weekStart) => {
+    setProposals((p) => ({ ...p, [weekStart]: { loading: true, items: [] } }));
+    try {
+      const r = await api.ai.proposeThemes(weekStart);
+      setProposals((p) => ({ ...p, [weekStart]: { loading: false, items: r.propositions || [] } }));
+    } catch (e) {
+      notify(e.message);
+      closeProposals(weekStart);
+    }
+  };
+
+  const closeProposals = (weekStart) => {
+    setProposals((p) => {
+      const next = { ...p };
+      delete next[weekStart];
+      return next;
+    });
   };
 
   const onPostCreated = (post) => {
@@ -417,7 +480,7 @@ export default function CalendarPage({ notify }) {
                     </div>
                   )}
 
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-2 flex-wrap">
                     {busy && (
                       <span className="text-[11px] font-bold text-gold-700">
                         {progress?.label ? `En cours : ${progress.label}` : 'Rédaction en cours...'}
@@ -433,9 +496,19 @@ export default function CalendarPage({ notify }) {
                     )}
                     {canEdit && (
                       <button
+                        onClick={() => proposeThemes(week.weekStart)}
+                        disabled={busyWeek !== null || proposals[week.weekStart]?.loading}
+                        title="Trois idées de thème, à choisir : rien n'est enregistré avant votre choix"
+                        className="bg-[#FAF7F2] hover:bg-gold-500 hover:text-white text-stone-800 text-xs font-bold px-3 py-1.5 rounded-full border border-gold-600 transition-all disabled:opacity-50"
+                      >
+                        Proposer des thèmes ✨
+                      </button>
+                    )}
+                    {canEdit && (
+                      <button
                         onClick={() => generateWeek(week.weekStart)}
                         disabled={busyWeek !== null}
-                        title="Rédige les publications vides de cette semaine (et propose un thème si besoin)"
+                        title="Rédige les publications vides de cette semaine (brief, script, légende, visuels)"
                         className="bg-stone-900 text-amber-200 hover:bg-stone-800 text-xs font-bold px-3 py-1.5 rounded-full disabled:opacity-50"
                       >
                         {busy ? 'En cours...' : 'Rédiger 🤖'}
@@ -443,6 +516,15 @@ export default function CalendarPage({ notify }) {
                     )}
                   </div>
                 </div>
+
+                {canEdit && proposals[week.weekStart] && (
+                  <ThemeProposalsPanel
+                    state={proposals[week.weekStart]}
+                    busy={busyWeek !== null}
+                    onPick={(t) => saveTheme(week.weekStart, t)}
+                    onClose={() => closeProposals(week.weekStart)}
+                  />
+                )}
 
                 {canEdit && (
                   <AiStatusPanel
