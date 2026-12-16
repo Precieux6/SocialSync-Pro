@@ -7,6 +7,7 @@ import { requireRole } from '../middleware/auth.js';
 import { endOfWeek, isWeekStart } from '../services/calendarBlocks.js';
 import { runContentAutomation, runWeekStep } from '../services/contentPlanner.js';
 import { currentSubjectFor } from '../services/subjects.js';
+import { proposeWeekThemes } from '../services/themeProposals.js';
 import {
   generateCaptionFromScript,
   isRunning,
@@ -22,6 +23,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const MANUAL_BUDGET_MS = 45_000;
 const WEEK_STEP_BUDGET_MS = 40_000;
 const CAPTION_BUDGET_MS = 45_000;
+const PROPOSE_BUDGET_MS = 50_000;
 
 // Limite par utilisateur. Le suivi (/status, /journal) n'est pas compté.
 const aiLimiter = createLimiter({
@@ -151,6 +153,39 @@ router.post('/generate-prompt', (req, res) => {
     success: true,
     prompt: `Crée un visuel symbolique haut de gamme pour le thème : "${theme}". Format ${format}.`,
   });
+});
+
+// POST /api/ai/propose-themes : trois propositions de thème pour une semaine, sans rien enregistrer.
+// Utilisé uniquement à la demande, depuis le bouton « Proposer des thèmes » du calendrier.
+router.post('/propose-themes', requireRole(...WRITE_ROLES), async (req, res) => {
+  const weekStart = String(req.body?.weekStart || '');
+  if (!isWeekStart(weekStart)) {
+    return res.status(400).json({ success: false, error: 'Semaine invalide (un lundi au format AAAA-MM-JJ).' });
+  }
+
+  try {
+    const cfg = await loadSpaceAiConfig(req);
+    if (cfg.error) return res.status(400).json({ success: false, error: cfg.error });
+    if (!cfg.reference) {
+      return res.status(400).json({ success: false, error: 'Importez le calendrier de référence avant de proposer des thèmes.' });
+    }
+
+    const result = await proposeWeekThemes({
+      db: req.db,
+      ownerId: req.ownerId,
+      apiKey: cfg.apiKey,
+      reference: cfg.reference,
+      weekStart,
+      budgetMs: PROPOSE_BUDGET_MS,
+    });
+    res.json({ success: true, ...result });
+  } catch (err) {
+    if (err?.status === 401) {
+      return res.status(400).json({ success: false, error: 'La clé Claude de cet espace est refusée par Anthropic.' });
+    }
+    console.error('ai/propose-themes :', err.message);
+    res.status(500).json({ success: false, error: err.message || 'Proposition de thèmes impossible.' });
+  }
 });
 
 // GET /api/ai/status?weekStart=AAAA-MM-JJ : progression de la rédaction d'une semaine
