@@ -737,12 +737,13 @@ export default function PostEditor({
     }, PUBLISH_POLL_MS);
   };
 
-  // Thématique du jour : enregistrée, puis remise à neuf automatique (sans confirmation) des contenus
-  // dont le sujet change, y compris validés. La rédaction est ensuite suivie par le panneau de progression.
+  // Thématique du jour : enregistrée, puis remise à neuf des seuls contenus dont le sujet change.
+  // Les contenus validés dont le sujet ne change pas restent intacts (includeValidated = false).
+  // Les shorts ne sont jamais modifiés.
   const regenerateDay = () =>
     withBusy(async () => {
       const title = dayDraft.trim();
-      const r = await api.calendar.saveDailyTheme(post.post_date, title, true);
+      const r = await api.calendar.saveDailyTheme(post.post_date, title, false);
 
       const weekStart = mondayOf(post.post_date);
       let produced = 0;
