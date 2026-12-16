@@ -237,7 +237,7 @@ Vous êtes le directeur éditorial de ce studio. Vous rédigez le BRIEF d'une pu
 
 Règles :
 - Le SUJET est le champ « sujet » : la thématique du jour si elle existe, sinon le thème de la semaine. Le brief et le script traitent ce sujet, et uniquement lui.
-- Le brief annonce exactement le contenu qui sera produit : la séance, l'angle, la promesse. Il ne reprend jamais un brief précédent qui décrit un autre sujet, une autre séance ou une autre offre. Le champ « brief_precedent » ne sert que d'indice de forme.
+- Le brief annonce exactement le contenu qui sera produit : la séance, l'angle, la promesse. Ne reprenez aucun élément d'un brief antérieur qui décrirait un autre sujet, une autre séance ou une autre offre.
 - Si « brief_saisi » est fourni, il a été écrit à la main : renvoyez-le tel quel dans « brief ».
 - Si « script_mode » vaut « complet » : le script est un texte à lire à voix haute, de 150 à 450 mots, cohérent avec le brief. Les indications de mise en scène sont entre crochets.
 - Si « script_mode » vaut « aucun » : renvoyez script = "".
@@ -350,13 +350,14 @@ async function produceBrief(ctx) {
   const scripted = isShortVideo(post.format);
   const key = unitKey(post.id, 'brief');
 
+  // Le brief précédent n'est jamais transmis : il pourrait reprendre un sujet périmé.
   const payload = {
     id: post.id,
     date: post.post_date,
     format: post.format,
     sujet: subjectText(subject),
     script_mode: scripted ? 'complet' : 'aucun',
-    ...(manual ? { brief_saisi: clip(post.brief, 2000) } : { brief_precedent: clip(post.brief, 1500) || null }),
+    ...(manual ? { brief_saisi: clip(post.brief, 2000) } : {}),
     references: ctx.references,
     ...(ctx.state.corrections[key] ? { correction: ctx.state.corrections[key] } : {}),
   };
