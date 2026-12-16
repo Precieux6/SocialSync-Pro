@@ -49,6 +49,10 @@ export const parisToday = () =>
     timeZone: PARIS_TZ, year: 'numeric', month: '2-digit', day: '2-digit',
   }).format(new Date());
 
+// Premier jour modifiable d'une plage : aujourd'hui si la plage a commencé, sinon son premier jour.
+// Les jours écoulés ne sont jamais réécrits. Le jour même reste modifiable tant que sa publication n'est pas partie.
+export const activeFrom = (weekStart) => (weekStart > parisToday() ? weekStart : parisToday());
+
 // Premier et dernier jour d'un mois (monthIndex indexé à partir de 0)
 export function monthRange(year, monthIndex) {
   const from = new Date(Date.UTC(year, monthIndex, 1)).toISOString().slice(0, 10);
