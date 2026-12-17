@@ -36,6 +36,7 @@ const PUBLISH_POLL_MAX = 45;
 const OBJECT_MISSING_CODE = 'OBJECT_MISSING';
 const OBJECT_MISSING_MESSAGE =
   "Le fichier n'a pas été reçu par le stockage. Relancez l'envoi de la vidéo.";
+const GENERATION_MAX_STEPS = 120;
 
 const BRAND = {
   appName: 'SocialSync Pro',
@@ -321,16 +322,18 @@ export default function PostEditor({
   const [publishTrack, setPublishTrack] = useState(null);
   // Dernier fichier envoyé, conservé pour pouvoir relancer l'envoi après un refus du stockage
   const [failedUpload, setFailedUpload] = useState(null);
-  // Suivi de la régénération de la thématique du jour
+  // Suivi de la régénération de la thématique du jour et possibilité de prolongation
   const [generating, setGenerating] = useState(false);
   const [genLabel, setGenLabel] = useState(null);
+  const [canExtendGen, setCanExtendGen] = useState(false);
+  const [producedCount, setProducedCount] = useState(0);
   const pollRef = useRef(null);
 
   const [dayInfo, setDayInfo] = useState({ title: null, source: null, weekTheme: null });
   const [dayDraft, setDayDraft] = useState('');
 
   const readOnly = post.status === 'publie';
-  const canEditDay = Boolean(userRole) && userRole !== READ_ONLY_ROLE;
+  const canEditDay = userRole !== READ_ONLY_ROLE;
   const dayLocked = post.status === 'programme';
   const canDelete = post.is_adhoc && !readOnly;
   const isVideo = VIDEO_FORMAT_LIST.includes(post.format);
@@ -470,8 +473,6 @@ export default function PostEditor({
     set('media_urls', form.media_urls.filter((_, i) => i !== index));
   };
 
-  // Envoi de la vidéo (PUT vers le stockage) puis enregistrement côté serveur.
-  // Le fichier est gardé dans failedUpload si l'enregistrement est refusé, pour relancer l'envoi.
   const runVideoUpload = async (file) => {
     const localBlobUrl = URL.createObjectURL(file);
     setUploadingMedia(true);
@@ -496,7 +497,6 @@ export default function PostEditor({
 
       const folder = spaceFolder();
       const safe = file.name.replace(/[^\w.\-]+/g, '_');
-      // Repli Supabase uniquement (R2 est le chemin principal) : le préfixe doit être l'espace
       const storagePath = `${folder}/posts/${post.id}/video_${Date.now()}_${safe}`;
       url = await uploadFileWithProgress('videos', storagePath, file, ({ percent, stage }) => {
         setUploadBanner((prev) => ({
@@ -530,7 +530,6 @@ export default function PostEditor({
       if (reg?.quota) setQuota(reg.quota);
       if (reg?.cache) setVideoCacheMeta(reg.cache);
 
-      // La nouvelle URL n'est appliquée qu'après succès de l'enregistrement serveur
       const updated = await api.calendar.updatePost(post.id, { ...form, platform, video_url: url });
       onUpdated(updated.post);
       set('video_url', url);
@@ -539,7 +538,6 @@ export default function PostEditor({
       notify('Vidéo synchronisée — vous pouvez la prévisualiser ci-dessous.');
     } catch (err) {
       URL.revokeObjectURL(localBlobUrl);
-      // L'URL refusée n'est jamais conservée dans le formulaire ni dans l'aperçu
       const missing = err?.code === OBJECT_MISSING_CODE || /introuvable|n'a pas été reçu/i.test(err?.message || '');
       const message = missing
         ? OBJECT_MISSING_MESSAGE
@@ -688,8 +686,6 @@ export default function PostEditor({
     }
   };
 
-  // Après enregistrement du brief : le serveur peut avoir effacé et régénéré les contenus IA.
-  // Les champs rédigés par l'IA sont repris ; les autres saisies (média, vidéo, plateforme) restent.
   const onBriefSaved = (saved) => {
     if (!saved) return;
     onUpdated(saved);
@@ -706,7 +702,6 @@ export default function PostEditor({
     }));
   };
 
-  // Suivi de la publication immédiate jusqu'à un état final (publié, échec) ou délai dépassé
   const trackPublication = () => {
     if (pollRef.current) clearInterval(pollRef.current);
     setPublishTrack({ state: 'running', detail: 'Publication en cours sur le réseau...' });
@@ -738,7 +733,6 @@ export default function PostEditor({
         }
 
         if (p.status === 'brouillon') {
-          // Bloquée (contenu non validé, légende vide, vidéo absente) : le motif est dans last_error
           clearInterval(pollRef.current);
           const reason = p.last_error || 'publication bloquée';
           setPublishTrack({ state: 'failed', detail: reason });
@@ -761,9 +755,43 @@ export default function PostEditor({
     }, PUBLISH_POLL_MS);
   };
 
+  const runGenerationLoop = async (weekStart, initialProduced = 0) => {
+    let produced = initialProduced;
+    let interrupted = false;
+
+    for (let step = 0; step < GENERATION_MAX_STEPS; step++) {
+      const g = await api.ai.generateWeek(weekStart);
+      const cur = Array.isArray(g.current) && g.current.length ? g.current[0] : null;
+      produced += g.generated || 0;
+      setProducedCount(produced);
+      setGenLabel(
+        cur
+          ? `${cur.date} · ${cur.format} (${produced} rédigé(s))`
+          : `Rédaction en cours... (${produced} rédigé(s))`
+      );
+
+      if (g.failed > 0) {
+        interrupted = true;
+        break;
+      }
+      if (g.done || g.skipped) {
+        interrupted = false;
+        break;
+      }
+      if (step === GENERATION_MAX_STEPS - 1) {
+        interrupted = true;
+      }
+    }
+
+    setCanExtendGen(interrupted);
+    return { produced, interrupted };
+  };
+
   const regenerateDay = async () => {
     setGenerating(true);
     setBusy(true);
+    setCanExtendGen(false);
+    setProducedCount(0);
     try {
       const title = dayDraft.trim();
       const weekStart = mondayOf(post.post_date);
@@ -778,7 +806,6 @@ export default function PostEditor({
         if (ok) r = await api.calendar.saveDailyTheme(post.post_date, title, true);
       }
 
-      // Ouvre la demande de la semaine : sans elle, la progression n'apparaît pas
       let opened = true;
       try {
         await api.calendar.requestWeek(weekStart);
@@ -788,15 +815,12 @@ export default function PostEditor({
       }
 
       let produced = 0;
+      let interrupted = false;
       if (opened) {
-        for (let step = 0; step < 120; step++) {
-          const g = await api.ai.generateWeek(weekStart);
-          const cur = Array.isArray(g.current) && g.current.length ? g.current[0] : null;
-          setGenLabel(cur ? `${cur.date} · ${cur.format}` : 'Préparation de la prochaine publication...');
-          if (g.done || g.skipped) break;
-          produced += g.generated || 0;
-          if (g.failed > 0) break;
-        }
+        setGenLabel('Démarrage de la rédaction...');
+        const res = await runGenerationLoop(weekStart, 0);
+        produced = res.produced;
+        interrupted = res.interrupted;
       }
 
       setDayInfo((d) => ({ ...d, title: title || null, source: title ? 'humaine' : null }));
@@ -805,15 +829,40 @@ export default function PostEditor({
 
       if (!opened) {
         notify('Thématique enregistrée. La rédaction de cette semaine s’ouvrira à sa date d’ouverture.');
+      } else if (interrupted) {
+        notify(`Rédaction interrompue (${produced} élément(s) rédigé(s)). Cliquez sur « Prolonger » pour continuer.`);
       } else {
         notify(produced
           ? `Thématique enregistrée. ${produced} élément(s) rédigé(s).`
           : 'Thématique enregistrée. Aucun contenu à réécrire (publications modifiées à la main ou déjà programmées).');
       }
     } catch (e) {
+      setCanExtendGen(true);
       notify(e.message);
     } finally {
-      setGenLabel(null);
+      setGenerating(false);
+      setBusy(false);
+    }
+  };
+
+  const extendGeneration = async () => {
+    const weekStart = mondayOf(post.post_date);
+    setGenerating(true);
+    setBusy(true);
+    try {
+      setGenLabel(`Prolongation en cours... (${producedCount} rédigé(s))`);
+      const res = await runGenerationLoop(weekStart, producedCount);
+      await reloadPost();
+      if (onRefresh) await onRefresh();
+      notify(
+        res.interrupted
+          ? `Prolongation partielle (${res.produced} élément(s) rédigé(s)). Vous pouvez prolonger à nouveau.`
+          : `Prolongation terminée (${res.produced} élément(s) rédigé(s)).`
+      );
+    } catch (e) {
+      setCanExtendGen(true);
+      notify(e.message);
+    } finally {
       setGenerating(false);
       setBusy(false);
     }
@@ -974,7 +1023,7 @@ export default function PostEditor({
           type="text"
           value={dayDraft}
           maxLength={200}
-          disabled={!canEditDay || busy}
+          disabled={!canEditDay || busy || generating}
           onChange={(e) => setDayDraft(e.target.value)}
           placeholder={dayInfo.weekTheme ? `Repli : ${dayInfo.weekTheme}` : 'Ex. : Protection énergétique du foyer'}
           className={inputClass}
@@ -984,15 +1033,27 @@ export default function PostEditor({
             Laissez vide pour reprendre le thème de la semaine. Les contenus modifiés à la main ne sont pas réécrits.
           </p>
           {canEditDay && (
-            <button
-              type="button"
-              onClick={regenerateDay}
-              disabled={busy || dayLocked || readOnly}
-              title={dayLocked ? 'Annulez la programmation pour modifier la thématique' : undefined}
-              className="px-4 py-2 rounded-xl bg-stone-900 text-amber-200 text-xs font-bold shadow hover:bg-stone-800 whitespace-nowrap disabled:opacity-50"
-            >
-              {busy ? 'Rédaction en cours...' : 'Modifier et générer 🤖'}
-            </button>
+            <div className="flex items-center gap-2 flex-wrap">
+              {canExtendGen && !generating && (
+                <button
+                  type="button"
+                  onClick={extendGeneration}
+                  disabled={busy || dayLocked || readOnly}
+                  className="px-4 py-2 rounded-xl bg-amber-600 text-white text-xs font-bold shadow hover:bg-amber-700 whitespace-nowrap disabled:opacity-50"
+                >
+                  Prolonger la rédaction ↻
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={regenerateDay}
+                disabled={busy || generating || dayLocked || readOnly}
+                title={dayLocked ? 'Annulez la programmation pour modifier la thématique' : undefined}
+                className="px-4 py-2 rounded-xl bg-stone-900 text-amber-200 text-xs font-bold shadow hover:bg-stone-800 whitespace-nowrap disabled:opacity-50"
+              >
+                {generating ? 'Rédaction en cours...' : 'Modifier et générer 🤖'}
+              </button>
+            </div>
           )}
         </div>
       </section>
@@ -1000,7 +1061,7 @@ export default function PostEditor({
       {/* Progression de la régénération de la thématique */}
       <GenerationProgressPanel
         weekStart={mondayOf(post.post_date)}
-        active={generating}
+        active={generating || canExtendGen}
         label={genLabel}
         title="Régénération de la thématique"
       />
