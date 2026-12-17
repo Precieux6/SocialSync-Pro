@@ -232,8 +232,9 @@ router.delete('/members/:userId', requireOwner, async (req, res) => {
   res.json({ success: true });
 });
 
-// Transfert de la propriété de l'espace à un membre actif.
-// L'ancien propriétaire devient membre avec le rôle choisi. Vérifications dans la fonction SQL.
+// Transfert de la propriété de l'espace à un membre actif, avec fusion des données.
+// L'ancien propriétaire devient membre avec le rôle choisi. Vérifications et fusion dans la fonction SQL.
+// Renvoie le bilan de la fusion (doublons ignorés, publications décalées, publications protégées...).
 router.post('/transfer', requireOwner, async (req, res) => {
   const userId = String(req.body?.userId || '');
   const oldRole = String(req.body?.oldRole || 'Éditeur');
@@ -246,13 +247,13 @@ router.post('/transfer', requireOwner, async (req, res) => {
     return res.status(400).json({ success: false, error: 'Rôle invalide.' });
   }
 
-  const { error } = await req.db.rpc('transfer_space_ownership', {
+  const { data, error } = await req.db.rpc('transfer_space_ownership', {
     p_space: req.ownerId,
     p_new_owner: userId,
     p_old_role: oldRole,
   });
   if (error) return res.status(400).json({ success: false, error: error.message });
-  res.json({ success: true });
+  res.json({ success: true, report: data });
 });
 
 // Acceptation des invitations par le membre connecté.
