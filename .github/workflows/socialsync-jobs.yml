@@ -6,7 +6,7 @@ on:
     - cron: '5 * * * *'      # rappels de tournage, purge du cache média et des clips
     - cron: '15 * * * *'     # import des commentaires (Facebook, Instagram, YouTube)
     - cron: '0 4 * * *'      # thématiques du jour manquantes (agent)
-    - cron: '30 3 * * *'     # renouvellement des jetons Meta
+    - cron: '30 3 * * *'     # renouvellement des jetons Meta et TikTok
     - cron: '30 4 * * *'     # statistiques
     - cron: '30 5 * * *'     # rédaction automatique quotidienne
     - cron: '45 2 * * *'     # réconciliation du stockage des sources (UTC)
@@ -57,7 +57,7 @@ jobs:
         run: |
           set -u
           if [ -z "$API_BASE_URL" ] || [ -z "$CRON_SECRET" ]; then
-            echo "Secret manquant : API_BASE_URL ou CRON_SECRET absent."
+            echo "::error::Secret manquant : API_BASE_URL ou CRON_SECRET absent."
             exit 1
           fi
 
@@ -66,7 +66,7 @@ jobs:
           for job in $PATHS; do
             case "$ALLOWED" in
               *" $job "*) ;;
-              *) echo "Tâche inconnue refusée : $job"; exit 1 ;;
+              *) echo "::error::Tâche inconnue refusée : $job"; exit 1 ;;
             esac
           done
 
@@ -82,15 +82,15 @@ jobs:
           # Délai maximal côté client, par tâche. Doit rester supérieur au délai serveur.
           timeout_for() {
             case "$1" in
-              scripts-job)       echo 290 ;;
-              content-job)       echo 230 ;;
-              week-jobs)         echo 150 ;;
-              publish-due)       echo 280 ;;
-              reminders)         echo 280 ;;
-              storage-janitor)   echo 280 ;;
-              strategy-job)      echo 120 ;;
-              comments-sync)     echo 120 ;;
-              *)                 echo 120 ;;
+              scripts-job)     echo 290 ;;
+              content-job)     echo 230 ;;
+              week-jobs)       echo 150 ;;
+              publish-due)     echo 280 ;;
+              reminders)       echo 280 ;;
+              storage-janitor) echo 280 ;;
+              strategy-job)    echo 120 ;;
+              comments-sync)   echo 120 ;;
+              *)               echo 120 ;;
             esac
           }
 
@@ -100,7 +100,7 @@ jobs:
             code=$(curl -sS --max-time "$(timeout_for "$job")" -X POST \
               -H "X-Cron-Secret: $CRON_SECRET" \
               -o "$RESP" -w "%{http_code}" \
-              "$BASE_URL/api/internal/$job") || { echo "Échec réseau ou délai dépassé pour $job"; return 1; }
+              "$BASE_URL/api/internal/$job") || { echo "::error::Échec réseau ou délai dépassé pour $job"; return 1; }
             echo "HTTP $code ($job)"
             cat "$RESP"; echo
             case "$code" in
@@ -112,6 +112,29 @@ jobs:
           # Vrai si le JSON du dernier appel contient "success": true
           is_ok() {
             [ "$(jq -r '.success // false' "$RESP" 2>/dev/null)" = "true" ]
+          }
+
+          # Détails d'erreur renvoyés par le serveur, sur une seule ligne
+          details_of() {
+            jq -r '(.details // []) | join(" | ")' "$RESP" 2>/dev/null || true
+          }
+
+          # Bilan d'un passage de la rédaction dans le résumé, avec les détails d'erreur
+          summarize_weeks() {
+            [ -n "${GITHUB_STEP_SUMMARY:-}" ] || return 0
+            {
+              echo "### Rédaction des semaines (passage)"
+              jq -r '
+                "- Semaines en file : \(.pending // 0)",
+                "- Étapes exécutées : \(.steps // 0)",
+                "- Semaines terminées : \(.weeksDone // 0)",
+                "- Demandes arrêtées : \(.halted // 0)",
+                "- Erreurs : \(.errors // 0)"
+              ' "$RESP" 2>/dev/null || echo "- Réponse non lisible"
+              local d
+              d=$(details_of)
+              [ -n "$d" ] && echo "- Détail : $d"
+            } >> "$GITHUB_STEP_SUMMARY"
           }
 
           # Bilan des purges dans le résumé de l'exécution
@@ -150,26 +173,11 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           }
 
-          # Bilan d'un passage de la rédaction dans le résumé
-          summarize_weeks() {
-            [ -n "${GITHUB_STEP_SUMMARY:-}" ] || return 0
-            {
-              echo "### Rédaction des semaines (passage)"
-              jq -r '
-                "- Semaines en file : \(.pending // 0)",
-                "- Étapes exécutées : \(.steps // 0)",
-                "- Semaines terminées : \(.weeksDone // 0)",
-                "- Demandes arrêtées : \(.halted // 0)",
-                "- Erreurs : \(.errors // 0)"
-              ' "$RESP" 2>/dev/null || echo "- Réponse non lisible"
-            } >> "$GITHUB_STEP_SUMMARY"
-          }
-
           # week-jobs exécute une étape par appel. On relance jusqu'à ce que la file soit vide,
           # ou jusqu'à épuisement du budget de temps. Le budget n'est pas une erreur :
           # le travail restant est repris au passage suivant du cron.
           drain_weeks() {
-            local started net_fail=0 stalled=0 pending steps errors
+            local started net_fail=0 stalled=0 pending steps errors details
             started=$(date +%s)
 
             while :; do
@@ -183,7 +191,7 @@ jobs:
                 net_fail=$((net_fail + 1))
                 echo "week-jobs : échec (consécutif $net_fail/3)"
                 if [ "$net_fail" -ge 3 ]; then
-                  echo "week-jobs : trois échecs consécutifs, arrêt."
+                  echo "::error::week-jobs : trois échecs consécutifs, arrêt."
                   summarize_weeks
                   return 1
                 fi
@@ -193,14 +201,24 @@ jobs:
               net_fail=0
 
               if ! is_ok; then
-                echo "week-jobs : success = false"
+                echo "::error::week-jobs : success = false"
                 summarize_weeks
                 return 1
               fi
 
               errors=$(jq -r '.errors // 0' "$RESP" 2>/dev/null || echo 0)
               if [ "$errors" != "0" ]; then
-                echo "Erreurs détectées dans la rédaction : arrêt (voir la réponse ci-dessus)."
+                details=$(details_of)
+                # Problème de configuration connu (clé Claude, calendrier de référence) : il se
+                # répète à chaque passage tant qu'il n'est pas corrigé. Avertissement visible,
+                # sans faire échouer le workflow toutes les 10 minutes.
+                if printf '%s' "$details" | grep -Eq 'clé Claude|calendrier de référence'; then
+                  echo "::warning::Rédaction bloquée par la configuration d'un espace : $details"
+                  echo "::warning::Vérifiez ENCRYPTION_KEY sur Vercel (même valeur, sans espace, puis redéploiement) et ressaisissez la clé Claude dans « Mon profil »."
+                  summarize_weeks
+                  return 0
+                fi
+                echo "::error::Erreurs détectées dans la rédaction : $details"
                 summarize_weeks
                 return 1
               fi
@@ -238,10 +256,10 @@ jobs:
             else
               # Pas de nouvelle tentative automatique : une rédaction relancée peut doubler un travail
               if ! call "$job"; then
-                echo "Échec de $job (code HTTP non 2xx)"
+                echo "::error::Échec de $job (code HTTP non 2xx)"
                 failed=1
               elif ! is_ok; then
-                echo "Échec de $job (success = false)"
+                echo "::error::Échec de $job (success = false) : $(details_of)"
                 failed=1
               fi
               case "$job" in
