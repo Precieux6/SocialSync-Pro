@@ -4,7 +4,6 @@ import { api, isGenerationNotOpen } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import DayPage from './DayPage';
 import AiStatusPanel from '../components/calendar/AiStatusPanel';
-import AiProgressPanel from '../components/calendar/AiProgressPanel';
 import {
   MONTH_NAMES, addDays, buildMonthWeeks, buildWeek, dayMonth, shortDate, todayIso,
 } from '../utils/calendarGrid';
@@ -150,7 +149,8 @@ function AddPostModal({ date, onClose, onCreated, notify }) {
 
 export default function CalendarPage({ notify }) {
   const { userRole } = useAuth();
-  const [mode, setMode] = useState('month');
+  // Affichage par défaut : semaine
+  const [mode, setMode] = useState('week');
   const [anchor, setAnchor] = useState(() => todayIso());
   const [scrollToToday, setScrollToToday] = useState(false);
   const today = todayIso();
@@ -158,7 +158,6 @@ export default function CalendarPage({ notify }) {
 
   const [route, setRoute] = useState(routeFromHash);
   const canEdit = Boolean(userRole) && userRole !== READ_ONLY_ROLE;
-  const isOwner = userRole === 'Propriétaire';
 
   // Rédaction automatique : lue depuis le profil (l'API de statut ne la renvoie pas)
   const [autoGenerate, setAutoGenerate] = useState(null);
@@ -306,7 +305,7 @@ export default function CalendarPage({ notify }) {
       } else if (skipped === 'budget') {
         notify('Temps imparti atteint. Relancez « Rédiger » pour poursuivre.');
       } else if (failed > 0) {
-        notify(`${failed} publication(s) en erreur. Voir le panneau de la semaine, corrigez la cause puis relancez « Rédiger ».`);
+        notify(`${failed} publication(s) en erreur. Ouvrez le jour concerné, corrigez la cause puis relancez « Rédiger ».`);
       } else {
         notify(produced
           ? `${produced} élément(s) rédigé(s) pour la semaine du ${shortDate(weekStart)}.`
@@ -320,17 +319,6 @@ export default function CalendarPage({ notify }) {
       await load();
     }
   }, [load, notify]);
-
-  // Reprise d'une rédaction arrêtée : nouvelle demande, puis rédaction des contenus restants
-  const resumeAndGenerate = useCallback(async (weekStart) => {
-    try {
-      await api.calendar.resumeWeek(weekStart);
-    } catch (e) {
-      notify(e.message);
-      return;
-    }
-    await generateWeek(weekStart);
-  }, [generateWeek, notify]);
 
   // Enregistrement du thème. Un titre passé en argument (proposition choisie) remplace la saisie.
   // Le serveur propose ensuite les thématiques du jour de cette semaine ; la rédaction démarre après.
@@ -533,17 +521,6 @@ export default function CalendarPage({ notify }) {
                     busy={busy}
                     canCheckKey={userRole !== READ_ONLY_ROLE}
                     currentLabel={busy ? progress?.label : null}
-                  />
-                )}
-
-                {canEdit && (
-                  <AiProgressPanel
-                    weekStart={week.weekStart}
-                    isOwner={isOwner}
-                    notify={notify}
-                    refreshKey={busyWeek}
-                    onResume={() => resumeAndGenerate(week.weekStart)}
-                    onStopped={load}
                   />
                 )}
 
