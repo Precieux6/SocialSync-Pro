@@ -625,12 +625,12 @@ async function scriptsJob(req, res) {
 }
 
 // Ouvre automatiquement la rédaction des semaines dont la fenêtre est ouverte et qui n'ont jamais été demandées.
-// Une semaine déjà demandée (gen_requested_at renseigné) n'est jamais rouverte ici.
+// Une semaine dont les thématiques du jour sont en cours de proposition n'est pas ouverte.
 async function openDueWeeks(admin) {
   const today = parisToday();
   const { data, error } = await admin
     .from('weeks_themes')
-    .select('owner_id, week_start')
+    .select('owner_id, week_start, strategy_requested_at, strategy_done_at')
     .is('gen_requested_at', null)
     .not('title', 'is', null)
     .neq('title', '')
@@ -639,8 +639,10 @@ async function openDueWeeks(admin) {
     .limit(200);
   if (error) throw new Error(`ouverture des semaines : ${error.message}`);
 
+  const ready = (data || []).filter((r) => !(r.strategy_requested_at && !r.strategy_done_at));
+
   const now = new Date().toISOString();
-  for (const r of data || []) {
+  for (const r of ready) {
     const { error: uErr } = await admin
       .from('weeks_themes')
       .update({ gen_requested_at: now, gen_done_at: null })
@@ -649,7 +651,7 @@ async function openDueWeeks(admin) {
       .is('gen_requested_at', null);
     if (uErr) console.error('ouverture de la semaine', r.week_start, uErr.message);
   }
-  return (data || []).length;
+  return ready.length;
 }
 
 // GET|POST /api/internal/week-jobs : poursuit la rédaction des demandes ouvertes (gen_requested_at).
@@ -744,7 +746,8 @@ async function weekJobs(req, res) {
   }
 }
 
-// GET|POST /api/internal/strategy-job : propose le thème et les thématiques de la prochaine semaine sans thème.
+// GET|POST /api/internal/strategy-job : propose les thématiques du jour de la semaine dont le thème vient d'être saisi.
+// Ne dépend pas de la rédaction automatique : le thème suffit à déclencher l'agent.
 async function strategyJob(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
 
@@ -757,7 +760,6 @@ async function strategyJob(req, res) {
       .from('owner_settings')
       .select('owner_id, claude_key_encrypted, reference_calendar')
       .not('claude_key_encrypted', 'is', null)
-      .eq('auto_generate', true)
       .range(0, 4999);
     if (error) throw new Error(error.message);
 
