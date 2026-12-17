@@ -14,6 +14,8 @@
 // sans aucun succès.
 // Une étape = un appel à Claude. Tout l'état est dans gen_progress : la demande continue côté serveur.
 // La rédaction n'est possible qu'à l'intérieur de la fenêtre d'ouverture de la semaine (generationWindow.js).
+// Aucun réessai automatique côté client : un réessai doublerait la durée d'un appel, incompatible avec la limite
+// de 60 secondes d'une fonction Vercel. Les erreurs transitoires sont relancées par la boucle de l'étape.
 import Anthropic from '@anthropic-ai/sdk';
 import {
   activeFrom,
@@ -49,12 +51,14 @@ const MODEL_PLATFORM = PRIMARY_NETWORK;
 const MAX_ATTEMPTS_PER_STAGE = 3;
 const MAX_RELAUNCHES = 3;
 const STEP_BUDGET_MS = 45_000;
-export const MIN_STEP_START_MS = 40_000;
+// Une étape ne démarre que si elle dispose d'au moins ce temps. Borné pour tenir dans la limite de 60 s.
+export const MIN_STEP_START_MS = 22_000;
 const TIME_BUDGET_MS = 50_000;
 const AUTO_MIN_MS = 30_000;
 const VARIANT_MIN_MS = 40_000;
 const AUTO_WEEKS = 17;
-const MIN_REQUEST_MS = 30_000;
+// Délai minimal accordé à un appel. Au-delà, le délai suit le temps restant de l'étape.
+const MIN_REQUEST_MS = 15_000;
 const MIN_ATTEMPT_MS = 20_000;
 // Relances immédiates d'une même étape après une erreur de l'IA (en millisecondes)
 const IMMEDIATE_DELAYS_MS = [2_000, 5_000, 10_000];
@@ -143,10 +147,12 @@ const withDefaults = (p) => ({
   usage: p.usage || { calls: 0, inputTokens: 0, outputTokens: 0 },
 });
 
+// Délai d'un appel : le temps restant de l'étape, avec un plancher pour ne pas dépasser la limite de la fonction.
 const requestOptions = (deadline) => ({
   timeout: Math.max(MIN_REQUEST_MS, deadline - Date.now()),
 });
-const client = (apiKey) => new Anthropic({ apiKey, maxRetries: 1 });
+// Pas de réessai automatique : un réessai doublerait la durée et dépasserait la limite de la fonction.
+const client = (apiKey) => new Anthropic({ apiKey, maxRetries: 0 });
 
 // ---------- Erreurs de l'IA ----------
 
