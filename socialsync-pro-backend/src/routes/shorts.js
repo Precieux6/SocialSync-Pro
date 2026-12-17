@@ -25,7 +25,15 @@ const startLimiter = createLimiter({
   message: 'Trop de demandes de découpe. Réessayez plus tard.',
 });
 
-const SHORT_STATUS = { ACTIVE: 409, LIMIT: 429, NO_KEY: 400, DB: 500, DISPATCH: 502 };
+const SHORT_STATUS = {
+  ACTIVE: 409,
+  LIMIT: 429,
+  NO_KEY: 400,
+  NOT_CONFIGURED: 409,
+  PLAN: 400,
+  DB: 500,
+  DISPATCH: 502,
+};
 
 const serverError = (res, where, err) => {
   console.error(`${where} :`, err);
@@ -161,7 +169,7 @@ router.post('/post/:postId', WRITE, startLimiter, async (req, res) => {
     });
 
     if (!result.started) {
-      return res.status(SHORT_STATUS[result.code] || 500).json({ success: false, error: result.error });
+      return res.status(SHORT_STATUS[result.code] || 500).json({ success: false, code: result.code, error: result.error });
     }
 
     res.status(202).json({
