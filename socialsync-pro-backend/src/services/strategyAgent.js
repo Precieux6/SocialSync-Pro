@@ -13,13 +13,13 @@ const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
 const HORIZON_WEEKS = 12;
 const MAX_SEARCHES = 2;
 const MAX_TURNS = 3;
-const MAX_ATTEMPTS = 2;
 const MIN_CALL_MS = 25_000;
 const TITLE_MAX = 200;
 const CONTEXT_POSTS = 30;
 const CONTEXT_DAYS = 60;
 const MAX_LIST = 300;
 const DAY_NAMES = ['Lundi', 'Mardi', 'Mercredi', 'Jeudi', 'Vendredi', 'Samedi', 'Dimanche'];
+const INCOMPLETE = 'réponse incomplète';
 
 export const STRATEGY_SYSTEM = `
 Vous êtes le stratège éditorial de ce studio de contenu pour les réseaux sociaux. Le thème de la semaine a déjà été choisi par l'équipe : vous proposez uniquement la thématique de chaque jour manquant, en cohérence avec ce thème.
@@ -211,6 +211,7 @@ async function callStrategist({ apiKey, reference, payload, deadline }) {
 }
 
 // Vérifie que la réponse couvre exactement les jours demandés, avec un titre non vide chacun.
+// Lève une erreur explicite si ce n'est pas le cas.
 function validatePlan(raw, missing) {
   const out = new Map();
   for (const date of missing) {
@@ -262,27 +263,37 @@ export async function runStrategyStep({ db, ownerId, apiKey, reference, today = 
 
   const deadline = Date.now() + budgetMs;
 
-  let raw = await callStrategist({ apiKey, reference, payload, deadline });
-  let plan;
+  // Premier passage : une réponse incomplète ou des doublons déclenchent une seconde tentative
+  let plan = null;
+  let conflicts = [];
+  const first = await callStrategist({ apiKey, reference, payload, deadline });
   try {
-    plan = validatePlan(raw, missing);
-  } catch (err) {
-    plan = null;
+    plan = validatePlan(first, missing);
+    conflicts = findConflicts([...plan.values()], used);
+  } catch {
+    conflicts = [INCOMPLETE];
   }
-
-  let conflicts = plan ? findConflicts([...plan.values()], used) : ['réponse incomplète'];
 
   if (!plan || conflicts.length) {
     if (deadline - Date.now() < MIN_CALL_MS) {
       throw new Error(`Proposition refusée (${conflicts.join(', ')}) : pas assez de temps pour une nouvelle tentative.`);
     }
-    raw = await callStrategist({
+
+    // Seuls les titres réellement refusés sont transmis à l'agent (jamais le message « réponse incomplète »)
+    const refus = conflicts.filter((c) => c !== INCOMPLETE);
+    const second = await callStrategist({
       apiKey,
       reference,
-      payload: { ...payload, refus: conflicts.filter((c) => c !== 'réponse incomplète') },
+      payload: refus.length ? { ...payload, refus } : payload,
       deadline,
     });
-    plan = validatePlan(raw, missing);
+
+    try {
+      plan = validatePlan(second, missing);
+    } catch (err) {
+      throw new Error(`Réponse incomplète de l'agent deux fois : ${err.message}`);
+    }
+
     conflicts = findConflicts([...plan.values()], used);
     if (conflicts.length) {
       throw new Error(`Proposition refusée deux fois, titres en doublon : ${conflicts.join(', ')}.`);
