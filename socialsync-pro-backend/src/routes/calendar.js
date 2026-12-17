@@ -35,6 +35,7 @@ import {
 import { countPlanned } from '../services/contentPlanner.js';
 import { startShortsJob } from '../services/shortsJobs.js';
 import { genOpensOn, isGenerationOpen, opensOnLabel } from '../services/generationWindow.js';
+import { looksComplete } from '../services/textGuards.js';
 import { FORMATS } from '../config/formats.js';
 
 const router = express.Router();
@@ -53,6 +54,9 @@ const PUBLISH_WORKFLOW = process.env.GITHUB_PUBLISH_WORKFLOW || 'publish-now.yml
 const JOBS_WORKFLOW = process.env.GITHUB_JOBS_WORKFLOW || 'socialsync-jobs.yml';
 const PUBLISH_REF = process.env.GITHUB_SHORTS_REF || 'main';
 const LONG_FORMAT = 'Vidéo long format';
+const TAIL_HASHTAGS_RE = /(?:\s*#[\p{L}\p{N}_]+)+\s*$/u;
+const CAPTION_INCOMPLETE_MSG =
+  "La légende semble coupée en fin de texte. Terminez-la (ou retirez le fragment) avant d'enregistrer.";
 
 const THEME_EDITORS = requireRole('Propriétaire', 'Éditeur', 'Community Manager');
 // Rôles qui peuvent modifier le contenu (ensureRange écrit en base)
@@ -61,6 +65,15 @@ const CONTENT_EDITORS = ['Propriétaire', 'Éditeur', 'Community Manager'];
 // Champs rédigés par l'IA : leur modification à la main fait passer le contenu en « saisie humaine »
 const AI_KEYS = ['caption', 'image_prompt', 'thumbnail_prompt', 'first_comment', 'tags', 'script', 'slides'];
 const HUMAN_KEYS = [...AI_KEYS, 'media_urls', 'video_url'];
+
+// Légende saisie à la main : vrai si elle est coupée en fin de texte.
+// Les hashtags de fin sont exclus du contrôle. Une légende vide n'est pas jugée ici.
+const captionIncomplete = (caption) => {
+  const text = String(caption ?? '').trim();
+  if (!text) return false;
+  const body = text.replace(TAIL_HASHTAGS_RE, '').trim();
+  return Boolean(body) && !looksComplete(body);
+};
 
 function parseRange(req) {
   const from = String(req.query.from || '');
@@ -777,6 +790,9 @@ router.post('/posts', async (req, res) => {
     }
     if (req.body?.caption !== undefined) {
       insertRow.caption = String(req.body.caption || '').slice(0, 2200);
+      if (captionIncomplete(insertRow.caption)) {
+        return res.status(400).json({ success: false, error: CAPTION_INCOMPLETE_MSG });
+      }
     }
     if (req.body?.script !== undefined) {
       insertRow.script = String(req.body.script || '').slice(0, 40000);
@@ -815,7 +831,12 @@ router.put('/posts/:id', async (req, res) => {
   const patch = {};
 
   if (b.brief !== undefined) patch.brief = String(b.brief).trim().slice(0, 5000);
-  if (b.caption !== undefined) patch.caption = String(b.caption).slice(0, 2200);
+  if (b.caption !== undefined) {
+    patch.caption = String(b.caption).slice(0, 2200);
+    if (captionIncomplete(patch.caption)) {
+      return res.status(400).json({ success: false, error: CAPTION_INCOMPLETE_MSG });
+    }
+  }
   if (b.image_prompt !== undefined) patch.image_prompt = String(b.image_prompt).slice(0, 2000);
   if (b.thumbnail_prompt !== undefined) patch.thumbnail_prompt = String(b.thumbnail_prompt).slice(0, 2000);
   if (b.first_comment !== undefined) patch.first_comment = String(b.first_comment).slice(0, 2200);
@@ -965,6 +986,10 @@ router.post('/posts/:id/validate', async (req, res) => {
       return res.status(404).json({ success: false, error: 'Publication introuvable ou déjà publiée.' });
     }
 
+    if (captionIncomplete(post.caption)) {
+      return res.status(409).json({ success: false, error: CAPTION_INCOMPLETE_MSG });
+    }
+
     const stale = await staleReason(req, post);
     if (stale) return res.status(409).json({ success: false, error: stale });
 
@@ -1037,6 +1062,9 @@ router.post('/posts/:id/schedule', async (req, res) => {
     if (!post.caption?.trim()) {
       return res.status(400).json({ success: false, error: 'Rédigez la légende avant de programmer.' });
     }
+    if (captionIncomplete(post.caption)) {
+      return res.status(409).json({ success: false, error: CAPTION_INCOMPLETE_MSG });
+    }
     if (post.ai_generated_at && !post.reviewed_at) {
       return res.status(409).json({ success: false, error: 'Validez le contenu généré avant de programmer ou publier.' });
     }
@@ -1077,6 +1105,9 @@ router.post('/posts/:id/publish-now', async (req, res) => {
     }
     if (!post.caption?.trim()) {
       return res.status(400).json({ success: false, error: 'Rédigez la légende avant de publier.' });
+    }
+    if (captionIncomplete(post.caption)) {
+      return res.status(409).json({ success: false, error: CAPTION_INCOMPLETE_MSG });
     }
     if (post.ai_generated_at && !post.reviewed_at) {
       return res.status(409).json({ success: false, error: 'Validez le contenu généré avant de programmer ou publier.' });
