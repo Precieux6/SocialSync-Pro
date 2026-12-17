@@ -1,8 +1,9 @@
 // socialsync-pro-backend/src/services/calendarBlocks.js
-// Calendrier : dates, et réconciliation avec le modèle hebdomadaire.
+// Calendrier : dates, et réconciliation avec le modèle hebdomadaire propre à chaque équipe.
 // Une publication est identifiée par (propriétaire, date, réseau, format, slot_index).
 // slot_index numérote les publications d'un même format, sur un même réseau, un même jour.
 // Les shorts (is_short) ne font jamais partie du modèle : ils sont exclus de toutes les réconciliations.
+// Une équipe sans modèle enregistré n'a aucune réconciliation : rien n'est créé ni supprimé.
 import { loadTemplate } from './weeklyTemplate.js';
 import {
   NETWORK_TIME_SHIFT_MIN,
@@ -340,7 +341,8 @@ async function ensureDeclinations(db, ownerId, from, to) {
 }
 
 /**
- * Réconcilie la plage avec le modèle hebdomadaire.
+ * Réconcilie la plage avec le modèle hebdomadaire de l'équipe.
+ * Sans modèle enregistré : aucune opération. Sinon :
  * 1. aligne les publications principales (ajout, retrait des libres, heures) ;
  * 2. retire les déclinaisons devenues obsolètes ;
  * 3. crée les déclinaisons manquantes.
@@ -348,6 +350,8 @@ async function ensureDeclinations(db, ownerId, from, to) {
  */
 export async function ensureRange(db, ownerId, from, to) {
   const template = await loadTemplate(db, ownerId);
+  if (template.isDefault) return { added: 0, removed: 0 };
+
   const primary = await reconcilePrimaries(db, ownerId, template, from, to);
   const mirrorsRemoved = await reconcileMirrors(db, ownerId, from, to);
   const declined = await ensureDeclinations(db, ownerId, from, to);
