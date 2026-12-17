@@ -94,7 +94,7 @@ const globalLimiter = createLimiter({
   windowMs: 15 * 60 * 1000,
   message: 'Trop de requêtes. Réessayez dans quelques minutes.',
 });
-const SKIP_GLOBAL_PREFIXES = ['/api/internal', '/api/reminders'];
+const SKIP_GLOBAL_PREFIXES = ['/api/internal'];
 app.use('/api/', (req, res, next) => {
   if (SKIP_GLOBAL_PREFIXES.some((p) => req.originalUrl.startsWith(p))) return next();
   return globalLimiter(req, res, next);
@@ -123,7 +123,6 @@ app.get('/api/health', (req, res) => {
 
 // Routes publiques, sans authentification utilisateur
 app.use('/api/auth', lazyRoute('auth', () => import('./routes/auth.js').then((m) => m.default)));
-app.use('/api/reminders', lazyRoute('rappels', () => import('./routes/reminders.js').then((m) => m.default)));
 
 // OAuth : le démarrage applique requireAuth lui-même, le retour de Meta est protégé par le « state » signé
 app.use('/api/oauth', lazyRoute('oauth', () => import('./routes/oauth.js').then((m) => m.default)));
