@@ -5,7 +5,7 @@
 // Le sujet et le message restent ceux de la source. Le langage, la longueur et la structure changent.
 // La légende finale suit la même forme que la publication principale : corps, call-to-action, hashtags.
 import Anthropic from '@anthropic-ai/sdk';
-import { activeFrom, addDays, endOfWeek, startOfWeek } from './calendarBlocks.js';
+import { activeFrom, endOfWeek } from './calendarBlocks.js';
 import {
   NETWORK_CAPTION_MAX,
   NETWORK_TIME_SHIFT_MIN,
@@ -20,7 +20,6 @@ const BATCH_MAX = 8;
 const MAX_ATTEMPTS = 2;
 const MIN_CALL_MS = 40_000;
 const MIN_REQUEST_MS = 30_000;
-const HORIZON_DAYS = 42;
 const CTA_MAX_COUNT = 20;
 const CTA_MAX_TEXT = 1_000;
 const SOURCE_SCRIPT_MAX = 6_000;
@@ -145,12 +144,6 @@ async function pendingFor(db, ownerId, from, to) {
 export async function countPendingVariants(db, ownerId, weekStart) {
   const { pending } = await pendingFor(db, ownerId, activeFrom(weekStart), endOfWeek(weekStart));
   return pending.length;
-}
-
-// Semaines (lundi) contenant des déclinaisons à rédiger, à partir de la date donnée
-export async function pendingVariantWeeks(db, ownerId, from) {
-  const { pending } = await pendingFor(db, ownerId, activeFrom(from), addDays(from, HORIZON_DAYS - 1));
-  return [...new Set(pending.map((m) => startOfWeek(m.post_date)))].sort();
 }
 
 // Aligne les déclinaisons non modifiées sur leur source : heure, vidéo, médias, script long.
