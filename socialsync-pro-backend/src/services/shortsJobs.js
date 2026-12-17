@@ -1,10 +1,10 @@
 // socialsync-pro-backend/src/services/shortsJobs.js
 // Création d'un job de découpe en shorts et déclenchement du workflow GitHub.
-// Utilisé à la fois par le bouton manuel (routes/shorts.js) et par la liaison automatique
-// d'une vidéo à une « Vidéo long format » (routes/calendar.js).
-// Le plan de shorts est propre à chaque équipe et obligatoire : sans lui, aucune découpe n'est lancée.
-// La configuration validée est copiée dans shorts_jobs.config : un changement de réglage
-// n'affecte jamais un job déjà lancé.
+// Utilisé par le bouton manuel (routes/shorts.js) et par la liaison automatique d'une vidéo
+// à une « Vidéo long format » (routes/calendar.js).
+// Jours de diffusion : choisis par publication longue (paramètre days) ; à défaut, ceux du plan de l'équipe.
+// Les heures viennent toujours du plan de l'équipe. Sans plan, aucune découpe n'est lancée.
+// La configuration validée est copiée dans shorts_jobs.config : un changement ultérieur n'affecte pas le job.
 import { decryptSecret } from '../utils/crypto.js';
 import { getSupabaseAdmin } from '../utils/supabaseAdmin.js';
 import { normalizeShortsPlan } from '../config/shortsPlan.js';
@@ -40,11 +40,30 @@ async function dispatchWorkflow(jobId) {
   }
 }
 
+// Construit le plan du job : jours choisis (ou ceux de l'équipe), heures de l'équipe.
+// Lève une Error au message lisible si le plan de l'équipe est absent ou invalide.
+function buildJobPlan(teamPlanRaw, days) {
+  if (!teamPlanRaw) {
+    const err = new Error("Aucun plan de shorts n'est configuré pour cet espace. Définissez les heures de diffusion dans Profil & paramètres.");
+    err.code = 'NOT_CONFIGURED';
+    throw err;
+  }
+  const teamPlan = normalizeShortsPlan(teamPlanRaw);
+  if (!days) return teamPlan;
+
+  // Les heures sont celles du premier créneau de l'équipe, appliquées à chaque jour choisi
+  const times = teamPlan.slots[0].publish_times;
+  return normalizeShortsPlan({
+    max_per_day: teamPlan.max_per_day,
+    slots: days.map((weekday) => ({ weekday, publish_times: times })),
+  });
+}
+
 // Retourne { started: true, jobId } ou { started: false, code, error }.
 // Codes : ACTIVE (déjà en cours), LIMIT (trop de découpes), NO_KEY (clé Claude absente),
-// NOT_CONFIGURED (aucun plan de shorts enregistré), PLAN (plan invalide), DB (erreur base),
+// NOT_CONFIGURED (aucun plan de shorts), PLAN (plan invalide), DB (erreur base),
 // DISPATCH (workflow non déclenché).
-export async function startShortsJob({ db, ownerId, postId, requestedBy }) {
+export async function startShortsJob({ db, ownerId, postId, requestedBy, days = null }) {
   const { data: same, error: sErr } = await db
     .from('shorts_jobs')
     .select('id')
@@ -87,18 +106,13 @@ export async function startShortsJob({ db, ownerId, postId, requestedBy }) {
     };
   }
 
-  if (!settings?.shorts_plan) {
-    return {
-      started: false,
-      code: 'NOT_CONFIGURED',
-      error: "Aucun plan de shorts n'est configuré pour cet espace. Définissez les jours et heures de diffusion dans Profil & paramètres.",
-    };
-  }
-
   let plan;
   try {
-    plan = normalizeShortsPlan(settings.shorts_plan);
+    plan = buildJobPlan(settings?.shorts_plan ?? null, days);
   } catch (err) {
+    if (err.code === 'NOT_CONFIGURED') {
+      return { started: false, code: 'NOT_CONFIGURED', error: err.message };
+    }
     return { started: false, code: 'PLAN', error: `Configuration des shorts invalide : ${err.message}` };
   }
 
