@@ -57,6 +57,8 @@ const LONG_FORMAT = 'Vidéo long format';
 const TAIL_HASHTAGS_RE = /(?:\s*#[\p{L}\p{N}_]+)+\s*$/u;
 const CAPTION_INCOMPLETE_MSG =
   "La légende semble coupée en fin de texte. Terminez-la (ou retirez le fragment) avant d'enregistrer.";
+// Modes de modification du brief : retouche (contenu conservé) ou changement de fond (contenu réécrit)
+const BRIEF_MODES = ['retouche', 'fond'];
 
 const THEME_EDITORS = requireRole('Propriétaire', 'Éditeur', 'Community Manager');
 // Rôles qui peuvent modifier le contenu (ensureRange écrit en base)
@@ -865,6 +867,9 @@ router.put('/posts/:id', async (req, res) => {
   const b = req.body || {};
   const patch = {};
 
+  // Mode du brief : « retouche » garde le contenu, « fond » le réécrit. Par défaut : retouche (aucune perte).
+  const briefMode = BRIEF_MODES.includes(b.brief_mode) ? b.brief_mode : 'retouche';
+
   if (b.brief !== undefined) patch.brief = String(b.brief).trim().slice(0, 5000);
   if (b.caption !== undefined) {
     patch.caption = String(b.caption).slice(0, 2200);
@@ -934,21 +939,28 @@ router.put('/posts/:id', async (req, res) => {
 
     if (briefChanged && patch.brief) patch.brief_manual_at = now;
 
+    // Réécriture du contenu : uniquement pour un « changement de fond », et seulement si le contenu
+    // n'a pas été modifié à la main et n'est pas programmé. Une retouche ne réécrit jamais rien.
     let generation = null;
     if (briefChanged) {
       if (current.status === 'programme') {
-        generation = { skipped: 'Brief enregistré. Publication programmée : annulez la programmation pour régénérer le contenu.' };
+        generation = { skipped: 'Brief enregistré. Publication programmée : annulez la programmation pour réécrire le contenu.' };
       } else if (current.is_adhoc || current.is_short) {
         generation = { skipped: 'Brief enregistré. Publication hors plan ou short : rédigée à la main.' };
+      } else if (briefMode === 'retouche') {
+        generation = { skipped: 'Brief retouché. Légende, script et prompts conservés.' };
       } else if (current.manual_edited_at || contentTouched) {
-        generation = { skipped: "Brief enregistré. Contenu modifié à la main : il n'a pas été régénéré." };
+        generation = { skipped: "Brief enregistré. Contenu modifié à la main : il n'a pas été réécrit." };
       } else {
-        generation = { reset: true, weekStart: startOfWeek(current.post_date) };
+        generation = { reset: true, weekStart: startOfWeek(current.post_date), mode: 'fond' };
       }
     }
 
     if (generation?.reset) {
+      // Changement de fond : les champs rédigés par l'IA sont effacés, puis réécrits.
+      // La validation est retirée : le nouveau contenu doit être relu.
       for (const k of AI_KEYS) delete patch[k];
+      patch.reviewed_at = null;
     } else if (contentTouched) {
       patch.manual_edited_at = now;
       if (current.ai_generated_at) patch.reviewed_at = null;
@@ -975,7 +987,9 @@ router.put('/posts/:id', async (req, res) => {
         const dispatch = await requestWeekRegeneration(req.db, req.ownerId, generation.weekStart, req.user.id);
         generation = { ...generation, queued: dispatch.dispatched !== false, dispatched: dispatch.dispatched };
         if (dispatch.reason === 'thématiques en cours de proposition') {
-          generation.message = 'Brief enregistré. La rédaction reprendra quand les thématiques du jour seront proposées.';
+          generation.message = 'Brief enregistré. La réécriture reprendra quand les thématiques du jour seront proposées.';
+        } else {
+          generation.message = 'Brief enregistré. Légende, script et prompts seront réécrits à partir du nouveau brief.';
         }
       } else {
         generation = {
