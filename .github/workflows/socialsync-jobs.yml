@@ -79,7 +79,7 @@ jobs:
             case "$1" in
               scripts-job)       echo 290 ;;
               content-job)       echo 230 ;;
-              week-jobs)         echo 90 ;;
+              week-jobs)         echo 120 ;;
               publish-due)       echo 280 ;;
               reminders)         echo 280 ;;
               storage-janitor)   echo 280 ;;
@@ -161,16 +161,26 @@ jobs:
           }
 
           # week-jobs fait une étape par appel. On relance jusqu'à pending = 0.
-          # 20 passages au plus. Une attente de l'IA rend la main vite : le passage suivant la reprend,
-          # et le cron de 10 minutes assure la suite si la file n'est pas vide à la fin.
+          # Un échec réseau ou un délai dépassé n'arrête pas la file : il est compté, et le passage suivant reprend.
+          # Trois échecs consécutifs arrêtent le run, pour signaler un vrai problème.
+          # 20 passages au plus. Le cron de 10 minutes assure la suite si la file n'est pas vide à la fin.
           drain_weeks() {
+            local net_fail=0
             for i in $(seq 1 20); do
               if ! call week-jobs; then
-                echo "week-jobs en échec"
-                summarize_weeks
-                return 1
+                net_fail=$((net_fail + 1))
+                echo "week-jobs #$i : échec (consécutif $net_fail/3)"
+                if [ "$net_fail" -ge 3 ]; then
+                  echo "week-jobs : trois échecs consécutifs, arrêt."
+                  summarize_weeks
+                  return 1
+                fi
+                sleep 5
+                continue
               fi
+              net_fail=0
               echo "week-jobs #$i terminé"
+
               if ! is_ok; then
                 echo "week-jobs : success = false"
                 summarize_weeks
