@@ -109,8 +109,9 @@ export async function exchangeCode(code) {
   return { accessToken: json.access_token, refreshToken: json.refresh_token, expiresIn: json.expires_in ?? 3600 };
 }
 
-// Refresh token -> access token frais. Appelé avant chaque publication ou lecture.
-export async function accessTokenFrom(refreshToken) {
+// Refresh token -> access token frais (format objet). Pour un usage interne au module OAuth.
+// Les publications et lectures utilisent accessTokenFrom de publishers/youtube.js, qui renvoie une chaîne.
+export async function exchangeRefreshToken(refreshToken) {
   const json = await postToken({
     refresh_token: refreshToken,
     client_id: CLIENT_ID,
