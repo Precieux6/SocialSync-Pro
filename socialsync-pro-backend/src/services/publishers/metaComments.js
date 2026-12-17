@@ -1,8 +1,8 @@
 // socialsync-pro-backend/src/services/publishers/metaComments.js
 // Réponse aux commentaires Facebook (Page) et Instagram (compte professionnel) via la Graph API.
 // Permissions utilisées : pages_manage_engagement (Facebook), instagram_manage_comments (Instagram).
-const GRAPH_VERSION = process.env.META_GRAPH_VERSION || 'v27.0';
-const GRAPH = `https://graph.facebook.com/${GRAPH_VERSION}`;
+import { META_GRAPH as GRAPH } from '../../config/meta.js';
+
 const TIMEOUT_MS = 20_000;
 
 export class MetaCommentError extends Error {
