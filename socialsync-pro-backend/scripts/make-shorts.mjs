@@ -1,6 +1,6 @@
 // socialsync-pro-backend/scripts/make-shorts.mjs
 // Traite UN job de découpe (table shorts_jobs), lancé via GitHub Actions.
-// Configuration : job.config (copie de shorts_plan au lancement). Repli : mercredi et samedi à 18:00.
+// Configuration : job.config (copie du plan de shorts de l'équipe au lancement). Sans plan, le job échoue.
 // Déroulement :
 //   1. Version légère (360p, 1 image/s, audio mono) pour Gemini.
 //   2. Gemini propose N passages, N = nombre de créneaux configurés.
@@ -38,7 +38,6 @@ import {
   parisToday,
 } from '../src/services/calendarBlocks.js';
 import {
-  DEFAULT_SHORTS_PLAN,
   SHORTS_MAX_PER_WEEK,
   SHORTS_NETWORKS,
   normalizeShortsPlan,
@@ -1303,8 +1302,11 @@ async function processLongPost(post, reference, ctas, claudeKey, plan) {
 
 // ---------- Point d'entrée ----------
 
+// Le job doit porter le plan de l'équipe, copié au lancement. Sans plan, aucune découpe.
 function jobPlan(config) {
-  if (!config) return DEFAULT_SHORTS_PLAN;
+  if (!config) {
+    throw new Error('aucun plan de shorts dans le job : configurez les shorts dans Profil & paramètres puis relancez la découpe');
+  }
   const plan = normalizeShortsPlan(config);
   if (plan.slots.length > SHORTS_MAX_PER_WEEK) {
     throw new Error(`configuration : ${SHORTS_MAX_PER_WEEK} shorts maximum par semaine.`);
