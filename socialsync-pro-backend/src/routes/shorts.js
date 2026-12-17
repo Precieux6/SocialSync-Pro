@@ -1,11 +1,13 @@
 // socialsync-pro-backend/src/routes/shorts.js
-// Découpe à la demande : création d'un job (POST) et lecture de sa progression (GET).
-// La progression (progress, step, events, failed_step) est écrite par scripts/make-shorts.mjs.
+// Découpe à la demande : lecture de la progression et des shorts planifiés (GET),
+// création d'un job avec les jours choisis pour cette vidéo (POST).
+// La progression est écrite par scripts/make-shorts.mjs.
 import express from 'express';
 import { createLimiter } from '../config/rateLimit.js';
 import { requireRole } from '../middleware/auth.js';
 import { getSupabaseAdmin } from '../utils/supabaseAdmin.js';
 import { startShortsJob } from '../services/shortsJobs.js';
+import { normalizeShortsPlan, SHORTS_MAX_PER_WEEK } from '../config/shortsPlan.js';
 
 const router = express.Router();
 
@@ -40,6 +42,20 @@ const serverError = (res, where, err) => {
   return res.status(500).json({ success: false, error: 'Erreur serveur. Réessayez plus tard.' });
 };
 
+// Jours choisis : liste de 1 à SHORTS_MAX_PER_WEEK entiers, de 0 (lundi) à 6 (dimanche).
+// Retourne null si le champ est absent (le plan de l'équipe s'applique alors).
+function parseDays(raw) {
+  if (raw === undefined) return null;
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > SHORTS_MAX_PER_WEEK) {
+    throw Object.assign(new Error(`Choisissez entre 1 et ${SHORTS_MAX_PER_WEEK} jours de diffusion.`), { code: 'DAYS' });
+  }
+  const days = [...new Set(raw.map(Number))];
+  if (days.some((d) => !Number.isInteger(d) || d < 0 || d > 6)) {
+    throw Object.assign(new Error('Jour invalide : utilisez 0 (lundi) à 6 (dimanche).'), { code: 'DAYS' });
+  }
+  return days.sort((a, b) => a - b);
+}
+
 // Vidéo longue source. Les publications « frères » (même vidéo, même jour, hors shorts) sont
 // recherchées pour retrouver la ligne de référence ; les shorts déjà produits n'entrent pas dans ce calcul.
 async function resolveLongPost(req, postId) {
@@ -70,6 +86,24 @@ async function resolveLongPost(req, postId) {
 
   const main = (siblings || []).find((s) => s.platform === 'instagram') || post;
   return { post: main };
+}
+
+// Jours de diffusion suggérés : ceux du plan de l'équipe (lecture par le client administrateur,
+// car un membre ne lit pas owner_settings)
+async function suggestedDaysOf(ownerId) {
+  const { data, error } = await getSupabaseAdmin()
+    .from('owner_settings')
+    .select('shorts_plan')
+    .eq('owner_id', ownerId)
+    .maybeSingle();
+  if (error || !data?.shorts_plan) return { configured: false, days: [] };
+  try {
+    const plan = normalizeShortsPlan(data.shorts_plan);
+    const days = [...new Set(plan.slots.map((s) => s.weekday))].sort((a, b) => a - b);
+    return { configured: true, days };
+  } catch {
+    return { configured: false, days: [] };
+  }
 }
 
 // Marque en échec les jobs restés bloqués
@@ -106,7 +140,7 @@ async function expireStaleJobs(ownerId) {
   }
 }
 
-// GET /api/shorts/post/:postId : progression du job le plus récent et historique
+// GET /api/shorts/post/:postId : progression, shorts déjà planifiés pour cette vidéo, jours suggérés
 router.get('/post/:postId', READ, async (req, res) => {
   if (!UUID_RE.test(req.params.postId)) {
     return res.status(400).json({ success: false, error: 'Identifiant invalide.' });
@@ -117,16 +151,27 @@ router.get('/post/:postId', READ, async (req, res) => {
 
     await expireStaleJobs(req.ownerId);
 
-    const { data, error } = await req.db
-      .from('shorts_jobs')
-      .select('id, status, progress, step, failed_step, events, error, result, created_at, started_at, finished_at')
-      .eq('owner_id', req.ownerId)
-      .eq('post_id', resolved.post.id)
-      .order('created_at', { ascending: false })
-      .limit(5);
-    if (error) return serverError(res, 'shorts/list', error);
+    const [jobsRes, plannedRes, suggested] = await Promise.all([
+      req.db
+        .from('shorts_jobs')
+        .select('id, status, progress, step, failed_step, events, error, result, created_at, started_at, finished_at')
+        .eq('owner_id', req.ownerId)
+        .eq('post_id', resolved.post.id)
+        .order('created_at', { ascending: false })
+        .limit(5),
+      req.db
+        .from('editorial_posts')
+        .select('id, post_date, platform, status, video_url')
+        .eq('owner_id', req.ownerId)
+        .eq('source_post_id', resolved.post.id)
+        .eq('is_short', true)
+        .order('post_date', { ascending: true }),
+      suggestedDaysOf(req.ownerId),
+    ]);
+    if (jobsRes.error) return serverError(res, 'shorts/list', jobsRes.error);
+    if (plannedRes.error) return serverError(res, 'shorts/planned', plannedRes.error);
 
-    const jobs = data || [];
+    const jobs = jobsRes.data || [];
     const current = jobs[0] || null;
     res.json({
       success: true,
@@ -144,17 +189,29 @@ router.get('/post/:postId', READ, async (req, res) => {
             events: (current.events || []).slice(-60),
           }
         : null,
+      plannedShorts: plannedRes.data || [],
+      suggestedDays: suggested.days,
+      teamPlanConfigured: suggested.configured,
     });
   } catch (err) {
     serverError(res, 'shorts/list (global)', err);
   }
 });
 
-// POST /api/shorts/post/:postId : lance une découpe manuelle
+// POST /api/shorts/post/:postId : lance une découpe avec les jours choisis pour cette vidéo.
+// Corps optionnel : { days: [0, 3, 6] }. Sans days, le plan de l'équipe s'applique.
 router.post('/post/:postId', WRITE, startLimiter, async (req, res) => {
   if (!UUID_RE.test(req.params.postId)) {
     return res.status(400).json({ success: false, error: 'Identifiant invalide.' });
   }
+
+  let days;
+  try {
+    days = parseDays(req.body?.days);
+  } catch (err) {
+    return res.status(400).json({ success: false, code: err.code, error: err.message });
+  }
+
   try {
     const resolved = await resolveLongPost(req, req.params.postId);
     if (resolved.error) return res.status(resolved.status).json({ success: false, error: resolved.error });
@@ -166,6 +223,7 @@ router.post('/post/:postId', WRITE, startLimiter, async (req, res) => {
       ownerId: req.ownerId,
       postId: resolved.post.id,
       requestedBy: req.user.id,
+      days,
     });
 
     if (!result.started) {
@@ -175,7 +233,8 @@ router.post('/post/:postId', WRITE, startLimiter, async (req, res) => {
     res.status(202).json({
       success: true,
       jobId: result.jobId,
-      message: 'Découpe lancée. La progression s\'affiche ci-dessous.',
+      days: days ?? null,
+      message: 'Découpe lancée. Les shorts seront placés sur les jours choisis dès la fin du traitement.',
     });
   } catch (err) {
     serverError(res, 'shorts/start (global)', err);
