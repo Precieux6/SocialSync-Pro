@@ -1,6 +1,7 @@
 // socialsync-pro-backend/src/services/regeneration.js
 // Remise à neuf du contenu généré par l'IA.
-// Règle : un contenu est remis à neuf quand son sujet change (ai_subject différent du sujet actuel).
+// Règle : un contenu est remis à neuf quand son sujet change (ai_subject différent du sujet actuel),
+// ou lorsque le brief est modifié en « changement de fond » (resetGeneratedPost, appelé par calendar.js).
 // Ne touche jamais : publications publiées ou programmées, hors plan, shorts (is_short),
 // saisies humaines (manual_edited_at). Le brief saisi à la main (brief_manual_at) n'est jamais effacé.
 import { endOfWeek } from './calendarBlocks.js';
@@ -12,6 +13,7 @@ const SELECT =
 
 // Contenu effacé. Le sujet (ai_subject) est volontairement CONSERVÉ : il permet de détecter
 // qu'un contenu a été écrit pour un autre sujet. L'effacer rendait le contenu invisible au contrôle.
+// La validation (reviewed_at) est retirée : un contenu réécrit doit être relu.
 const RESET_FIELDS = {
   caption: '',
   first_comment: '',
@@ -111,6 +113,7 @@ export function resetGeneratedWeek(db, ownerId, weekStart, { includeValidated = 
 }
 
 // Une seule publication : remise à neuf dans tous les cas (action confirmée côté interface).
+// Appelée par calendar.js lors d'un changement de fond du brief.
 export function resetGeneratedPost(db, ownerId, postId) {
   return resetGeneratedPosts(db, ownerId, { postId, includeValidated: true });
 }
