@@ -1,6 +1,5 @@
 // socialsync-pro-backend/src/services/publishers/instagram.js
-const GRAPH_VERSION = process.env.META_GRAPH_VERSION || 'v21.0';
-const GRAPH = `https://graph.facebook.com/${GRAPH_VERSION}`;
+import { META_GRAPH as GRAPH } from '../../config/meta.js';
 
 const VIDEO_FORMATS = ['Vidéo courte'];
 const IMAGE_FORMATS = ['Photo'];
