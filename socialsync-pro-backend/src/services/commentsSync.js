@@ -5,9 +5,8 @@
 // Une erreur ou un dépassement de temps sur un réseau n'interrompt ni les autres réseaux, ni les autres espaces.
 // Les colonnes de réponse (reply_text, replied_at, reply_external_id, reply_error) ne sont jamais modifiées ici.
 import { accessTokenFrom as youtubeAccessToken } from './publishers/youtube.js';
+import { META_GRAPH as GRAPH } from '../config/meta.js';
 
-const GRAPH_VERSION = process.env.META_GRAPH_VERSION || 'v21.0';
-const GRAPH = `https://graph.facebook.com/${GRAPH_VERSION}`;
 const YT_THREADS = 'https://www.googleapis.com/youtube/v3/commentThreads';
 const WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 const POST_LIMIT = 10;            // publications examinées par réseau
