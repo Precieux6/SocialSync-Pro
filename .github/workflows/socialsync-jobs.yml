@@ -5,6 +5,7 @@ on:
     - cron: '*/10 * * * *'   # publication et rédaction des semaines
     - cron: '5 * * * *'      # rappels de tournage, purge du cache média et des clips
     - cron: '15 * * * *'     # import des commentaires (Facebook, Instagram, YouTube)
+    - cron: '0 4 * * *'      # thématiques du jour manquantes (agent)
     - cron: '30 3 * * *'     # renouvellement des jetons Meta
     - cron: '30 4 * * *'     # statistiques
     - cron: '30 5 * * *'     # rédaction automatique quotidienne
@@ -39,6 +40,7 @@ jobs:
               "*/10 * * * *") echo "paths=publish-due week-jobs" >> "$GITHUB_OUTPUT" ;;
               "5 * * * *")    echo "paths=reminders" >> "$GITHUB_OUTPUT" ;;
               "15 * * * *")   echo "paths=comments-sync" >> "$GITHUB_OUTPUT" ;;
+              "0 4 * * *")    echo "paths=strategy-job" >> "$GITHUB_OUTPUT" ;;
               "30 3 * * *")   echo "paths=oauth-refresh" >> "$GITHUB_OUTPUT" ;;
               "30 4 * * *")   echo "paths=stats-job" >> "$GITHUB_OUTPUT" ;;
               "30 5 * * *")   echo "paths=content-job scripts-job" >> "$GITHUB_OUTPUT" ;;
@@ -60,7 +62,7 @@ jobs:
           fi
 
           # Seules les tâches connues sont appelables, y compris par déclenchement manuel
-          ALLOWED=" publish-due week-jobs reminders comments-sync oauth-refresh stats-job content-job scripts-job storage-janitor "
+          ALLOWED=" publish-due week-jobs reminders comments-sync oauth-refresh stats-job content-job scripts-job storage-janitor strategy-job "
           for job in $PATHS; do
             case "$ALLOWED" in
               *" $job "*) ;;
@@ -81,6 +83,7 @@ jobs:
               publish-due)       echo 280 ;;
               reminders)         echo 280 ;;
               storage-janitor)   echo 280 ;;
+              strategy-job)      echo 120 ;;
               comments-sync)     echo 120 ;;
               *)                 echo 120 ;;
             esac
