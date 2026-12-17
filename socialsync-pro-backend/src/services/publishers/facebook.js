@@ -2,8 +2,7 @@
 // Publication sur une Page Facebook (Graph API).
 // Formats : Photo, Carrousel (images), Vidéo courte et Vidéo long format (vidéos).
 // Les autres formats ne sont pas publiés par cette voie et renvoient une erreur explicite.
-const GRAPH_VERSION = process.env.META_GRAPH_VERSION || 'v21.0';
-const GRAPH = `https://graph.facebook.com/${GRAPH_VERSION}`;
+import { META_GRAPH as GRAPH } from '../../config/meta.js';
 
 const IMAGE_FORMATS = ['Photo'];
 const CAROUSEL_FORMATS = ['Carrousel'];
