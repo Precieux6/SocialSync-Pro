@@ -2,11 +2,12 @@
 // Création d'un job de découpe en shorts et déclenchement du workflow GitHub.
 // Utilisé à la fois par le bouton manuel (routes/shorts.js) et par la liaison automatique
 // d'une vidéo à une « Vidéo long format » (routes/calendar.js).
-// La configuration de l'espace (shorts_plan) est validée puis copiée dans shorts_jobs.config :
-// un changement de réglage n'affecte jamais un job déjà lancé.
+// Le plan de shorts est propre à chaque équipe et obligatoire : sans lui, aucune découpe n'est lancée.
+// La configuration validée est copiée dans shorts_jobs.config : un changement de réglage
+// n'affecte jamais un job déjà lancé.
 import { decryptSecret } from '../utils/crypto.js';
 import { getSupabaseAdmin } from '../utils/supabaseAdmin.js';
-import { normalizeShortsPlan, DEFAULT_SHORTS_PLAN } from '../config/shortsPlan.js';
+import { normalizeShortsPlan } from '../config/shortsPlan.js';
 
 const ACTIVE = ['queued', 'running'];
 const MAX_ACTIVE_PER_SPACE = 3;
@@ -41,7 +42,8 @@ async function dispatchWorkflow(jobId) {
 
 // Retourne { started: true, jobId } ou { started: false, code, error }.
 // Codes : ACTIVE (déjà en cours), LIMIT (trop de découpes), NO_KEY (clé Claude absente),
-// PLAN (configuration invalide), DB (erreur base), DISPATCH (workflow non déclenché).
+// NOT_CONFIGURED (aucun plan de shorts enregistré), PLAN (plan invalide), DB (erreur base),
+// DISPATCH (workflow non déclenché).
 export async function startShortsJob({ db, ownerId, postId, requestedBy }) {
   const { data: same, error: sErr } = await db
     .from('shorts_jobs')
@@ -85,9 +87,17 @@ export async function startShortsJob({ db, ownerId, postId, requestedBy }) {
     };
   }
 
+  if (!settings?.shorts_plan) {
+    return {
+      started: false,
+      code: 'NOT_CONFIGURED',
+      error: "Aucun plan de shorts n'est configuré pour cet espace. Définissez les jours et heures de diffusion dans Profil & paramètres.",
+    };
+  }
+
   let plan;
   try {
-    plan = settings?.shorts_plan ? normalizeShortsPlan(settings.shorts_plan) : DEFAULT_SHORTS_PLAN;
+    plan = normalizeShortsPlan(settings.shorts_plan);
   } catch (err) {
     return { started: false, code: 'PLAN', error: `Configuration des shorts invalide : ${err.message}` };
   }
