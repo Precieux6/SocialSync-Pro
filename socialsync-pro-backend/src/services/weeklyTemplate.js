@@ -1,5 +1,7 @@
 // socialsync-pro-backend/src/services/weeklyTemplate.js
-import { DEFAULT_TEMPLATE, FORMATS } from '../config/formats.js';
+// Modèle hebdomadaire propre à chaque équipe. Aucun modèle par défaut :
+// tant que l'équipe n'a rien enregistré, le modèle est vide et rien n'est créé au calendrier.
+import { FORMATS } from '../config/formats.js';
 import { isoWeekNumber, startOfWeek } from './calendarBlocks.js';
 
 export const DAY_LABELS = ['Lundi', 'Mardi', 'Mercredi', 'Jeudi', 'Vendredi', 'Samedi', 'Dimanche'];
@@ -11,18 +13,6 @@ const REFERENCE_KEYS = ['image_prompt', 'thumbnail_prompt', 'caption_example', '
 const MODEL_PLATFORM = 'instagram';
 
 const str = (v, max) => (typeof v === 'string' ? v.trim().slice(0, max) : '');
-
-const blankSlot = (format) => ({
-  format,
-  publish_time: '18:00',
-  brief: '',
-  image_prompt: '',
-  thumbnail_prompt: '',
-  caption_example: '',
-  script_example: '',
-  slides: [],
-  note: '',
-});
 
 const fromRow = (row) => ({
   format: row.format,
@@ -67,6 +57,7 @@ export function normalizeSlots(input) {
   });
 }
 
+// isDefault = true tant que l'équipe n'a jamais enregistré de modèle. Dans ce cas, aucun jour n'a de créneau.
 export async function loadTemplate(db, ownerId) {
   const [stateRes, slotsRes] = await Promise.all([
     db.from('weekly_template_state').select('owner_id').eq('owner_id', ownerId).maybeSingle(),
@@ -80,7 +71,7 @@ export async function loadTemplate(db, ownerId) {
   if (!stateRes.data) {
     return {
       isDefault: true,
-      days: DEFAULT_TEMPLATE.map((formats) => formats.map(blankSlot)),
+      days: Array.from({ length: 7 }, () => []),
     };
   }
 
@@ -105,11 +96,8 @@ async function ensureTemplateState(db, ownerId) {
   if (error) throw new Error(`initialisation du modèle : ${error.message}`);
 }
 
+// Enregistre les créneaux des jours choisis. Les autres jours restent vides.
 export async function saveTemplateDays(db, ownerId, days, slots) {
-  const current = await loadTemplate(db, ownerId);
-  if (current.isDefault) {
-    for (let d = 0; d < 7; d++) await replaceDay(db, ownerId, d, current.days[d]);
-  }
   for (const d of days) await replaceDay(db, ownerId, d, slots);
   await ensureTemplateState(db, ownerId);
 }
