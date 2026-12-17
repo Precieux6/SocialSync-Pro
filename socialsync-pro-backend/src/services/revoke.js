@@ -1,8 +1,9 @@
 // socialsync-pro-backend/src/services/revoke.js
 // Révocation des accès côté plateforme, en mode « au mieux ».
 // La suppression locale des jetons est faite dans tous les cas, même si la révocation échoue.
+import { META_GRAPH } from '../config/meta.js';
+
 const TIMEOUT_MS = 10_000;
-const META_VERSION = process.env.META_GRAPH_VERSION || 'v27.0';
 
 const result = (confirmed, message) => ({ confirmed, message });
 
@@ -41,7 +42,7 @@ async function revokeTikTok(userToken) {
 // Meta (Facebook et Instagram) : le jeton est envoyé dans l'en-tête, jamais dans l'URL.
 // La révocation n'aboutit que si le jeton est un jeton utilisateur. Sinon, la personne doit retirer l'application elle-même.
 async function revokeMeta(token) {
-  const res = await fetch(`https://graph.facebook.com/${META_VERSION}/me/permissions`, {
+  const res = await fetch(`${META_GRAPH}/me/permissions`, {
     method: 'DELETE',
     headers: { Authorization: `Bearer ${token}` },
     signal: AbortSignal.timeout(TIMEOUT_MS),
