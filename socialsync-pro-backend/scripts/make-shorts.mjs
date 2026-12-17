@@ -7,13 +7,17 @@
 //   3. ffmpeg découpe chaque passage en 9:16 sur la source pleine qualité, avec une marge.
 //   4. faster-whisper donne le début de chaque mot (source unique des temps).
 //   5. Le script ajuste début et fin sur des phrases complètes, entre 90 et 120 secondes.
-//   6. Claude corrige des mots par position, rédige la légende, les hashtags et le titre,
-//      et choisit les mots à mettre en valeur. Une correction douteuse est ignorée.
+//   6. Claude corrige des mots par position, rédige le brief, la thématique du jour, la légende,
+//      les hashtags, le titre et le prompt miniature, et choisit les mots à mettre en valeur.
 //   7. Sous-titres ASS : un mot apparaît à l'instant où il est prononcé ; les mots en valeur
 //      sont en script cyan.
 //   8. Le clip est envoyé sur R2, son adresse publique est vérifiée, puis les publications sont créées.
+//      La thématique du jour du short est enregistrée seulement si la date n'en a pas encore une
+//      (une thématique saisie à la main n'est jamais remplacée).
 //      Chaque ligne est marquée is_short = true : elle n'entre ni dans la rédaction automatique,
 //      ni dans la remise à neuf, ni dans les déclinaisons, ni dans la réconciliation du modèle.
+// Les textes produits ne contiennent aucun lien ni call-to-action ancien : le seul call-to-action utilisé
+// est choisi parmi ceux de l'espace (call_to_actions, actifs).
 import 'dotenv/config';
 import fs from 'fs';
 import os from 'os';
@@ -103,6 +107,9 @@ const LATENCY_SHIFT_SEC = 0;
 const RAW_SNIPPET_CHARS = 1000;
 const HASHTAG_MIN = 6;
 const HASHTAG_MAX = 8;
+const THEME_MAX = 120;
+const BRIEF_MAX = 400;
+const THUMB_PROMPT_MAX = 4000;
 
 // ---------- Gemini, Claude, version légère ----------
 
@@ -372,10 +379,11 @@ function pickCta(ctas, ctaId) {
   return ctas.find((c) => c.id === ctaId) || ctas[0];
 }
 
-// Légende finale : corps, puis appel à l'action, puis hashtags en bas
+// Légende finale : corps, puis appel à l'action de l'espace, puis hashtags en bas
 function composeShortCaption(body, cta, hashtags, max) {
   const text = String(body ?? '').trim();
   if (!text) return { error: 'légende vide' };
+  if (!looksComplete(text)) return { error: 'légende coupée en fin de texte' };
   let full = text;
   if (cta) full += `\n\n${cta.texte}`;
   if (hashtags.length) full += `\n\n${hashtags.map((h) => `#${h}`).join(' ')}`;
@@ -623,12 +631,12 @@ async function extractFrame(videoPath, timeSec, outPath) {
   return fs.readFileSync(outPath).toString('base64');
 }
 
-// ---------- Claude : corrections, mots en valeur, titre, légende, hashtags ----------
+// ---------- Claude : corrections, mots en valeur, thématique, brief, légende, hashtags, miniature ----------
 
 const CAPTION_SYSTEM = `
 Tu travailles sur un short vidéo en français, au format vertical. Tu reçois :
 - la liste des mots prononcés, indexés à partir de 0, issue d'une reconnaissance vocale automatique ; elle peut contenir de petites erreurs (noms propres, accents, apostrophes, homophones) ;
-- une image extraite du short (si disponible), l'accroche, la durée, et la liste des call-to-action actifs.
+- une image extraite du short (si disponible), l'accroche, la durée, et la liste des call-to-action actifs de l'espace.
 
 Tâche 1 : corrections.
 - Ne renvoie que les mots à corriger : orthographe, accents, apostrophes, casse, noms propres évidents, ponctuation.
@@ -636,13 +644,19 @@ Tâche 1 : corrections.
 - Une correction est un seul mot, sans espace. N'ajoute, ne supprime, ne fusionne ni ne sépare aucun mot.
 - Ne renvoie rien pour un mot déjà correct. Si tu hésites, ne corrige pas.
 
-Tâche 2 : mise en valeur et titre.
+Tâche 2 : mise en valeur.
 - "mots_forts" : liste d'index de mots à afficher en script cyan à l'écran (notions centrales du propos). Au plus un mot sur dix, uniquement des index présents dans la liste.
 - "titre_haut" : titre court de 1 à 3 mots, affiché en haut de l'écran. Chaîne vide si rien ne convient.
 
-Tâche 3 : aperçu, légende et hashtags.
+Tâche 3 : thématique, brief, miniature.
+- "theme_jour" : titre court de la thématique du jour de ce short (3 à 8 mots), dérivé uniquement du contenu extrait.
+- "brief" : une ou deux phrases décrivant ce que le short aborde, sans rien inventer.
+- "prompt_miniature" : prompt de la miniature verticale 9:16, structuré en quatre lignes : IMAGE, TEXTE À INTÉGRER, TYPOGRAPHIE, STYLE. Il illustre le contenu extrait.
 - cover_ok : true si l'image est exploitable comme aperçu, sinon false, avec une explication brève dans note. Si aucune image n'est fournie, cover_ok vaut false.
+
+Tâche 4 : légendes et hashtags.
 - Une légende par réseau. Elle ne contient NI appel à l'action final, NI hashtag : ceux-ci sont ajoutés automatiquement.
+- N'écris aucun lien, aucun appel à l'action, aucune offre : le seul call-to-action utilisé est celui de la liste, ajouté automatiquement.
   - instagram : 500 à 600 caractères, emojis, invitation à commenter.
   - facebook : ton plus posé, 300 à 500 caractères.
   - tiktok : 120 caractères maximum, une question.
@@ -656,7 +670,7 @@ Règles communes :
 - N'ajoute aucun fait absent de l'audio.
 - N'utilise jamais le guillemet droit ("). Utilise « et ».
 - Réponds uniquement avec un objet JSON valide, sans texte ni balises autour, de la forme :
-{"corrections":{"3":"l'intention"},"mots_forts":[12,40],"titre_haut":"PAIX INTÉRIEURE","cover_ok":true,"note":"","cta_id":null,"hashtags":["paix","meditation","..."],"captions":{"instagram":"...","facebook":"...","tiktok":"...","youtube":"..."}}
+{"corrections":{"3":"l'intention"},"mots_forts":[12,40],"titre_haut":"PAIX INTÉRIEURE","theme_jour":"...","brief":"...","prompt_miniature":"IMAGE : ...","cover_ok":true,"note":"","cta_id":null,"hashtags":["paix","meditation","..."],"captions":{"instagram":"...","facebook":"...","tiktok":"...","youtube":"..."}}
 `;
 
 function parseJson(text) {
@@ -690,8 +704,8 @@ function sanitizeHashtags(list) {
   return out;
 }
 
-// Seules les légendes et les hashtags sont validés strictement : une légende coupée ou une liste
-// de hashtags trop courte doit toujours être refusée.
+// Seules les légendes, les hashtags, la thématique, le brief et le prompt miniature sont validés strictement :
+// une légende coupée, une liste de hashtags trop courte ou une thématique absente doivent être refusés.
 function validateAnswer(data) {
   if (!data || typeof data !== 'object') return 'réponse non exploitable';
   for (const net of NETWORKS) {
@@ -703,6 +717,9 @@ function validateAnswer(data) {
   if (sanitizeHashtags(data.hashtags).length < HASHTAG_MIN) {
     return `hashtags insuffisants (${HASHTAG_MIN} à ${HASHTAG_MAX} attendus)`;
   }
+  if (!String(data.theme_jour || '').trim()) return 'thématique du jour absente';
+  if (!String(data.brief || '').trim()) return 'brief absent';
+  if (!String(data.prompt_miniature || '').trim()) return 'prompt miniature absent';
   return null;
 }
 
@@ -743,6 +760,9 @@ function normalizeAnalysis(data, words, ctas) {
     rejectedCorrections,
     emphasis,
     title: clip(String(data.titre_haut || '').toUpperCase(), 40),
+    themeJour: clip(data.theme_jour, THEME_MAX),
+    brief: clip(data.brief, BRIEF_MAX),
+    thumbnailPrompt: clip(data.prompt_miniature, THUMB_PROMPT_MAX),
     hashtags: sanitizeHashtags(data.hashtags).slice(0, HASHTAG_MAX),
     coverOkRaw: data.cover_ok === true,
     note: clip(data.note, 300),
@@ -754,7 +774,7 @@ function normalizeAnalysis(data, words, ctas) {
 async function analyzeClip({ apiKey, reference, hook, words, durationSec, frameB64, ctas }) {
   const anthropic = new Anthropic({ apiKey, maxRetries: 2, timeout: CLAUDE_TIMEOUT_MS });
   const system = reference
-    ? `${CAPTION_SYSTEM}\n\nCALENDRIER DE RÉFÉRENCE (ton et ligne éditoriale uniquement) :\n${reference}`
+    ? `${CAPTION_SYSTEM}\n\nCALENDRIER DE RÉFÉRENCE (ton et ligne éditoriale uniquement, ignorer tout lien ou appel à l'action qu'il contient) :\n${reference}`
     : CAPTION_SYSTEM;
 
   const payload = {
@@ -1076,6 +1096,35 @@ async function uploadClip(ownerId, localPath) {
   return url;
 }
 
+// Thématique du jour d'un short. Elle n'est enregistrée que si la date n'en a pas encore une :
+// une thématique saisie à la main, ou déjà proposée, n'est jamais remplacée.
+// Retourne le sujet effectif de la date, celui qui sert de référence au contrôle de fraîcheur.
+async function resolveDailyTheme(ownerId, date, candidate) {
+  const { data, error } = await db
+    .from('daily_themes')
+    .select('title')
+    .eq('owner_id', ownerId)
+    .eq('post_date', date)
+    .maybeSingle();
+  if (error) throw new Error(`lecture des thématiques : ${error.message}`);
+  const existing = String(data?.title || '').trim();
+  if (existing) return existing;
+
+  const title = clip(candidate, THEME_MAX) || 'Short';
+  const { error: uErr } = await db
+    .from('daily_themes')
+    .upsert([{
+      owner_id: ownerId,
+      user_id: ownerId,
+      post_date: date,
+      title,
+      source: 'agent',
+      updated_at: new Date().toISOString(),
+    }], { onConflict: 'owner_id,post_date' });
+  if (uErr) throw new Error(`enregistrement de la thématique : ${uErr.message}`);
+  return title;
+}
+
 // Une ligne de short est identifiée par (espace, date, réseau, source). Seules les lignes de shorts
 // sont concernées : une ligne du modèle n'est jamais remplacée par un short.
 async function saveShortRow(row, sourcePostId) {
@@ -1178,7 +1227,7 @@ async function processLongPost(post, reference, ctas, claudeKey, plan) {
       );
       await progress.finish(`${label} : phrases complètes repérées`);
 
-      await progress.start('analysis', `${label} : Claude corrige, rédige la légende et les hashtags`);
+      await progress.start('analysis', `${label} : Claude corrige, rédige la thématique, le brief, la légende et la miniature`);
       const frameB64 = await extractFrame(widePath, snap.offset + snap.length / 2, framePath);
       if (!frameB64) progress.event('warn', `${label} : aperçu indisponible, contrôle de l'image ignoré`);
       const analysis = await analyzeClip({
@@ -1216,9 +1265,12 @@ async function processLongPost(post, reference, ctas, claudeKey, plan) {
       await burnClip(widePath, snap.offset, snap.length, assPath, outPath);
       await progress.finish(`${label} : clip sous-titré`);
 
+      // Thématique du jour : enregistrée seulement si la date n'en a pas. Le sujet effectif sert de référence.
+      const subject = await resolveDailyTheme(post.owner_id, slot.date, analysis.themeJour || seg.hook);
+
       const coverOk = Boolean(frameB64) && analysis.coverOkRaw;
       const note = analysis.note || (!frameB64 ? 'Aperçu vidéo indisponible pour contrôle' : '');
-      const briefBase = clip(seg.hook, 2000);
+      const briefBase = analysis.brief || clip(seg.hook, 2000);
       const brief = !coverOk || note
         ? `${briefBase}\n⚠ À vérifier : ${note || "image d'aperçu à contrôler"}`
         : briefBase;
@@ -1226,6 +1278,7 @@ async function processLongPost(post, reference, ctas, claudeKey, plan) {
       diagnostics.push({
         slot: i + 1,
         date: slot.date,
+        thematique: subject,
         duree_s: round(snap.length, 1),
         mots_reconnus: rel.length,
         mots_corriges: corrected.stats.corrected,
@@ -1265,12 +1318,15 @@ async function processLongPost(post, reference, ctas, claudeKey, plan) {
           first_comment: '',
           tags: [],
           media_urls: [],
+          image_prompt: '',
+          thumbnail_prompt: analysis.thumbnailPrompt,
           video_url: url,
           source_post_id: post.id,
           status: 'brouillon',
           is_adhoc: false,
           is_short: true,
           ai_generated_at: now,
+          ai_subject: subject,
           reviewed_at: null,
         };
         const result = await saveShortRow(row, post.id);
