@@ -15,6 +15,7 @@ import { useAuth } from '../../context/AuthContext';
 import ShortsPanel from './ShortsPanel';
 import BriefEditor from './BriefEditor';
 import ContentProgressPanel from './ContentProgressPanel';
+import GenerationProgressPanel from './GenerationProgressPanel';
 
 const PLATFORMS = [
   { id: 'instagram', label: 'Instagram' },
@@ -320,6 +321,9 @@ export default function PostEditor({
   const [publishTrack, setPublishTrack] = useState(null);
   // Dernier fichier envoyé, conservé pour pouvoir relancer l'envoi après un refus du stockage
   const [failedUpload, setFailedUpload] = useState(null);
+  // Suivi de la régénération de la thématique du jour
+  const [generating, setGenerating] = useState(false);
+  const [genLabel, setGenLabel] = useState(null);
   const pollRef = useRef(null);
 
   const [dayInfo, setDayInfo] = useState({ title: null, source: null, weekTheme: null });
@@ -757,9 +761,14 @@ export default function PostEditor({
     }, PUBLISH_POLL_MS);
   };
 
-  const regenerateDay = () =>
-    withBusy(async () => {
+  const regenerateDay = async () => {
+    setGenerating(true);
+    setBusy(true);
+    try {
       const title = dayDraft.trim();
+      const weekStart = mondayOf(post.post_date);
+
+      setGenLabel('Enregistrement de la thématique...');
       let r = await api.calendar.saveDailyTheme(post.post_date, title, false);
 
       if (r.skippedValidated > 0) {
@@ -769,9 +778,7 @@ export default function PostEditor({
         if (ok) r = await api.calendar.saveDailyTheme(post.post_date, title, true);
       }
 
-      const weekStart = mondayOf(post.post_date);
-
-      // Ouvre la demande de la semaine : sans elle, la rédaction ne démarre pas et aucune progression n'apparaît
+      // Ouvre la demande de la semaine : sans elle, la progression n'apparaît pas
       let opened = true;
       try {
         await api.calendar.requestWeek(weekStart);
@@ -784,7 +791,8 @@ export default function PostEditor({
       if (opened) {
         for (let step = 0; step < 120; step++) {
           const g = await api.ai.generateWeek(weekStart);
-          // Arrêt si la semaine est terminée ou si la rédaction ne peut pas avancer (hors fenêtre, budget)
+          const cur = Array.isArray(g.current) && g.current.length ? g.current[0] : null;
+          setGenLabel(cur ? `${cur.date} · ${cur.format}` : 'Préparation de la prochaine publication...');
           if (g.done || g.skipped) break;
           produced += g.generated || 0;
           if (g.failed > 0) break;
@@ -802,7 +810,14 @@ export default function PostEditor({
           ? `Thématique enregistrée. ${produced} élément(s) rédigé(s).`
           : 'Thématique enregistrée. Aucun contenu à réécrire (publications modifiées à la main ou déjà programmées).');
       }
-    });
+    } catch (e) {
+      notify(e.message);
+    } finally {
+      setGenLabel(null);
+      setGenerating(false);
+      setBusy(false);
+    }
+  };
 
   const onSave = () =>
     withBusy(async () => {
@@ -981,6 +996,14 @@ export default function PostEditor({
           )}
         </div>
       </section>
+
+      {/* Progression de la régénération de la thématique */}
+      <GenerationProgressPanel
+        weekStart={mondayOf(post.post_date)}
+        active={generating}
+        label={genLabel}
+        title="Régénération de la thématique"
+      />
 
       {/* Réseau */}
       {lockedPlatform ? (
