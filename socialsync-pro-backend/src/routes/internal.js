@@ -30,6 +30,7 @@ import {
   currentSubjectFor,
   isStale,
 } from '../services/subjects.js';
+import { captionBlocker } from '../services/publishGate.js';
 
 const router = express.Router();
 
@@ -373,15 +374,12 @@ async function storageJanitorJob(req, res) {
   }
 }
 
-// Vérifie qu'une publication est toujours prête à partir : validée et non modifiée depuis.
+// Vérifie qu'une publication est toujours prête à partir : validée, complète et non modifiée depuis.
 function blockingReason(post) {
   if (post.ai_generated_at && !post.reviewed_at) {
     return 'contenu généré non validé : publication bloquée';
   }
-  if (!String(post.caption || '').trim()) {
-    return 'légende vide : publication bloquée';
-  }
-  return null;
+  return captionBlocker(post.caption);
 }
 
 // GET|POST /api/internal/publish-due
@@ -419,7 +417,7 @@ async function publishDue(req, res) {
     const results = { claimed: 0, published: 0, failed: 0, skipped: 0, unconfirmed: 0, blocked: 0 };
 
     for (const post of due || []) {
-      // Contrôle avant tout verrou : sujet périmé, contenu non validé ou légende vide ne partent jamais
+      // Contrôle avant tout verrou : sujet périmé, contenu non validé, légende vide ou coupée ne partent jamais
       const subject = await currentSubjectFor(admin, post.owner_id, post.post_date);
       const blocked = isStale(post, subject) ? STALE_MESSAGE : blockingReason(post);
       if (blocked) {
