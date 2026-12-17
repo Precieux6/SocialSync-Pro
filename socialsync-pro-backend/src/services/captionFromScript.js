@@ -3,6 +3,8 @@
 // la légende est écrite après lui, contrôlée contre lui, puis comparée aux légendes déjà écrites.
 // Assemblage final : corps, call-to-action choisi par Claude, puis environ huit hashtags.
 // Chaque étape est consignée dans editorial_posts.gen_journal et lisible en temps réel.
+// Les liens et les anciens call-to-action (calendrier de référence, modèles) ne sont jamais repris :
+// le seul call-to-action utilisé est celui de la section Call-to-action de l'espace.
 import Anthropic from '@anthropic-ai/sdk';
 import { LONG_SCRIPT_PARTS } from '../config/formats.js';
 import { judgeCoherence } from './weekProgress.js';
@@ -23,6 +25,9 @@ const MIN_CALL_MS = 20_000;
 const CTA_MAX_COUNT = 20;
 export const RUN_STALE_MS = 120_000;
 
+// Liens : jamais repris dans une légende
+const LINK_RE = /https?:\/\/\S+|www\.\S+/gi;
+
 const SYSTEM = `
 Vous rédigez la légende Instagram d'une publication à partir de son SCRIPT, qui est la seule source de vérité.
 
@@ -31,6 +36,7 @@ Règles :
 - Ne reprenez ni l'ouverture, ni la structure, ni les formules des légendes listées dans « legendesDejaUtilisees ».
 - Corps : 500 à 600 caractères, emojis, sauts de ligne, invitation à commenter en fin de corps.
 - N'écrivez AUCUN hashtag dans le corps, et aucun appel à l'action : ils sont ajoutés automatiquement.
+- N'écrivez aucun lien. Si le script ou les consignes en contiennent, ne les recopiez pas.
 - cta_id : l'identifiant du call-to-action le plus adapté au sujet, parmi « call_to_actions », ou null si la liste est vide.
 - hashtags : exactement ${HASHTAG_TARGET} mots-clés pertinents, sans le symbole #, sans espace, sans accent, en minuscules.
 - « sujet » indique le thème du jour. « brief » est indicatif et ne remplace jamais le script.
@@ -169,7 +175,7 @@ async function writeOnce({ apiKey, post, subject, script, brief, others, ctas, c
   if (s < 0 || e < 0) return { ok: false, reason: 'réponse sans JSON' };
   try {
     const d = JSON.parse(cleaned.slice(s, e + 1));
-    const caption = String(d.caption || '').trim();
+    const caption = String(d.caption || '').replace(LINK_RE, '').trim();
     if (!caption) return { ok: false, reason: 'légende vide' };
     return {
       ok: true,
