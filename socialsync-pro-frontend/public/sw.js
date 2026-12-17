@@ -1,87 +1,104 @@
-const CACHE_NAME = 'socialsync-v2';
-const urlsToCache = [
-  '/',
-  '/index.html'
-];
+// socialsync-pro-frontend/public/sw.js
+// Stratégies :
+// - pages (navigation) : réseau d'abord, repli sur la dernière copie ou index.html hors ligne ;
+// - fichiers hachés de /assets/ : cache d'abord (leur nom change à chaque build) ;
+// - le reste du même site : réseau d'abord.
+// Jamais interceptés : API, Supabase, requêtes externes, scripts de développement Vite.
+const CACHE_NAME = 'socialsync-v3';
+const PRECACHE = ['/index.html', '/logo-social-sync-pro.png', '/manifest.json'];
 
-// Installation du Service Worker
 self.addEventListener('install', (event) => {
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => {
-      return cache.addAll(urlsToCache).catch((err) => {
-        console.warn('Cache addAll partiel ignoré en développement:', err);
-      });
-    })
+    caches.open(CACHE_NAME)
+      .then((cache) => Promise.all(PRECACHE.map((url) => cache.add(url).catch(() => null))))
+      .then(() => self.skipWaiting())
   );
-  self.skipWaiting();
 });
 
-// Activation et nettoyage des anciens caches
 self.addEventListener('activate', (event) => {
   event.waitUntil(
-    caches.keys().then((cacheNames) => {
-      return Promise.all(
-        cacheNames.map((cacheName) => {
-          if (cacheName !== CACHE_NAME) {
-            return caches.delete(cacheName);
-          }
-        })
-      );
-    })
+    caches.keys()
+      .then((names) => Promise.all(names.filter((n) => n !== CACHE_NAME).map((n) => caches.delete(n))))
+      .then(() => self.clients.claim())
   );
-  self.clients.claim();
 });
 
-// Interception des requêtes (contournement pour l'API et Vite en dev)
-self.addEventListener('fetch', (event) => {
-  const url = new URL(event.request.url);
+async function networkFirst(request, fallbackUrl) {
+  const cache = await caches.open(CACHE_NAME);
+  try {
+    const response = await fetch(request);
+    if (response.ok) cache.put(request, response.clone());
+    return response;
+  } catch {
+    const cached = (await cache.match(request)) || (fallbackUrl ? await cache.match(fallbackUrl) : undefined);
+    return cached || Response.error();
+  }
+}
 
-  // Ne pas intercepter les requêtes vers Supabase, les API externes ou les scripts de dev Vite
-  if (url.pathname.startsWith('/api') || url.hostname.includes('supabase.co') || url.port === '5000' || url.pathname.includes('@vite') || url.pathname.includes('src/')) {
+async function cacheFirst(request) {
+  const cache = await caches.open(CACHE_NAME);
+  const cached = await cache.match(request);
+  if (cached) return cached;
+  const response = await fetch(request);
+  if (response.ok) cache.put(request, response.clone());
+  return response;
+}
+
+self.addEventListener('fetch', (event) => {
+  const request = event.request;
+  if (request.method !== 'GET') return;
+
+  const url = new URL(request.url);
+  if (url.origin !== self.location.origin) return;
+  if (
+    url.pathname.startsWith('/api') ||
+    url.pathname.startsWith('/src/') ||
+    url.pathname.includes('@vite')
+  ) {
     return;
   }
 
-  event.respondWith(
-    caches.match(event.request).then((response) => {
-      return response || fetch(event.request).catch(() => {
-        if (event.request.mode === 'navigate') {
-          return caches.match('/index.html');
-        }
-      });
-    })
-  );
+  if (request.mode === 'navigate') {
+    event.respondWith(networkFirst(request, '/index.html'));
+    return;
+  }
+
+  if (url.pathname.startsWith('/assets/')) {
+    event.respondWith(cacheFirst(request));
+    return;
+  }
+
+  event.respondWith(networkFirst(request));
 });
 
-// Réception des Notifications Push
 self.addEventListener('push', (event) => {
-  const data = event.data ? event.data.json() : {};
+  let data = {};
+  try {
+    data = event.data ? event.data.json() : {};
+  } catch {
+    data = { body: event.data ? event.data.text() : '' };
+  }
+
   const title = data.title || 'SocialSync Pro';
   const options = {
     body: data.body || 'Nouvelle notification de planification ou de tournage.',
-    icon: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=192&h=192&fit=crop',
-    badge: 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=96&h=96&fit=crop',
-    data: { url: data.url || '/' }
+    icon: '/logo-social-sync-pro.png',
+    badge: '/logo-social-sync-pro.png',
+    data: { url: data.url || '/' },
   };
 
-  event.waitUntil(
-    self.registration.showNotification(title, options)
-  );
+  event.waitUntil(self.registration.showNotification(title, options));
 });
 
-// Gestion du clic sur la notification
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  event.waitUntil(
-    clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windowClients) => {
-      for (let i = 0; i < windowClients.length; i++) {
-        const client = windowClients[i];
-        if (client.url === event.notification.data.url && 'focus' in client) {
-          return client.focus();
-        }
-      }
-      if (clients.openWindow) {
-        return clients.openWindow(event.notification.data.url);
-      }
-    })
-  );
+  const target = new URL(event.notification.data?.url || '/', self.location.origin).href;
+
+  event.waitUntil((async () => {
+    const windowClients = await clients.matchAll({ type: 'window', includeUncontrolled: true });
+    for (const client of windowClients) {
+      if (client.url === target && 'focus' in client) return client.focus();
+    }
+    if (clients.openWindow) return clients.openWindow(target);
+  })());
 });
