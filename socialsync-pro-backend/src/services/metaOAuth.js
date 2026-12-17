@@ -2,10 +2,8 @@
 // Connexion Facebook / Instagram par OAuth (Meta Graph API).
 // L'application ne voit jamais le mot de passe de l'utilisateur : Meta renvoie un jeton.
 import crypto from 'crypto';
+import { META_GRAPH as GRAPH, META_DIALOG as DIALOG } from '../config/meta.js';
 
-const GRAPH_VERSION = process.env.META_GRAPH_VERSION || 'v27.0';
-const GRAPH = `https://graph.facebook.com/${GRAPH_VERSION}`;
-const DIALOG = `https://www.facebook.com/${GRAPH_VERSION}/dialog/oauth`;
 const APP_ID = process.env.META_APP_ID || '';
 const APP_SECRET = process.env.META_APP_SECRET || '';
 // Identifiant de configuration « Facebook Login for Business ». S'il est défini,
