@@ -1,8 +1,8 @@
 // socialsync-pro-backend/src/services/instagramInsights.js
 // Synchronisation des statistiques Instagram dans social_stats (une ligne par jour).
 // Lecture seule côté Meta. Une erreur sur une publication n'interrompt pas la synchronisation.
-const GRAPH_VERSION = process.env.META_GRAPH_VERSION || 'v21.0';
-const GRAPH = `https://graph.facebook.com/${GRAPH_VERSION}`;
+import { META_GRAPH as GRAPH } from '../config/meta.js';
+
 const PLATFORM = 'instagram';
 const WINDOW_DAYS = 30;
 const MEDIA_LIMIT = 50;
@@ -26,7 +26,7 @@ async function graph(path, token, params = {}) {
   return json;
 }
 
-// Valeur d'une métrique dans la réponse /insights (format v21 : data[].values[].value)
+// Valeur d'une métrique dans la réponse /insights (format v21+ : data[].values[].value)
 function metricValue(json, name) {
   const item = json?.data?.find((d) => d.name === name);
   const value = item?.values?.[0]?.value;
