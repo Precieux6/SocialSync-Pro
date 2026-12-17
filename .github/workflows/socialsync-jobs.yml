@@ -25,7 +25,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 55
     steps:
       - name: Choisir les tâches
         id: pick
@@ -74,12 +74,17 @@ jobs:
           RESP=$(mktemp)
           trap 'rm -f "$RESP"' EXIT
 
+          # Budget de la boucle week-jobs, en secondes. Inférieur au timeout du job (55 min).
+          DRAIN_BUDGET_S=2400
+          # Nombre de passages consécutifs sans étape exécutée avant d'arrêter la boucle
+          STALL_LIMIT=3
+
           # Délai maximal côté client, par tâche. Doit rester supérieur au délai serveur.
           timeout_for() {
             case "$1" in
               scripts-job)       echo 290 ;;
               content-job)       echo 230 ;;
-              week-jobs)         echo 120 ;;
+              week-jobs)         echo 150 ;;
               publish-due)       echo 280 ;;
               reminders)         echo 280 ;;
               storage-janitor)   echo 280 ;;
@@ -109,7 +114,7 @@ jobs:
             [ "$(jq -r '.success // false' "$RESP" 2>/dev/null)" = "true" ]
           }
 
-          # Écrit le bilan des purges dans le résumé de l'exécution GitHub
+          # Bilan des purges dans le résumé de l'exécution
           summarize_reminders() {
             [ -n "${GITHUB_STEP_SUMMARY:-}" ] || return 0
             {
@@ -160,26 +165,32 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           }
 
-          # week-jobs fait une étape par appel. On relance jusqu'à pending = 0.
-          # Un échec réseau ou un délai dépassé n'arrête pas la file : il est compté, et le passage suivant reprend.
-          # Trois échecs consécutifs arrêtent le run, pour signaler un vrai problème.
-          # 20 passages au plus. Le cron de 10 minutes assure la suite si la file n'est pas vide à la fin.
+          # week-jobs exécute une étape par appel. On relance jusqu'à ce que la file soit vide,
+          # ou jusqu'à épuisement du budget de temps. Le budget n'est pas une erreur :
+          # le travail restant est repris au passage suivant du cron.
           drain_weeks() {
-            local net_fail=0
-            for i in $(seq 1 20); do
+            local started net_fail=0 stalled=0 pending steps errors
+            started=$(date +%s)
+
+            while :; do
+              if [ $(( $(date +%s) - started )) -ge "$DRAIN_BUDGET_S" ]; then
+                echo "Budget de $((DRAIN_BUDGET_S / 60)) min atteint : la suite se fera au prochain passage. Ce n'est pas une erreur."
+                summarize_weeks
+                return 0
+              fi
+
               if ! call week-jobs; then
                 net_fail=$((net_fail + 1))
-                echo "week-jobs #$i : échec (consécutif $net_fail/3)"
+                echo "week-jobs : échec (consécutif $net_fail/3)"
                 if [ "$net_fail" -ge 3 ]; then
                   echo "week-jobs : trois échecs consécutifs, arrêt."
                   summarize_weeks
                   return 1
                 fi
-                sleep 5
+                sleep 10
                 continue
               fi
               net_fail=0
-              echo "week-jobs #$i terminé"
 
               if ! is_ok; then
                 echo "week-jobs : success = false"
@@ -189,7 +200,7 @@ jobs:
 
               errors=$(jq -r '.errors // 0' "$RESP" 2>/dev/null || echo 0)
               if [ "$errors" != "0" ]; then
-                echo "Erreurs détectées : arrêt (voir la réponse ci-dessus)."
+                echo "Erreurs détectées dans la rédaction : arrêt (voir la réponse ci-dessus)."
                 summarize_weeks
                 return 1
               fi
@@ -200,11 +211,23 @@ jobs:
                 summarize_weeks
                 return 0
               fi
+
+              # Aucune étape exécutée sur plusieurs passages : hors fenêtre d'ouverture, budget serveur
+              # épuisé ou blocage. On s'arrête sans erreur pour ne pas consommer le temps du job.
+              steps=$(jq -r '.steps // 0' "$RESP" 2>/dev/null || echo 0)
+              if [ "$steps" = "0" ]; then
+                stalled=$((stalled + 1))
+                if [ "$stalled" -ge "$STALL_LIMIT" ]; then
+                  echo "Aucune étape exécutée sur $STALL_LIMIT passages consécutifs (semaines en file : $pending). Arrêt : à vérifier dans gen_progress."
+                  summarize_weeks
+                  return 0
+                fi
+              else
+                stalled=0
+              fi
+
               sleep 2
             done
-            echo "Limite de passages atteinte : la suite se fera au prochain déclenchement."
-            summarize_weeks
-            return 0
           }
 
           failed=0
