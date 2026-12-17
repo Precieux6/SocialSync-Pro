@@ -1,23 +1,15 @@
 // socialsync-pro-backend/src/config/shortsPlan.js
-// Règles de découpe en shorts, par espace. Source unique (route, lancement, script).
+// Règles de découpe en shorts, propres à chaque équipe. Source unique (route, lancement, script).
+// Aucune configuration par défaut : tant que l'équipe n'a pas enregistré son plan, aucun short n'est créé.
 // Un short = un créneau (slot) : un jour de la semaine et une heure par réseau.
-// Plafonds : 2 shorts par jour, 10 par semaine. Les créneaux d'un même jour sont autorisés
-// jusqu'à ce plafond.
+// Les jours sont relatifs à la semaine de la vidéo longue source.
+// Plafonds : 2 shorts par jour, 10 par semaine.
 import { addDays, startOfWeek } from '../services/calendarBlocks.js';
 
 export const SHORTS_NETWORKS = ['instagram', 'facebook', 'tiktok', 'youtube'];
 export const SHORTS_MAX_PER_DAY = 2;
 export const SHORTS_MAX_PER_WEEK = 10;
 const TIME_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
-
-export const DEFAULT_SHORTS_PLAN = {
-  max_per_day: 2,
-  max_per_week: 10,
-  slots: [2, 5].map((weekday) => ({
-    weekday,
-    publish_times: Object.fromEntries(SHORTS_NETWORKS.map((n) => [n, '18:00'])),
-  })),
-};
 
 // Valide et normalise une configuration. Lève une Error au message lisible.
 // Ne modifie jamais l'entrée.
