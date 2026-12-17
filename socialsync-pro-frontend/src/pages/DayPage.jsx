@@ -1,8 +1,10 @@
 // socialsync-pro-frontend/src/pages/DayPage.jsx
 import React, { useCallback, useEffect, useState } from 'react';
 import { api } from '../services/api';
+import { useAuth } from '../context/AuthContext';
 import PostEditor from '../components/calendar/PostEditor';
 import ShortDeleteButton from '../components/calendar/ShortDeleteButton';
+import AiProgressPanel from '../components/calendar/AiProgressPanel';
 import { FORMATS } from '../constants/formats';
 import { addDays, shortDate, startOfWeek } from '../utils/calendarGrid';
 
@@ -20,7 +22,7 @@ const labelOf = (id) => NETWORKS.find((n) => n.id === id)?.label || id;
 const groupRoot = (p) => p.source_post_id || p.id;
 
 // Groupe d'une publication. Un short est un groupe à part : les quatre réseaux partagent le même clip.
-// Il n'appartient jamais au groupe de la vidéo longue, même s'ils ont la même source.
+// Il n'appartient jamais au groupe de la vidéo longue source, même s'ils ont la même source.
 const groupOf = (p, list) => (p.is_short
   ? list.filter((x) => x.is_short && x.video_url === p.video_url)
   : list.filter((x) => !x.is_short && groupRoot(x) === groupRoot(p)));
@@ -37,6 +39,8 @@ const sameContent = (a, b) =>
     : !b.source_post_id && a.format === b.format;
 
 export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
+  const { userRole } = useAuth();
+  const isOwner = userRole === 'Propriétaire';
   const [date, setDate] = useState(route.date);
   const [platform, setPlatform] = useState(route.platform || 'instagram');
   const [focusId, setFocusId] = useState(route.id || null);
@@ -46,6 +50,8 @@ export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
   const [loadError, setLoadError] = useState(null);
   const [busy, setBusy] = useState(false);
   const [format, setFormat] = useState('Photo');
+  // Incrémenté à chaque rechargement : force le panneau de progression à relire le serveur
+  const [progressKey, setProgressKey] = useState(0);
 
   const load = useCallback(async () => {
     setLoadError(null);
@@ -60,6 +66,7 @@ export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
       notify(e.message);
     } finally {
       setReady(true);
+      setProgressKey((k) => k + 1);
     }
   }, [date, notify]);
 
@@ -218,6 +225,16 @@ export default function DayPage({ route, notify, canEdit, timezone, onBack }) {
             </button>
           </div>
         </div>
+
+        {/* Progression de la rédaction de la semaine, affichée sur chaque page de jour */}
+        {canEdit && (
+          <AiProgressPanel
+            weekStart={startOfWeek(date)}
+            isOwner={isOwner}
+            notify={notify}
+            refreshKey={progressKey}
+          />
+        )}
 
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
           {NETWORKS.map((n) => {
