@@ -7,7 +7,7 @@ import { requireOwner, requireRole } from '../middleware/auth.js';
 import { encryptSecret } from '../utils/crypto.js';
 import { getSupabaseAdmin } from '../utils/supabaseAdmin.js';
 import { TERMS_VERSION } from '../config/legal.js';
-import { normalizeShortsPlan, DEFAULT_SHORTS_PLAN } from '../config/shortsPlan.js';
+import { normalizeShortsPlan } from '../config/shortsPlan.js';
 
 dotenv.config();
 const router = express.Router();
@@ -195,8 +195,9 @@ router.get('/', async (req, res) => {
         reference_calendar_name: data?.reference_calendar?.source_name ?? null,
         reference_calendar_updated_at: data?.reference_calendar?.updated_at ?? null,
         auto_generate: Boolean(data?.auto_generate),
-        shorts_plan: data?.shorts_plan ?? DEFAULT_SHORTS_PLAN,
-        shorts_plan_is_default: !data?.shorts_plan,
+        // Aucune valeur par défaut : null tant que l'équipe n'a pas enregistré son plan de shorts
+        shorts_plan: data?.shorts_plan ?? null,
+        shorts_plan_configured: Boolean(data?.shorts_plan),
         updated_at: data?.updated_at ?? null,
       };
     }
