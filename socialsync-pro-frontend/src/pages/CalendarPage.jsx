@@ -101,7 +101,7 @@ function ThemeProposalsPanel({ state, busy, onPick, onClose }) {
       </div>
 
       <p className="text-[10px] text-stone-500">
-        Le thème choisi remplace le thème actuel de la semaine. La rédaction démarre si la semaine est ouverte.
+        Le thème choisi remplace le thème actuel de la semaine. Les thématiques du jour sont ensuite proposées pour cette semaine.
       </p>
     </div>
   );
@@ -333,6 +333,7 @@ export default function CalendarPage({ notify }) {
   }, [generateWeek, notify]);
 
   // Enregistrement du thème. Un titre passé en argument (proposition choisie) remplace la saisie.
+  // Le serveur propose ensuite les thématiques du jour de cette semaine ; la rédaction démarre après.
   const saveTheme = async (weekStart, forcedTitle = null) => {
     const title = String(forcedTitle ?? draftTitle).trim();
     if (!title) return;
@@ -346,10 +347,8 @@ export default function CalendarPage({ notify }) {
       if (g.queued) {
         notify(`Thème enregistré. Génération de la semaine du ${shortDate(weekStart)} en cours...`);
         await generateWeek(weekStart);
-      } else if (g.opensOnLabel) {
-        notify(`Thème enregistré. La rédaction s'ouvrira ${g.opensOnLabel}.`);
       } else {
-        notify(`Thème de la semaine du ${shortDate(weekStart)} enregistré.`);
+        notify(g.message || `Thème de la semaine du ${shortDate(weekStart)} enregistré.`);
       }
     } catch (e) {
       notify(e.message);
