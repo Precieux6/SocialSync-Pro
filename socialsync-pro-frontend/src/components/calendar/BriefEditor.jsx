@@ -1,7 +1,9 @@
 // socialsync-pro-frontend/src/components/calendar/BriefEditor.jsx
 // Brief éditorial d'une publication. Lecture par défaut, « Modifier » pour changer.
-// Le brief est stocké sur la ligne partagée de l'espace : tous les membres voient la même version
-// au prochain chargement de la publication.
+// À l'enregistrement, l'utilisateur choisit la nature de la modification :
+//  - « retouche » : le brief change, la légende, le script et les prompts sont conservés ;
+//  - « changement de fond » : la trajectoire du contenu change, légende, script et prompts sont réécrits.
+// Le choix est transmis au serveur sous la forme brief_mode.
 import React, { useEffect, useState } from 'react';
 import { api } from '../../services/api';
 
@@ -15,9 +17,23 @@ const btnPrimary =
 const btnSecondary =
   'px-4 py-2 rounded-xl bg-[#F4EFE6] border border-[#E2D5C3] text-stone-800 text-xs font-bold hover:bg-[#E8DFC9] disabled:opacity-50';
 
+const MODE_OPTIONS = [
+  {
+    id: 'retouche',
+    label: 'Retouche',
+    help: 'Reformulation ou correction. La légende, le script et les prompts sont conservés.',
+  },
+  {
+    id: 'fond',
+    label: 'Changement de fond',
+    help: 'Le sujet ou la trajectoire change. La légende, le script et les prompts sont réécrits à partir du nouveau brief. La validation est retirée.',
+  },
+];
+
 export default function BriefEditor({ post, canEdit, notify, onSaved }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(post.brief || '');
+  const [mode, setMode] = useState('retouche');
   const [busy, setBusy] = useState(false);
   const [info, setInfo] = useState(null);
 
@@ -28,6 +44,7 @@ export default function BriefEditor({ post, canEdit, notify, onSaved }) {
 
   const start = () => {
     setDraft(post.brief || '');
+    setMode('retouche');
     setEditing(true);
     setInfo(null);
   };
@@ -50,11 +67,13 @@ export default function BriefEditor({ post, canEdit, notify, onSaved }) {
 
     setBusy(true);
     try {
-      const r = await api.calendar.updatePost(post.id, { brief: text });
+      const r = await api.calendar.updatePost(post.id, { brief: text, brief_mode: mode });
       const g = r.generation || {};
       let message = "Brief enregistré pour toute l'équipe.";
       if (g.queued) {
-        message = 'Brief enregistré. Les contenus de cette publication seront réécrits à partir de ce brief.';
+        message = mode === 'fond'
+          ? 'Brief enregistré. Légende, script et prompts seront réécrits à partir du nouveau brief.'
+          : 'Brief enregistré. Le contenu existant est conservé.';
       } else if (g.skipped) {
         message = g.skipped;
       } else if (g.message) {
@@ -70,6 +89,8 @@ export default function BriefEditor({ post, canEdit, notify, onSaved }) {
       setBusy(false);
     }
   };
+
+  const selected = MODE_OPTIONS.find((m) => m.id === mode);
 
   return (
     <section className="space-y-2">
@@ -99,6 +120,37 @@ export default function BriefEditor({ post, canEdit, notify, onSaved }) {
             placeholder="Intention du post, angle, points clés à aborder."
             className={inputClass}
           />
+
+          <fieldset className="space-y-2">
+            <legend className="text-[10px] font-bold uppercase tracking-wider text-stone-600 mb-1">
+              Nature de la modification
+            </legend>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {MODE_OPTIONS.map((opt) => (
+                <label
+                  key={opt.id}
+                  className={`flex items-start gap-2 p-3 rounded-xl border cursor-pointer text-xs ${
+                    mode === opt.id
+                      ? 'bg-white border-gold-500'
+                      : 'bg-[#F4EFE6] border-[#E2D5C3] hover:bg-[#E8DFC9]'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name={`brief-mode-${post.id}`}
+                    value={opt.id}
+                    checked={mode === opt.id}
+                    disabled={busy}
+                    onChange={() => setMode(opt.id)}
+                    className="mt-0.5 accent-stone-900"
+                  />
+                  <span className="font-bold text-stone-900">{opt.label}</span>
+                </label>
+              ))}
+            </div>
+            {selected && <p className="text-[11px] text-stone-600">{selected.help}</p>}
+          </fieldset>
+
           <div className="flex items-center justify-between gap-3">
             <span className="text-[10px] text-stone-500">
               {draft.length} / {MAX} · Enregistrer met à jour le brief pour toute l'équipe.
