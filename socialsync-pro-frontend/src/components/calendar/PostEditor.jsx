@@ -287,6 +287,42 @@ const getVideoFilename = (url, postId) => {
   }
 };
 
+// Bloc de contrôle d'un texte rédigé par l'IA : affichage, modification et enregistrement.
+// La légende et le prompt miniature ont chacun leur bloc, pour être lus et corrigés séparément.
+function ReviewBlock({ label, value, onChange, disabled, rows = 5, mono = false, maxLength, counter, onCopy, extra }) {
+  const inputClass =
+    'w-full bg-[#F4EFE6] border border-[#E2D5C3] rounded-xl p-3 text-xs text-stone-900 focus:outline-none focus:border-gold-500 leading-relaxed disabled:opacity-60';
+  return (
+    <section className="space-y-2 p-4 bg-white rounded-2xl border border-[#E2D5C3]">
+      <div className="flex items-center justify-between gap-2">
+        <label className="block text-xs font-bold uppercase tracking-wider text-stone-700">{label}</label>
+        <div className="flex gap-2">
+          {extra}
+          {onCopy && (
+            <button
+              type="button"
+              onClick={onCopy}
+              disabled={!value}
+              className="bg-[#F4EFE6] border border-[#E2D5C3] text-stone-800 text-xs font-bold px-3 py-1.5 rounded-xl hover:bg-[#E8DFC9] disabled:opacity-50"
+            >
+              Copier
+            </button>
+          )}
+        </div>
+      </div>
+      <textarea
+        rows={rows}
+        value={value}
+        disabled={disabled}
+        maxLength={maxLength}
+        onChange={(e) => onChange(e.target.value)}
+        className={`${inputClass} ${mono ? 'font-mono' : ''}`}
+      />
+      {counter && <span className="text-[10px] text-stone-500">{counter}</span>}
+    </section>
+  );
+}
+
 export default function PostEditor({
   post,
   themeTitle,
@@ -342,6 +378,8 @@ export default function PostEditor({
   const needsReview = Boolean(post.ai_generated_at && !post.reviewed_at);
   // La légende part du script s'il existe, sinon du brief : l'un des deux suffit
   const hasScript = Boolean(form.script.trim() || form.brief.trim());
+  // Prompt miniature : affiché pour toute vidéo, y compris les shorts issus d'une extraction
+  const showThumbnailPrompt = isVideo;
 
   // Arrêt du suivi si l'éditeur se ferme ou si la publication change
   useEffect(() => () => {
@@ -1395,29 +1433,20 @@ export default function PostEditor({
         </section>
       )}
 
-      {/* Légende : rédigée à partir du script (ou du brief), avec progression et journal */}
-      <section className="space-y-2">
-        <div className="flex items-center justify-between">
-          <label className="block text-xs font-bold uppercase tracking-wider text-stone-600">Légende à publier</label>
-          <button
-            onClick={() => onCopyText(form.caption, 'Légende')}
-            disabled={!form.caption}
-            type="button"
-            className="bg-[#F4EFE6] border border-[#E2D5C3] text-stone-800 text-xs font-bold px-3 py-1.5 rounded-xl hover:bg-[#E8DFC9] disabled:opacity-50"
-          >
-            Copier
-          </button>
-        </div>
-        <textarea
-          rows={5}
-          value={form.caption}
-          disabled={readOnly}
-          maxLength={2200}
-          onChange={(e) => set('caption', e.target.value)}
-          className={inputClass}
-        />
-        <span className="text-[10px] text-stone-500">{form.caption.length} / 2200 caractères</span>
-        {!readOnly && (
+      {/* Légende : bloc de contrôle propre, rédigée à partir du script (ou du brief), avec progression et journal */}
+      <ReviewBlock
+        label="Légende à publier"
+        value={form.caption}
+        onChange={(v) => set('caption', v)}
+        disabled={readOnly}
+        rows={5}
+        maxLength={2200}
+        counter={`${form.caption.length} / 2200 caractères`}
+        onCopy={() => onCopyText(form.caption, 'Légende')}
+        extra={null}
+      />
+      {!readOnly && (
+        <div className="-mt-4 px-1">
           <ContentProgressPanel
             postId={post.id}
             hasScript={hasScript}
@@ -1425,16 +1454,21 @@ export default function PostEditor({
             onDone={(caption) => set('caption', caption)}
             notify={notify}
           />
-        )}
-      </section>
+        </div>
+      )}
 
-      {/* Prompt image / miniature */}
-      <section className="space-y-2">
-        <div className="flex items-center justify-between">
-          <label className="block text-xs font-bold uppercase tracking-wider text-stone-600">
-            {isVideo ? 'Prompt miniature' : 'Prompt image'}
-          </label>
-          <div className="flex gap-2">
+      {/* Prompt image : affiché pour les contenus image */}
+      {!isVideo && (
+        <ReviewBlock
+          label="Prompt image"
+          value={form.image_prompt}
+          onChange={(v) => set('image_prompt', v)}
+          disabled={readOnly}
+          rows={3}
+          mono
+          maxLength={4000}
+          onCopy={() => onCopyText(form.image_prompt, 'Prompt')}
+          extra={(
             <button
               onClick={onGeneratePrompt}
               disabled={busy || readOnly}
@@ -1443,25 +1477,33 @@ export default function PostEditor({
             >
               Suggérer 💡
             </button>
+          )}
+        />
+      )}
+
+      {/* Prompt miniature : bloc de contrôle séparé, y compris pour les shorts issus d'une extraction */}
+      {showThumbnailPrompt && (
+        <ReviewBlock
+          label="Prompt miniature"
+          value={form.thumbnail_prompt}
+          onChange={(v) => set('thumbnail_prompt', v)}
+          disabled={readOnly}
+          rows={3}
+          mono
+          maxLength={4000}
+          onCopy={() => onCopyText(form.thumbnail_prompt, 'Prompt miniature')}
+          extra={(
             <button
-              onClick={() => onCopyText(isVideo ? form.thumbnail_prompt : form.image_prompt, 'Prompt')}
-              disabled={!(isVideo ? form.thumbnail_prompt : form.image_prompt)}
+              onClick={onGeneratePrompt}
+              disabled={busy || readOnly}
               type="button"
               className="bg-[#F4EFE6] border border-[#E2D5C3] text-stone-800 text-xs font-bold px-3 py-1.5 rounded-xl hover:bg-[#E8DFC9] disabled:opacity-50"
             >
-              Copier
+              Suggérer 💡
             </button>
-          </div>
-        </div>
-        <textarea
-          rows={3}
-          value={isVideo ? form.thumbnail_prompt : form.image_prompt}
-          disabled={readOnly}
-          maxLength={4000}
-          onChange={(e) => set(isVideo ? 'thumbnail_prompt' : 'image_prompt', e.target.value)}
-          className={`${inputClass} font-mono`}
+          )}
         />
-      </section>
+      )}
 
       {/* Tags */}
       <section className="space-y-2">
