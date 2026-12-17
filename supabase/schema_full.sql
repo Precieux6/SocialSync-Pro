@@ -1,3 +1,9 @@
-npx supabase login
-npx supabase link --project-ref <ton-project-ref>
-npx supabase db dump --schema public -f supabase/schema_full.sql
+-- supabase/schema_full.sql
+-- Ce fichier doit contenir le dump complet du schéma public, généré depuis la base réelle.
+-- Il est volontairement vide de SQL tant qu'il n'a pas été généré : ne le considérez pas comme un schéma.
+-- supabase/schema.sql ne couvre que la sécurité (fonctions, RLS, politiques, buckets).
+--
+-- Génération, depuis la racine du dépôt :
+--   npx supabase login
+--   npx supabase link --project-ref <ton-project-ref>
+--   npx supabase db dump --schema public -f supabase/schema_full.sql
