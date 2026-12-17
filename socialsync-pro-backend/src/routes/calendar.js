@@ -67,7 +67,6 @@ const AI_KEYS = ['caption', 'image_prompt', 'thumbnail_prompt', 'first_comment',
 const HUMAN_KEYS = [...AI_KEYS, 'media_urls', 'video_url'];
 
 // Légende saisie à la main : vrai si elle est coupée en fin de texte.
-// Les hashtags de fin sont exclus du contrôle. Une légende vide n'est pas jugée ici.
 const captionIncomplete = (caption) => {
   const text = String(caption ?? '').trim();
   if (!text) return false;
@@ -191,9 +190,9 @@ async function dispatchPublishNow(postId) {
   }
 }
 
-// Lance tout de suite le traitement des semaines en file, sans attendre le cron.
-// Ne lève jamais : un échec ici n'annule pas la demande, le cron de 10 minutes la reprendra.
-async function dispatchWeekJobs() {
+// Lance tout de suite un job planifié (week-jobs, strategy-job) sans attendre le cron.
+// Ne lève jamais : un échec n'annule pas la demande, le cron reprendra.
+async function dispatchJob(job) {
   const repo = process.env.GITHUB_REPO;
   const token = process.env.GITHUB_DISPATCH_TOKEN;
   if (!repo || !token) return { dispatched: false, reason: 'GitHub non configuré' };
@@ -208,7 +207,7 @@ async function dispatchWeekJobs() {
         'Content-Type': 'application/json',
         'User-Agent': 'socialsync-pro',
       },
-      body: JSON.stringify({ ref: PUBLISH_REF, inputs: { job: 'week-jobs' } }),
+      body: JSON.stringify({ ref: PUBLISH_REF, inputs: { job } }),
       signal: AbortSignal.timeout(15_000),
     });
     if (!res.ok) return { dispatched: false, reason: `GitHub a répondu HTTP ${res.status}` };
@@ -218,8 +217,22 @@ async function dispatchWeekJobs() {
   }
 }
 
-// Ouvre la demande de rédaction d'une semaine. Crée la ligne de semaine si elle n'existe pas
-// (une semaine sans thème n'a pas de ligne dans weeks_themes). Réinitialise le suivi précédent.
+const dispatchWeekJobs = () => dispatchJob('week-jobs');
+
+// Vrai si les thématiques du jour de cette semaine sont en cours de proposition.
+// Tant que c'est vrai, la rédaction ne démarre pas : elle utiliserait des sujets incomplets.
+async function strategyPending(db, ownerId, weekStart) {
+  const { data, error } = await db
+    .from('weeks_themes')
+    .select('strategy_requested_at, strategy_done_at')
+    .eq('owner_id', ownerId)
+    .eq('week_start', weekStart)
+    .maybeSingle();
+  if (error) throw new Error(`lecture des thématiques : ${error.message}`);
+  return Boolean(data?.strategy_requested_at) && !data?.strategy_done_at;
+}
+
+// Ouvre la demande de rédaction d'une semaine. Crée la ligne de semaine si elle n'existe pas.
 async function openWeekRequest(db, ownerId, weekStart, userId = ownerId) {
   const now = new Date().toISOString();
   const { data: existing, error: eErr } = await db
@@ -256,9 +269,13 @@ async function openWeekRequest(db, ownerId, weekStart, userId = ownerId) {
   return now;
 }
 
-// Demande la rédaction d'une semaine dont la fenêtre est ouverte, puis la lance immédiatement.
+// Demande la rédaction d'une semaine dont la fenêtre est ouverte, puis la lance.
+// Refusée tant que les thématiques du jour sont en cours de proposition.
 async function requestWeekRegeneration(db, ownerId, weekStart, userId = ownerId) {
   if (!isGenerationOpen(weekStart)) return { dispatched: false, reason: 'fenêtre non ouverte' };
+  if (await strategyPending(db, ownerId, weekStart)) {
+    return { dispatched: false, reason: 'thématiques en cours de proposition' };
+  }
   await openWeekRequest(db, ownerId, weekStart, userId);
   return dispatchWeekJobs();
 }
@@ -301,9 +318,11 @@ router.get('/themes', async (req, res) => {
 });
 
 // PUT /api/calendar/themes/:weekStart
-// Ordre : 1) enregistrer le thème, 2) supprimer les thématiques proposées par l'agent pour la semaine,
-// 3) remettre à neuf les contenus dont le sujet a changé, 4) lancer la rédaction si la fenêtre est ouverte.
-// Hors fenêtre, le thème est seulement enregistré : la rédaction s'ouvrira automatiquement plus tard.
+// Le thème de la semaine :
+//  1. est enregistré ;
+//  2. arrête toute rédaction en cours de la semaine et efface les thématiques proposées par l'agent ;
+//  3. demande les thématiques du jour de cette seule semaine (strategy-job). La rédaction n'est PAS lancée ici :
+//     elle démarre quand l'agent a fini, et seulement dans la fenêtre d'ouverture de la semaine.
 router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
   const weekStart = String(req.params.weekStart || '');
   const title = String(req.body?.title || '').trim().slice(0, 200);
@@ -325,30 +344,31 @@ router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
 
     const titleChanged = String(prev?.title ?? '').trim() !== title;
     if (prev && !titleChanged) {
-      return res.json({
-        success: true,
-        generation: { queued: false, reset: 0, started: weekStarted(weekStart), weekStart },
-      });
+      return res.json({ success: true, generation: { queued: false, changed: false, weekStart } });
     }
 
     const from = activeFrom(weekStart);
     const to = endOfWeek(weekStart);
     const weekOpen = from <= to;
-    // La rédaction n'est lancée que si la fenêtre de la semaine est ouverte
-    const genOpen = weekOpen && isGenerationOpen(weekStart);
-
-    const row = {
-      owner_id: req.ownerId,
-      user_id: req.user.id,
-      week_start: weekStart,
-      week: isoWeekNumber(weekStart),
-      title,
-      ai_generated: false,
-    };
+    const now = new Date().toISOString();
 
     const { data, error } = await req.db
       .from('weeks_themes')
-      .upsert([row], { onConflict: 'owner_id,week_start' })
+      .upsert([{
+        owner_id: req.ownerId,
+        user_id: req.user.id,
+        week_start: weekStart,
+        week: isoWeekNumber(weekStart),
+        title,
+        ai_generated: false,
+        // Demande de thématiques pour cette semaine seulement, si elle n'est pas écoulée
+        strategy_requested_at: weekOpen ? now : null,
+        strategy_done_at: null,
+        // Toute rédaction en cours ou prévue est annulée : elle reprendra après les thématiques
+        gen_requested_at: null,
+        gen_done_at: null,
+        gen_cancel_requested_at: now,
+      }], { onConflict: 'owner_id,week_start' })
       .select()
       .single();
     if (error) return res.status(500).json({ success: false, error: error.message });
@@ -356,24 +376,27 @@ router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
     let reset = { reset: 0, skippedValidated: 0 };
     let clearedDailyThemes = 0;
     if (weekOpen) {
-      // Les contenus rédigés pour l'ancien sujet sont remis à neuf, même hors fenêtre
       clearedDailyThemes = await clearAgentDailyThemes(req.db, req.ownerId, from, to);
       reset = await resetGeneratedPostsDetailed(req.db, req.ownerId, { from, to, includeValidated });
     }
 
-    // Ouverture de la demande et lancement, uniquement si la fenêtre est ouverte
-    let dispatch = { dispatched: false };
-    if (genOpen) {
-      await openWeekRequest(req.db, req.ownerId, weekStart, req.user.id);
-      dispatch = await dispatchWeekJobs();
-    }
+    let dispatch = { dispatched: false, reason: 'semaine écoulée' };
+    if (weekOpen) dispatch = await dispatchJob('strategy-job');
+
+    const message = weekOpen
+      ? 'Thème enregistré. Les thématiques du jour sont en cours de proposition. La rédaction démarrera une fois celles-ci proposées, dans la fenêtre d’ouverture de la semaine.'
+      : 'Thème enregistré. Cette semaine est écoulée : aucune thématique n’a été proposée.';
 
     res.json({
       success: true,
       updatedWeek: data,
       generation: {
-        queued: genOpen,
-        dispatched: dispatch.dispatched,
+        queued: false,
+        strategy: {
+          requested: weekOpen,
+          dispatched: dispatch.dispatched,
+          reason: dispatch.reason ?? null,
+        },
         reset: reset.reset,
         skippedValidated: reset.skippedValidated,
         clearedDailyThemes,
@@ -383,6 +406,7 @@ router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
         opensOnLabel: opensOnLabel(weekStart),
         started: weekStarted(weekStart),
         weekStart,
+        message,
       },
     });
   } catch (err) {
@@ -391,7 +415,7 @@ router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
 });
 
 // POST /api/calendar/themes/:weekStart/request : ouvre la demande de rédaction (bouton « Rédiger »).
-// Même logique que la fin de PUT /themes/:weekStart : une semaine sans thème a désormais un suivi.
+// Refusée tant que les thématiques du jour de la semaine ne sont pas proposées.
 router.post('/themes/:weekStart/request', THEME_EDITORS, async (req, res) => {
   const weekStart = String(req.params.weekStart || '');
   if (!isWeekStart(weekStart)) {
@@ -409,6 +433,14 @@ router.post('/themes/:weekStart/request', THEME_EDITORS, async (req, res) => {
   }
 
   try {
+    if (await strategyPending(req.db, req.ownerId, weekStart)) {
+      return res.status(409).json({
+        success: false,
+        code: 'STRATEGY_PENDING',
+        error: 'Les thématiques du jour de cette semaine sont en cours de proposition. La rédaction démarrera ensuite.',
+      });
+    }
+
     const row = await loadWeekRow(req.db, req.ownerId, weekStart);
     const stored = row?.gen_progress || {};
     const running = Boolean(row?.gen_requested_at)
@@ -416,7 +448,6 @@ router.post('/themes/:weekStart/request', THEME_EDITORS, async (req, res) => {
       && ['en_cours', 'en_attente'].includes(stored.status);
 
     if (running) {
-      // Une rédaction tourne déjà : son suivi n'est pas réinitialisé
       const dispatch = await dispatchWeekJobs();
       return res.json({ success: true, weekStart, alreadyRunning: true, dispatched: dispatch.dispatched });
     }
@@ -429,7 +460,7 @@ router.post('/themes/:weekStart/request', THEME_EDITORS, async (req, res) => {
   }
 });
 
-// Progression de la rédaction d'une semaine (barre, pourcentage, boutons, journal, ouverture)
+// Progression de la rédaction d'une semaine
 router.get('/themes/:weekStart/progress', async (req, res) => {
   const weekStart = String(req.params.weekStart || '');
   if (!isWeekStart(weekStart)) {
@@ -542,12 +573,20 @@ router.post('/themes/:weekStart/resume', THEME_EDITORS, async (req, res) => {
   }
 
   try {
+    if (await strategyPending(req.db, req.ownerId, weekStart)) {
+      return res.status(409).json({
+        success: false,
+        code: 'STRATEGY_PENDING',
+        error: 'Les thématiques du jour de cette semaine sont en cours de proposition. La reprise se fera ensuite.',
+      });
+    }
+
     const row = await loadWeekRow(req.db, req.ownerId, weekStart);
     if (!row) return res.status(404).json({ success: false, error: 'Semaine introuvable.' });
 
     const stored = row.gen_progress || {};
     if (stored.status !== 'arrete' && stored.status !== 'arret_auto') {
-      return res.status(409).json({ success: false, error: 'Rien à reprendre : la rédaction n\'est pas suspendue.' });
+      return res.status(409).json({ success: false, error: "Rien à reprendre : la rédaction n'est pas suspendue." });
     }
 
     const now = new Date().toISOString();
@@ -625,7 +664,7 @@ router.get('/daily-themes/:date', async (req, res) => {
 });
 
 // PUT /api/calendar/daily-themes/:date
-// Thématique enregistrée, remise à neuf du seul jour concerné, puis rédaction lancée si la fenêtre est ouverte.
+// Thématique saisie à la main : enregistrée, remise à neuf du seul jour concerné, puis rédaction relancée si possible.
 router.put('/daily-themes/:date', THEME_EDITORS, async (req, res) => {
   const date = String(req.params.date || '');
   if (!isValidIsoDate(date)) return res.status(400).json({ success: false, error: 'Date invalide.' });
@@ -725,8 +764,6 @@ router.get('/posts', async (req, res) => {
   if (range.error) return res.status(400).json({ success: false, error: range.error });
 
   try {
-    // Seuls les rôles qui peuvent écrire déclenchent la création des créneaux manquants.
-    // Les jours écoulés ne sont jamais réconciliés.
     if (CONTENT_EDITORS.includes(req.userRole)) {
       await ensureRange(req.db, req.ownerId, activeFrom(range.from), range.to);
     }
@@ -747,7 +784,6 @@ router.get('/posts', async (req, res) => {
       loadSubjectResolver(req.db, req.ownerId, range.from, range.to),
     ]);
 
-    // subject_stale : le contenu a été rédigé pour un autre sujet et doit être réécrit
     const posts = (data || []).map((p) => ({
       ...p,
       subject_stale: isStale(p, subjectOf(p.post_date)),
@@ -785,7 +821,6 @@ router.post('/posts', async (req, res) => {
 
     if (req.body?.brief !== undefined) {
       insertRow.brief = String(req.body.brief || '').trim().slice(0, 5000);
-      // Brief saisi à la main : jamais réécrit par l'IA
       if (insertRow.brief) insertRow.brief_manual_at = new Date().toISOString();
     }
     if (req.body?.caption !== undefined) {
@@ -886,7 +921,6 @@ router.put('/posts/:id', async (req, res) => {
       return res.status(404).json({ success: false, error: 'Publication introuvable ou déjà publiée.' });
     }
 
-    // Une publication programmée ne se modifie pas : le réseau risque de publier l'ancien contenu
     const contentTouched = HUMAN_KEYS.some((k) => k in patch && !sameContent(patch[k], current[k]));
     if (current.status === 'programme' && contentTouched) {
       return res.status(409).json({
@@ -898,7 +932,6 @@ router.put('/posts/:id', async (req, res) => {
     const now = new Date().toISOString();
     const briefChanged = 'brief' in patch && patch.brief !== String(current.brief || '').trim();
 
-    // Brief modifié à la main : il est conservé et n'est plus réécrit par l'IA
     if (briefChanged && patch.brief) patch.brief_manual_at = now;
 
     let generation = null;
@@ -940,7 +973,10 @@ router.put('/posts/:id', async (req, res) => {
       post = (await loadPost(req, req.params.id)) || data;
       if (isGenerationOpen(generation.weekStart)) {
         const dispatch = await requestWeekRegeneration(req.db, req.ownerId, generation.weekStart, req.user.id);
-        generation = { ...generation, queued: true, dispatched: dispatch.dispatched };
+        generation = { ...generation, queued: dispatch.dispatched !== false, dispatched: dispatch.dispatched };
+        if (dispatch.reason === 'thématiques en cours de proposition') {
+          generation.message = 'Brief enregistré. La rédaction reprendra quand les thématiques du jour seront proposées.';
+        }
       } else {
         generation = {
           ...generation,
@@ -951,7 +987,6 @@ router.put('/posts/:id', async (req, res) => {
       }
     }
 
-    // Découpe automatique en shorts : dès qu'une vidéo R2 est liée à une « Vidéo long format ».
     let shorts = null;
     const videoLinked = 'video_url' in patch
       && Boolean(patch.video_url)
@@ -1156,7 +1191,7 @@ router.post('/posts/:id/publish-now', async (req, res) => {
   }
 });
 
-// Statut d'une publication, pour que l'interface suive le résultat réel après « Publier maintenant »
+// Statut d'une publication, pour suivre le résultat réel après « Publier maintenant »
 router.get('/posts/:id/status', async (req, res) => {
   if (!UUID_RE.test(req.params.id)) return res.status(400).json({ success: false, error: 'Identifiant invalide.' });
 
