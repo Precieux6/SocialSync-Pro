@@ -6,6 +6,10 @@
 // La légende finale suit la même forme que la publication principale : corps, call-to-action, hashtags.
 // Aucun lien, aucun ancien call-to-action : le seul call-to-action repris est celui de la section
 // Call-to-action de l'espace, choisi par le modèle parmi la liste active.
+//
+// Taille des lots : chaque appel traite au plus BATCH_MAX publications, et moins si le temps restant
+// ne suffit pas (environ BATCH_SECONDS_PER_ITEM secondes par publication). Un lot qui échoue par délai
+// est réduit de moitié ; une publication seule qui échoue encore est mise de côté avec son motif.
 import Anthropic from '@anthropic-ai/sdk';
 import { activeFrom, endOfWeek } from './calendarBlocks.js';
 import {
@@ -18,10 +22,13 @@ import { track } from './weekProgress.js';
 import { bodyOf, composeCaption } from './captionParts.js';
 
 const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
-const BATCH_MAX = 8;
+const BATCH_MAX = 3;
+// Temps estimé par publication dans un appel (en ms). Sert à dimensionner le lot selon le budget.
+const BATCH_MS_PER_ITEM = 12_000;
+const BATCH_OVERHEAD_MS = 8_000;
 const MAX_ATTEMPTS = 2;
 const MIN_CALL_MS = 40_000;
-const MIN_REQUEST_MS = 30_000;
+const MIN_REQUEST_MS = 20_000;
 const CTA_MAX_COUNT = 20;
 const CTA_MAX_TEXT = 1_000;
 const SOURCE_SCRIPT_MAX = 6_000;
@@ -30,6 +37,7 @@ const PROMPT_MAX = 2_000;
 const SLIDE_MAX = 300;
 const SLIDES_MAX = 8;
 const GEN_ERROR_MAX = 500;
+const MAX_TOKENS = 6_000;
 // Liens : jamais repris dans une déclinaison
 const LINK_RE = /https?:\/\/\S+|www\.\S+/gi;
 
@@ -75,6 +83,15 @@ function parseJson(text) {
   } catch (err) {
     throw new Error(`JSON invalide : ${err.message}`);
   }
+}
+
+// Délai d'un appel : le temps restant, avec un plancher pour ne pas le réduire à néant.
+const callTimeout = (deadline) => Math.max(MIN_REQUEST_MS, deadline - Date.now());
+
+// Taille de lot compatible avec le temps restant : jamais plus que BATCH_MAX, jamais moins de 1.
+function batchSizeFor(remainingMs, maxItems = BATCH_MAX) {
+  const fit = Math.floor((remainingMs - BATCH_OVERHEAD_MS) / BATCH_MS_PER_ITEM);
+  return Math.max(1, Math.min(maxItems, fit));
 }
 
 function pickCta(ctas, ctaId) {
@@ -214,8 +231,9 @@ async function markFailed(db, ownerId, ids, message) {
 }
 
 // Un appel à Claude pour un lot de déclinaisons. Une réponse incomplète déclenche une nouvelle tentative.
+// Le délai de chaque tentative est borné par l'échéance de l'étape.
 async function callVariants({ apiKey, reference, items, ctas, deadline, usage }) {
-  const anthropic = new Anthropic({ apiKey, maxRetries: 1 });
+  const anthropic = new Anthropic({ apiKey, maxRetries: 0 });
   const system = [{ type: 'text', text: VARIANT_SYSTEM }];
   if (reference) {
     system.push({
@@ -230,12 +248,21 @@ async function callVariants({ apiKey, reference, items, ctas, deadline, usage })
 
   let lastError = new Error('Aucune réponse de Claude.');
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    const response = await anthropic.messages.create({
-      model: CLAUDE_MODEL,
-      max_tokens: 12_000,
-      system,
-      messages: [{ role: 'user', content: userContent }],
-    }, { timeout: Math.max(MIN_REQUEST_MS, deadline - Date.now()) });
+    if (deadline - Date.now() < MIN_REQUEST_MS) break;
+
+    let response;
+    try {
+      response = await anthropic.messages.create({
+        model: CLAUDE_MODEL,
+        max_tokens: MAX_TOKENS,
+        system,
+        messages: [{ role: 'user', content: userContent }],
+      }, { timeout: callTimeout(deadline) });
+    } catch (err) {
+      lastError = err;
+      // Un délai dépassé ne se réessaie pas dans la même enveloppe de temps : on rend la main
+      break;
+    }
     track(usage, response);
 
     if (response.stop_reason !== 'end_turn') {
@@ -254,10 +281,65 @@ async function callVariants({ apiKey, reference, items, ctas, deadline, usage })
   throw lastError;
 }
 
+// Écrit une déclinaison réussie. Retourne { ok, written, error }.
+async function saveVariant({ db, ownerId, m, post, ctas, subjectOf, perPost, now }) {
+  const composed = composeCaption({
+    body: String(post.caption || '').replace(LINK_RE, '').trim(),
+    cta: pickCta(ctas, post.cta_id),
+    hashtags: post.hashtags,
+    max: NETWORK_CAPTION_MAX[m.platform],
+  });
+  if (composed.error) return { ok: false, error: composed.error };
+
+  const subject = subjectOf(m.post_date);
+  const update = {
+    brief: clip(post.brief, 2000) || m.brief || '',
+    caption: composed.caption,
+    first_comment: clip(String(post.first_comment || '').replace(LINK_RE, ''), 2200),
+    // Les hashtags sont déjà dans la légende : le champ tags reste vide pour éviter un doublon à la publication
+    tags: [],
+    image_prompt: clip(post.image_prompt, PROMPT_MAX),
+    thumbnail_prompt: clip(post.thumbnail_prompt, PROMPT_MAX),
+    slides: (Array.isArray(post.slides) ? post.slides : [])
+      .map((s) => clip(String(s).replace(LINK_RE, ''), SLIDE_MAX)).filter(Boolean).slice(0, SLIDES_MAX),
+    ai_generated_at: now,
+    ai_subject: subject,
+    reviewed_at: null,
+    updated_at: now,
+    gen_error: null,
+    gen_error_at: null,
+    gen_duration_ms: perPost,
+  };
+  if (!SCRIPT_FORMATS.includes(m.format)) {
+    update.script = VIDEO_FORMATS.includes(m.format)
+      ? clip(String(post.script || '').replace(LINK_RE, ''), SCRIPT_MAX)
+      : '';
+  }
+
+  const { error } = await db
+    .from('editorial_posts')
+    .update(update)
+    .eq('id', m.id)
+    .eq('owner_id', ownerId)
+    .neq('status', 'publie');
+  if (error) return { ok: false, error: `enregistrement impossible : ${error.message}` };
+
+  return {
+    ok: true,
+    written: {
+      id: m.id,
+      date: m.post_date,
+      format: `${m.format} · ${m.platform}`,
+      subject,
+      field: 'caption',
+      text: composed.caption,
+    },
+  };
+}
+
 // Une étape de déclinaison pour la semaine commençant le lundi weekStart.
 // Seuls les jours non écoulés sont traités.
-// Retourne { requested, generated, failed, current, durationMs, written } ;
-// written sert au contrôle automatique dans le suivi de la semaine.
+// Retourne { requested, generated, failed, current, durationMs, written }.
 export async function runVariantStep({ db, ownerId, apiKey, reference, weekStart, budgetMs, usage }) {
   const startedAt = Date.now();
   const from = activeFrom(weekStart);
@@ -276,7 +358,9 @@ export async function runVariantStep({ db, ownerId, apiKey, reference, weekStart
   const deadline = startedAt + budgetMs;
   const ctas = await loadCallToActions(db, ownerId);
 
-  const batch = pending.slice(0, BATCH_MAX);
+  // Taille du lot selon le temps restant ; une publication seule est toujours possible
+  const size = batchSizeFor(deadline - Date.now());
+  const batch = pending.slice(0, size);
   const items = batch.map((m) => {
     const src = sources.get(m.source_post_id);
     return {
@@ -304,7 +388,10 @@ export async function runVariantStep({ db, ownerId, apiKey, reference, weekStart
   try {
     posts = await callVariants({ apiKey, reference, items, ctas, deadline, usage });
   } catch (err) {
-    await markFailed(db, ownerId, batch.map((m) => m.id), err.message);
+    // Lot trop lourd : on le réduit à la passe suivante. Une publication seule échouée est mise de côté.
+    if (batch.length === 1) {
+      await markFailed(db, ownerId, batch.map((m) => m.id), err.message);
+    }
     throw err;
   }
 
@@ -322,60 +409,12 @@ export async function runVariantStep({ db, ownerId, apiKey, reference, weekStart
       continue;
     }
 
-    const composed = composeCaption({
-      body: String(post.caption || '').replace(LINK_RE, '').trim(),
-      cta: pickCta(ctas, post.cta_id),
-      hashtags: post.hashtags,
-      max: NETWORK_CAPTION_MAX[m.platform],
-    });
-    if (composed.error) {
-      failedIds.push([m.id, composed.error]);
+    const result = await saveVariant({ db, ownerId, m, post, ctas, subjectOf, perPost, now });
+    if (!result.ok) {
+      failedIds.push([m.id, result.error]);
       continue;
     }
-
-    const subject = subjectOf(m.post_date);
-    const update = {
-      brief: clip(post.brief, 2000) || m.brief || '',
-      caption: composed.caption,
-      first_comment: clip(String(post.first_comment || '').replace(LINK_RE, ''), 2200),
-      // Les hashtags sont déjà dans la légende : le champ tags reste vide pour éviter un doublon à la publication
-      tags: [],
-      image_prompt: clip(post.image_prompt, PROMPT_MAX),
-      thumbnail_prompt: clip(post.thumbnail_prompt, PROMPT_MAX),
-      slides: (Array.isArray(post.slides) ? post.slides : [])
-        .map((s) => clip(String(s).replace(LINK_RE, ''), SLIDE_MAX)).filter(Boolean).slice(0, SLIDES_MAX),
-      ai_generated_at: now,
-      ai_subject: subject,
-      reviewed_at: null,
-      updated_at: now,
-      gen_error: null,
-      gen_error_at: null,
-      gen_duration_ms: perPost,
-    };
-    if (!SCRIPT_FORMATS.includes(m.format)) {
-      update.script = VIDEO_FORMATS.includes(m.format)
-        ? clip(String(post.script || '').replace(LINK_RE, ''), SCRIPT_MAX)
-        : '';
-    }
-
-    const { error } = await db
-      .from('editorial_posts')
-      .update(update)
-      .eq('id', m.id)
-      .eq('owner_id', ownerId)
-      .neq('status', 'publie');
-    if (error) {
-      failedIds.push([m.id, `enregistrement impossible : ${error.message}`]);
-      continue;
-    }
-    written.push({
-      id: m.id,
-      date: m.post_date,
-      format: `${m.format} · ${m.platform}`,
-      subject,
-      field: 'caption',
-      text: composed.caption,
-    });
+    written.push(result.written);
     generated += 1;
   }
 
