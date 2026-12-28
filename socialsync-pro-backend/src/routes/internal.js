@@ -37,11 +37,17 @@ const BATCH_SIZE = 5;
 const MAX_ATTEMPTS = 3;
 const CONTENT_BUDGET_MS = 50_000;
 const SCRIPTS_BUDGET_MS = 50_000;
-// Plan Hobby : 60 s maximum par fonction. Budget total de week-jobs, marge comprise.
-const WEEK_BUDGET_MS = 40_000;
-// Une étape ne démarre que si elle dispose d'au moins ce temps.
+
+// Budget de week-jobs. La fonction Vercel est limitée à 60 s (vercel.json) : on garde une marge
+// de 5 s pour la réponse HTTP. Le client GitHub attend 150 s (socialsync-jobs.yml) ; la boucle
+// de week-jobs ne lance jamais une étape qui dépasserait ce budget.
+const WEEK_FUNCTION_LIMIT_MS = 60_000;
+const WEEK_RESPONSE_MARGIN_MS = 5_000;
+const WEEK_BUDGET_MS = WEEK_FUNCTION_LIMIT_MS - WEEK_RESPONSE_MARGIN_MS; // 55 s
+// Une étape ne démarre que si elle dispose d'au moins ce temps (doit rester ≥ MIN_STEP_START_MS de contentPlanner).
 const WEEK_MIN_STEP_MS = 25_000;
 const WEEK_SAFETY_MARGIN_MS = 3_000;
+
 const STRATEGY_BUDGET_MS = 45_000;
 const STATS_BUDGET_MS = 45_000;
 const COMMENTS_BUDGET_MS = 45_000;
@@ -655,6 +661,7 @@ async function openDueWeeks(admin) {
 
 // GET|POST /api/internal/week-jobs : poursuit la rédaction des demandes ouvertes (gen_requested_at).
 // Budget strict : aucune étape ne démarre si le temps restant ne la couvre pas.
+// Une semaine dont la progression n'avance plus (étape mise de côté, hors fenêtre) est passée à la suivante.
 async function weekJobs(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
 
@@ -717,6 +724,10 @@ async function weekJobs(req, res) {
             done = true;
             if (r.halted) summary.halted += 1;
           } else if (r.skipped) {
+            // Budget ou hors fenêtre : cette semaine reprendra au passage suivant
+            break;
+          } else if (!r.generated && !r.failed && !r.requested) {
+            // Aucune progression ni erreur signalée : on laisse la main à la semaine suivante
             break;
           }
         }
