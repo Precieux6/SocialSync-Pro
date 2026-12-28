@@ -7,9 +7,9 @@
 // Aucun lien, aucun ancien call-to-action : le seul call-to-action repris est celui de la section
 // Call-to-action de l'espace, choisi par le modèle parmi la liste active.
 //
-// Taille des lots : chaque appel traite au plus BATCH_MAX publications, et moins si le temps restant
-// ne suffit pas (environ BATCH_SECONDS_PER_ITEM secondes par publication). Un lot qui échoue par délai
-// est réduit de moitié ; une publication seule qui échoue encore est mise de côté avec son motif.
+// Un appel = une seule déclinaison. Une publication dure environ 10 à 20 s côté Claude ; un lot de plusieurs
+// publications dépassait le budget de l'étape. Un délai dépassé n'est pas réessayé dans la même enveloppe :
+// la publication reste à faire et sera reprise au passage suivant, avec son motif dans gen_error.
 import Anthropic from '@anthropic-ai/sdk';
 import { activeFrom, endOfWeek } from './calendarBlocks.js';
 import {
@@ -22,13 +22,13 @@ import { track } from './weekProgress.js';
 import { bodyOf, composeCaption } from './captionParts.js';
 
 const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
-const BATCH_MAX = 3;
-// Temps estimé par publication dans un appel (en ms). Sert à dimensionner le lot selon le budget.
-const BATCH_MS_PER_ITEM = 12_000;
-const BATCH_OVERHEAD_MS = 8_000;
+// Une publication par appel : c'est le seul dimensionnement qui tient dans un budget d'étape de 30 s.
+const BATCH_MAX = 1;
 const MAX_ATTEMPTS = 2;
-const MIN_CALL_MS = 40_000;
-const MIN_REQUEST_MS = 20_000;
+// En dessous de ce temps, aucun appel n'est lancé.
+const MIN_CALL_MS = 25_000;
+// Plafond de délai d'un appel : jamais au-delà, pour que l'étape rende la main à temps.
+const MAX_CALL_MS = 40_000;
 const CTA_MAX_COUNT = 20;
 const CTA_MAX_TEXT = 1_000;
 const SOURCE_SCRIPT_MAX = 6_000;
@@ -37,7 +37,8 @@ const PROMPT_MAX = 2_000;
 const SLIDE_MAX = 300;
 const SLIDES_MAX = 8;
 const GEN_ERROR_MAX = 500;
-const MAX_TOKENS = 6_000;
+// Une publication seule tient en 3 000 jetons de sortie (JSON d'une légende, des hashtags et des prompts).
+const MAX_TOKENS = 3_000;
 // Liens : jamais repris dans une déclinaison
 const LINK_RE = /https?:\/\/\S+|www\.\S+/gi;
 
@@ -51,7 +52,7 @@ const MIRROR_COLUMNS =
   'id, post_date, format, platform, publish_time, brief, caption, first_comment, tags, image_prompt, thumbnail_prompt, script, slides, media_urls, video_url, status, source_post_id, ai_generated_at, ai_subject, reviewed_at, manual_edited_at, gen_error, is_adhoc, is_short';
 
 const VARIANT_SYSTEM = `
-Vous adaptez des publications déjà rédigées pour d'autres réseaux sociaux. Le sujet, le message et les faits restent ceux de la publication source. Seuls le langage, la longueur, la structure et le format changent selon le réseau.
+Vous adaptez une publication déjà rédigée pour un autre réseau social. Le sujet, le message et les faits restent ceux de la publication source. Seuls le langage, la longueur, la structure et le format changent selon le réseau.
 
 Règles par réseau :
 - facebook : ton posé et conversationnel, 300 à 500 caractères, une question ouverte à la fin.
@@ -68,7 +69,7 @@ Règles communes :
 - N'utilisez jamais le guillemet droit ("). Utilisez « et ».
 - Répondez UNIQUEMENT avec un objet JSON valide, sans texte ni balises autour, de la forme :
 {"posts":[{"id":"<id reçu>","brief":"intention en une phrase","caption":"corps sans call-to-action ni hashtag","cta_id":"<id ou null>","hashtags":["mot"],"first_comment":"","image_prompt":"","thumbnail_prompt":"","script":"","slides":[]}]}
-Renvoyez exactement une entrée par id reçu.
+Renvoyez exactement une entrée, pour l'id reçu.
 `;
 
 const clip = (v, max) => Array.from(String(v ?? '').trim()).slice(0, max).join('');
@@ -83,15 +84,6 @@ function parseJson(text) {
   } catch (err) {
     throw new Error(`JSON invalide : ${err.message}`);
   }
-}
-
-// Délai d'un appel : le temps restant, avec un plancher pour ne pas le réduire à néant.
-const callTimeout = (deadline) => Math.max(MIN_REQUEST_MS, deadline - Date.now());
-
-// Taille de lot compatible avec le temps restant : jamais plus que BATCH_MAX, jamais moins de 1.
-function batchSizeFor(remainingMs, maxItems = BATCH_MAX) {
-  const fit = Math.floor((remainingMs - BATCH_OVERHEAD_MS) / BATCH_MS_PER_ITEM);
-  return Math.max(1, Math.min(maxItems, fit));
 }
 
 function pickCta(ctas, ctaId) {
@@ -230,9 +222,11 @@ async function markFailed(db, ownerId, ids, message) {
   if (error) console.error('variants : erreur non enregistrée', error.message);
 }
 
-// Un appel à Claude pour un lot de déclinaisons. Une réponse incomplète déclenche une nouvelle tentative.
-// Le délai de chaque tentative est borné par l'échéance de l'étape.
-async function callVariants({ apiKey, reference, items, ctas, deadline, usage }) {
+// Délai d'un appel : le temps restant, plafonné à MAX_CALL_MS et sans jamais dépasser l'échéance.
+const callTimeout = (deadline) => Math.max(MIN_CALL_MS / 2, Math.min(MAX_CALL_MS, deadline - Date.now()));
+
+// Un appel à Claude pour une publication. Un délai dépassé est remonté tel quel, sans relance dans la même enveloppe.
+async function callVariant({ apiKey, reference, item, ctas, deadline, usage }) {
   const anthropic = new Anthropic({ apiKey, maxRetries: 0 });
   const system = [{ type: 'text', text: VARIANT_SYSTEM }];
   if (reference) {
@@ -242,13 +236,13 @@ async function callVariants({ apiKey, reference, items, ctas, deadline, usage })
     });
   }
   const userContent = JSON.stringify({
-    publications: items,
+    publications: [item],
     call_to_actions: ctas.map((c) => ({ id: c.id, texte: c.texte })),
   });
 
   let lastError = new Error('Aucune réponse de Claude.');
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    if (deadline - Date.now() < MIN_REQUEST_MS) break;
+    if (deadline - Date.now() < MIN_CALL_MS) break;
 
     let response;
     try {
@@ -259,9 +253,8 @@ async function callVariants({ apiKey, reference, items, ctas, deadline, usage })
         messages: [{ role: 'user', content: userContent }],
       }, { timeout: callTimeout(deadline) });
     } catch (err) {
-      lastError = err;
-      // Un délai dépassé ne se réessaie pas dans la même enveloppe de temps : on rend la main
-      break;
+      // Délai ou erreur réseau : on rend la main, la publication sera reprise au passage suivant
+      throw err;
     }
     track(usage, response);
 
@@ -338,8 +331,9 @@ async function saveVariant({ db, ownerId, m, post, ctas, subjectOf, perPost, now
 }
 
 // Une étape de déclinaison pour la semaine commençant le lundi weekStart.
-// Seuls les jours non écoulés sont traités.
+// Traite une seule publication par appel. Seuls les jours non écoulés sont concernés.
 // Retourne { requested, generated, failed, current, durationMs, written }.
+// En cas de délai ou d'erreur de l'API, l'erreur est remontée : runWeekStep la compte comme un passage échoué.
 export async function runVariantStep({ db, ownerId, apiKey, reference, weekStart, budgetMs, usage }) {
   const startedAt = Date.now();
   const from = activeFrom(weekStart);
@@ -358,81 +352,65 @@ export async function runVariantStep({ db, ownerId, apiKey, reference, weekStart
   const deadline = startedAt + budgetMs;
   const ctas = await loadCallToActions(db, ownerId);
 
-  // Taille du lot selon le temps restant ; une publication seule est toujours possible
-  const size = batchSizeFor(deadline - Date.now());
-  const batch = pending.slice(0, size);
-  const items = batch.map((m) => {
-    const src = sources.get(m.source_post_id);
-    return {
-      id: m.id,
-      plateforme: m.platform,
-      format: m.format,
-      date: m.post_date,
-      sujet: subjectOf(m.post_date),
-      source: {
-        brief: clip(src.brief, 2000),
-        // Le corps seul : le call-to-action, les hashtags et les liens de la source ne sont pas recopiés
-        caption: clip(bodyOf(src.caption, ctas).replace(LINK_RE, '').trim(), 2200),
-        first_comment: clip(String(src.first_comment || '').replace(LINK_RE, ''), 2200),
-        image_prompt: clip(src.image_prompt, PROMPT_MAX),
-        thumbnail_prompt: clip(src.thumbnail_prompt, PROMPT_MAX),
-        slides: Array.isArray(src.slides) ? src.slides.slice(0, SLIDES_MAX) : [],
-        script: VIDEO_FORMATS.includes(src.format) && !SCRIPT_FORMATS.includes(src.format)
-          ? clip(String(src.script || '').replace(LINK_RE, ''), SOURCE_SCRIPT_MAX)
-          : '',
-      },
-    };
-  });
+  const m = pending[0];
+  const src = sources.get(m.source_post_id);
+  const item = {
+    id: m.id,
+    plateforme: m.platform,
+    format: m.format,
+    date: m.post_date,
+    sujet: subjectOf(m.post_date),
+    source: {
+      brief: clip(src.brief, 2000),
+      // Le corps seul : le call-to-action, les hashtags et les liens de la source ne sont pas recopiés
+      caption: clip(bodyOf(src.caption, ctas).replace(LINK_RE, '').trim(), 2200),
+      first_comment: clip(String(src.first_comment || '').replace(LINK_RE, ''), 2200),
+      image_prompt: clip(src.image_prompt, PROMPT_MAX),
+      thumbnail_prompt: clip(src.thumbnail_prompt, PROMPT_MAX),
+      slides: Array.isArray(src.slides) ? src.slides.slice(0, SLIDES_MAX) : [],
+      script: VIDEO_FORMATS.includes(src.format) && !SCRIPT_FORMATS.includes(src.format)
+        ? clip(String(src.script || '').replace(LINK_RE, ''), SOURCE_SCRIPT_MAX)
+        : '',
+    },
+  };
 
   let posts;
   try {
-    posts = await callVariants({ apiKey, reference, items, ctas, deadline, usage });
+    posts = await callVariant({ apiKey, reference, item, ctas, deadline, usage });
   } catch (err) {
-    // Lot trop lourd : on le réduit à la passe suivante. Une publication seule échouée est mise de côté.
-    if (batch.length === 1) {
-      await markFailed(db, ownerId, batch.map((m) => m.id), err.message);
-    }
+    await markFailed(db, ownerId, [m.id], err.message);
     throw err;
   }
 
-  const byId = new Map(posts.filter((p) => p && typeof p === 'object').map((p) => [String(p.id), p]));
+  const post = posts.find((p) => p && typeof p === 'object' && String(p.id) === m.id);
+  if (!post) {
+    await markFailed(db, ownerId, [m.id], 'absente de la réponse de Claude : relancer la rédaction');
+    return {
+      weekStart, requested: 1, generated: 0, failed: 1,
+      current: [{ date: m.post_date, format: `${m.format} · ${m.platform}` }],
+      durationMs: Date.now() - startedAt, written: [],
+    };
+  }
+
   const now = new Date().toISOString();
-  const perPost = Math.round((Date.now() - startedAt) / Math.max(1, batch.length));
-  const written = [];
-  let generated = 0;
-  const failedIds = [];
-
-  for (const m of batch) {
-    const post = byId.get(m.id);
-    if (!post) {
-      failedIds.push([m.id, 'absente de la réponse de Claude : relancer la rédaction']);
-      continue;
-    }
-
-    const result = await saveVariant({ db, ownerId, m, post, ctas, subjectOf, perPost, now });
-    if (!result.ok) {
-      failedIds.push([m.id, result.error]);
-      continue;
-    }
-    written.push(result.written);
-    generated += 1;
+  const perPost = Date.now() - startedAt;
+  const result = await saveVariant({ db, ownerId, m, post, ctas, subjectOf, perPost, now });
+  if (!result.ok) {
+    await markFailed(db, ownerId, [m.id], result.error);
+    return {
+      weekStart, requested: 1, generated: 0, failed: 1,
+      current: [{ date: m.post_date, format: `${m.format} · ${m.platform}` }],
+      durationMs: Date.now() - startedAt, written: [],
+    };
   }
-
-  // Erreurs regroupées par message, pour ne pas écrire une ligne par publication
-  const byMessage = new Map();
-  for (const [id, msg] of failedIds) {
-    if (!byMessage.has(msg)) byMessage.set(msg, []);
-    byMessage.get(msg).push(id);
-  }
-  for (const [msg, ids] of byMessage) await markFailed(db, ownerId, ids, msg);
 
   return {
     weekStart,
-    requested: batch.length,
-    generated,
-    failed: batch.length - generated,
-    current: batch.map((m) => ({ date: m.post_date, format: `${m.format} · ${m.platform}` })),
+    requested: 1,
+    generated: 1,
+    failed: 0,
+    current: [{ date: m.post_date, format: `${m.format} · ${m.platform}` }],
     durationMs: Date.now() - startedAt,
-    written,
+    written: [result.written],
   };
 }
