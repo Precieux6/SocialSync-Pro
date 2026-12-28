@@ -6,11 +6,9 @@ function getKey() {
   if (!raw || raw.length < 32) {
     throw new Error('ENCRYPTION_KEY manquante ou trop courte (32 caractères minimum).');
   }
-  // Dérive une clé de 256 bits quelle que soit la longueur de la variable
   return crypto.createHash('sha256').update(raw).digest();
 }
 
-// Vrai si ENCRYPTION_KEY est exploitable. Permet de distinguer « clé absente » de « donnée illisible ».
 export function isEncryptionConfigured() {
   const raw = process.env.ENCRYPTION_KEY;
   return Boolean(raw && raw.length >= 32);
@@ -24,19 +22,40 @@ export function encryptSecret(plain) {
   return `v2:${iv.toString('hex')}:${tag.toString('hex')}:${data.toString('hex')}`;
 }
 
-// Retourne null si la valeur est absente, ancienne (non v2), corrompue, ou si la clé ne correspond pas.
-export function decryptSecret(payload) {
-  if (!payload) return null;
+// Déchiffrement détaillé. Ne lève jamais d'exception.
+// reason : 'absent' | 'cle_serveur_absente' | 'format_inconnu' | 'cle_incorrecte'
+export function decryptSecretDetailed(payload) {
+  if (!payload) return { ok: false, reason: 'absent' };
+  if (!isEncryptionConfigured()) return { ok: false, reason: 'cle_serveur_absente' };
+
   const [version, ivHex, tagHex, dataHex] = String(payload).split(':');
-  if (version !== 'v2') return null;
+  if (version !== 'v2' || !ivHex || !tagHex || !dataHex) {
+    return { ok: false, reason: 'format_inconnu' };
+  }
+
   try {
     const decipher = crypto.createDecipheriv('aes-256-gcm', getKey(), Buffer.from(ivHex, 'hex'));
     decipher.setAuthTag(Buffer.from(tagHex, 'hex'));
-    return Buffer.concat([
+    const value = Buffer.concat([
       decipher.update(Buffer.from(dataHex, 'hex')),
       decipher.final(),
     ]).toString('utf8');
+    return { ok: true, value };
   } catch {
-    return null;
+    return { ok: false, reason: 'cle_incorrecte' };
   }
 }
+
+// Compatibilité : renvoie la valeur ou null, comme avant.
+export function decryptSecret(payload) {
+  const r = decryptSecretDetailed(payload);
+  return r.ok ? r.value : null;
+}
+
+const REASON_TEXT = {
+  absent: 'clé Claude absente de cet espace',
+  cle_serveur_absente: 'ENCRYPTION_KEY absente ou trop courte sur le serveur',
+  format_inconnu: 'clé Claude enregistrée dans un format inconnu (à ressaisir)',
+  cle_incorrecte: 'clé Claude illisible : ENCRYPTION_KEY différente de celle du chiffrement (à ressaisir)',
+};
+export const describeDecryptFailure = (reason) => REASON_TEXT[reason] || 'clé Claude illisible';
