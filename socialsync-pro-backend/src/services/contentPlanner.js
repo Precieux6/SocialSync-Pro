@@ -9,9 +9,10 @@
 // Chaque brief, script, partie et visuel est jugé AVANT enregistrement. Un rejet relance la même étape avec le motif
 // (correction automatique), jusqu'à MAX_ATTEMPTS_PER_STAGE tentatives. Au-delà, l'étape est mise de côté
 // pour ce contenu. La relance automatique reprend ces étapes jusqu'à MAX_RELAUNCHES fois par demande.
-// Erreur de l'IA : l'étape est relancée tout de suite sur le même contenu, puis reprise au passage suivant
-// au même endroit. Seule une clé refusée arrête la demande, ou une série de MAX_AI_ERRORS_IN_A_ROW erreurs
-// sans aucun succès.
+// Erreur de l'IA : l'étape est relancée tout de suite sur le même contenu. Si elle échoue encore, elle reprend
+// au passage suivant, au même endroit. Après MAX_TIMEOUTS_PER_UNIT passages échoués de suite, l'étape est mise
+// de côté pour ce seul contenu : la file avance. Seule une clé refusée arrête la demande, ou une série de
+// MAX_AI_ERRORS_IN_A_ROW erreurs sans aucun succès.
 // Une étape = un appel à Claude. Tout l'état est dans gen_progress : la demande continue côté serveur.
 // La rédaction n'est possible qu'à l'intérieur de la fenêtre d'ouverture de la semaine (generationWindow.js).
 // Aucun réessai automatique côté client : un réessai doublerait la durée d'un appel, incompatible avec la limite
@@ -65,6 +66,8 @@ const MIN_REQUEST_MS = 15_000;
 const MIN_ATTEMPT_MS = 20_000;
 // Relances immédiates d'une même étape après une erreur de l'IA (en millisecondes)
 const IMMEDIATE_DELAYS_MS = [2_000, 5_000, 10_000];
+// Passages consécutifs échoués pour un même contenu avant de le mettre de côté (la file avance ensuite)
+const MAX_TIMEOUTS_PER_UNIT = 3;
 // Nombre d'erreurs de l'IA consécutives sans aucun succès avant d'arrêter la demande
 const MAX_AI_ERRORS_IN_A_ROW = 20;
 const TRANSIENT_STATUS = new Set([408, 409, 429, 500, 502, 503, 504, 529]);
@@ -75,6 +78,9 @@ const PROMPT_MAX = 4_000;
 const GEN_ERROR_MAX = 500;
 const JUDGE_TEXT_MAX = 2_000;
 const JUDGE_REF_MAX = 1_500;
+// Allègement du contexte des parties de script : référence et exemples tronqués
+const PART_REFERENCE_MAX = 20_000;
+const PART_EXAMPLES_MAX = 1;
 const EXAMPLE_KINDS = {
   brief: ['script_court', 'script_long'],
   parts: ['script_long'],
@@ -169,6 +175,7 @@ const withDefaults = (p) => ({
   attempts: p.attempts || {},
   corrections: p.corrections || {},
   skipped: p.skipped || {},
+  timeouts: p.timeouts || {},
   relaunches: p.relaunches || 0,
   consecutiveFailures: p.consecutiveFailures || 0,
   aiErrorStreak: p.aiErrorStreak || 0,
@@ -388,6 +395,7 @@ function resetUnit(state, id, stage) {
   const key = unitKey(id, stage);
   state.attempts[key] = 0;
   delete state.corrections[key];
+  delete state.timeouts[key];
 }
 
 // Rejet d'une étape. Retourne « retry » tant qu'il reste une tentative, sinon met l'étape de côté
@@ -510,10 +518,17 @@ async function producePart(ctx) {
     ctx.state.corrections[key] ? `Correction demandée : ${ctx.state.corrections[key]}.` : '',
   ].filter(Boolean).join('\n');
 
+  // Contexte allégé : une partie de script n'a pas besoin de tout le calendrier de référence
+  const system = buildSystem(
+    PART_SYSTEM,
+    ctx.reference ? ctx.reference.slice(0, PART_REFERENCE_MAX) : null,
+    ctx.examples.slice(0, PART_EXAMPLES_MAX),
+  );
+
   const response = await client(ctx.apiKey).messages.create({
     model: CLAUDE_MODEL,
     max_tokens: 6000,
-    system: buildSystem(PART_SYSTEM, ctx.reference, ctx.examples),
+    system,
     messages: [{ role: 'user', content: user }],
   }, requestOptions(ctx.deadline));
   track(ctx.usage, response);
@@ -840,6 +855,7 @@ async function finishWeek(db, ownerId, weekStart, progress) {
     progress.relaunches += 1;
     progress.skipped = {};
     progress.attempts = {};
+    progress.timeouts = {};
     pushEvent(progress, 'warn', `Relance automatique ${progress.relaunches}/${MAX_RELAUNCHES} : ${skipped.length} étape(s) reprises avec les corrections demandées.`);
     await saveProgress(db, ownerId, weekStart, progress);
     return stepResult(weekStart, { done: false, kind: 'relance' });
@@ -852,13 +868,40 @@ async function finishWeek(db, ownerId, weekStart, progress) {
   return stepResult(weekStart, { done: true });
 }
 
+// Une étape échouée sur le même contenu plusieurs passages de suite est mise de côté pour ce seul contenu,
+// pour que la file avance. Elle est reprise à la relance automatique de fin de semaine.
+async function parkUnit(ctx, progress, job, message) {
+  const unit = job.post ? skipKey(job.post.id, job.stage) : 'variants';
+  progress.timeouts[unit] = (progress.timeouts[unit] || 0) + 1;
+
+  if (progress.timeouts[unit] < MAX_TIMEOUTS_PER_UNIT) return false;
+
+  progress.skipped[unit] = job.stage;
+  progress.timeouts[unit] = 0;
+  // La file avance : ces échecs ne comptent pas comme une panne générale de l'IA
+  progress.aiErrorStreak = 0;
+  pushEvent(
+    progress,
+    'error',
+    `${describeJob(job)} : échoué ${MAX_TIMEOUTS_PER_UNIT} passages de suite (${String(message).slice(0, 120)}). Mis de côté : la suite de la semaine continue, reprise à la relance.`,
+  );
+  if (job.post) {
+    await saveFields(ctx.db, ctx.ownerId, job.post.id, {
+      gen_error: `${STAGE_LABEL[job.stage]} : délai dépassé répété`.slice(0, GEN_ERROR_MAX),
+      gen_error_at: new Date().toISOString(),
+    }, 'signalement');
+  }
+  return true;
+}
+
 // ---------- Point d'entrée : une étape pour une semaine ----------
 
 /**
  * Une étape de rédaction pour la semaine commençant le lundi weekStart.
  * Retourne done (fin de la demande), halted (raison d'un arrêt), skipped (budget, hors fenêtre).
  * Une erreur de l'IA ne fait jamais attendre : elle est relancée sur place, puis reprise au passage suivant
- * au même endroit. Un rejet de contrôle est corrigé automatiquement avec son motif.
+ * au même endroit. Après plusieurs passages échoués, le contenu est mis de côté et la file avance.
+ * Un rejet de contrôle est corrigé automatiquement avec son motif.
  */
 export async function runWeekStep({ db, ownerId, apiKey, reference, weekStart, budgetMs = STEP_BUDGET_MS }) {
   // Rien n'est rédigé avant l'ouverture de la semaine : les jetons ne partent pas sur un thème non validé
@@ -936,13 +979,19 @@ export async function runWeekStep({ db, ownerId, apiKey, reference, weekStart, b
   progress.current = null;
 
   if (result.error) {
-    // Toutes les relances immédiates ont échoué : l'étape reste au même endroit pour le passage suivant
+    // Toutes les relances immédiates ont échoué : l'étape reste au même endroit pour le passage suivant,
+    // sauf si elle a échoué trop de passages de suite (mise de côté pour ce seul contenu).
     progress.aiErrorStreak += 1;
-    pushEvent(
-      progress,
-      'error',
-      `${describeJob(job)} : l'IA n'a pas répondu après ${IMMEDIATE_DELAYS_MS.length + 1} tentatives (${String(result.error.message).slice(0, 160)}). Reprise automatique au même endroit au passage suivant.`,
-    );
+    const message = String(result.error.message);
+    const parked = await parkUnit(ctx, progress, job, message);
+
+    if (!parked) {
+      pushEvent(
+        progress,
+        'error',
+        `${describeJob(job)} : l'IA n'a pas répondu après ${IMMEDIATE_DELAYS_MS.length + 1} tentatives (${message.slice(0, 160)}). Reprise automatique au même endroit au passage suivant.`,
+      );
+    }
 
     if (progress.aiErrorStreak >= MAX_AI_ERRORS_IN_A_ROW) {
       await closeRequest(
@@ -953,7 +1002,7 @@ export async function runWeekStep({ db, ownerId, apiKey, reference, weekStart, b
     }
 
     await saveProgress(db, ownerId, weekStart, progress);
-    return stepResult(weekStart, { done: false, kind: job.stage, failed: 1, error: result.error.message });
+    return stepResult(weekStart, { done: false, kind: job.stage, failed: 1, error: message });
   }
 
   const { outcome } = result;
