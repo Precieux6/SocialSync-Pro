@@ -6,14 +6,15 @@
 //  - une semaine par passage. Il ne touche jamais aux semaines suivantes, dont le thème n'est pas défini ;
 //  - ne rédige aucun contenu : il écrit uniquement daily_themes (source = 'agent') ;
 //  - ne remplace jamais une thématique déjà renseignée (saisie humaine ou agent) ;
-//  - quand la semaine est dans sa fenêtre d'ouverture, la rédaction est ouverte à la fin de son travail.
-//    Sinon la rédaction s'ouvrira à sa fenêtre par le cron (openDueWeeks).
-// Le calendrier de référence et les publications récentes sont fournis comme contexte de ton seulement :
-// liens et call-to-action anciens en sont retirés, et l'agent ne doit jamais en reprendre.
+//  - dès que les thématiques sont proposées, le brief de la semaine peut être écrit (isBriefOpen).
+//    Le contenu complet (légende, script, visuels) reste soumis à la fenêtre vendredi-dimanche, gérée par contentPlanner.js.
+// Le calendrier de référence est facultatif : quand il existe, il sert de contexte de ton seulement,
+// après retrait des liens et des call-to-action anciens. Sans lui, l'agent travaille sur le thème,
+// le modèle hebdomadaire et les publications récentes.
 import Anthropic from '@anthropic-ai/sdk';
 import { addDays, endOfWeek, isoWeekNumber, parisToday, startOfWeek } from './calendarBlocks.js';
 import { loadTemplate } from './weeklyTemplate.js';
-import { isGenerationOpen } from './generationWindow.js';
+import { isBriefOpen } from './generationWindow.js';
 
 const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
 const MAX_SEARCHES = 2;
@@ -75,7 +76,7 @@ const datesBetween = (from, to) => {
   return out;
 };
 
-// Référence de ton, sans liens ni lignes d'appel à l'action anciens
+// Référence de ton, sans liens ni lignes d'appel à l'action anciens. Retourne null si rien ne reste.
 function cleanReference(reference) {
   if (!reference) return null;
   const lines = String(reference)
@@ -152,6 +153,7 @@ function findConflicts(candidates, used) {
   return conflicts;
 }
 
+// Publications récentes (brief seulement, liens retirés) : contexte pour éviter les sujets déjà traités.
 async function collectContext(db, ownerId, today) {
   const since = addDays(today, -CONTEXT_DAYS);
   const { data, error } = await db
@@ -192,6 +194,7 @@ function parseThemes(text) {
 }
 
 // Un appel à Claude avec recherche web. Si la recherche se prolonge (pause_turn), on reprend la conversation.
+// Le calendrier de référence est ajouté seulement s'il existe.
 async function callStrategist({ apiKey, reference, payload, deadline }) {
   const anthropic = new Anthropic({ apiKey, maxRetries: 0 });
   const system = [{ type: 'text', text: STRATEGY_SYSTEM }];
@@ -261,10 +264,6 @@ export async function runStrategyStep({ db, ownerId, apiKey, reference, today = 
 
   if (budgetMs < MIN_CALL_MS) {
     return { done: false, proposed: false, weekStart, skipped: 'budget' };
-  }
-  if (!reference) {
-    // La semaine reste en attente : elle sera reprise dès que le calendrier de référence sera importé
-    return { done: false, proposed: false, weekStart, skipped: 'calendrier de référence absent' };
   }
 
   // Thématiques déjà renseignées sur la plage : jamais remplacées
@@ -366,10 +365,10 @@ export async function runStrategyStep({ db, ownerId, apiKey, reference, today = 
     .upsert(rows, { onConflict: 'owner_id,post_date' });
   if (dErr) throw new Error(`enregistrement des thématiques : ${dErr.message}`);
 
-  // Fin du travail sur cette semaine. Si la fenêtre est ouverte, la rédaction démarre maintenant,
-  // avec les thématiques à jour. Sinon le cron l'ouvrira à sa fenêtre.
+  // Fin du travail sur cette semaine. Le brief peut être écrit dès maintenant (fenêtre de brief).
+  // Le contenu complet ne démarre que dans la fenêtre vendredi-dimanche, gérée par contentPlanner.js.
   let reopened = false;
-  if (isGenerationOpen(weekStart, today)) {
+  if (isBriefOpen(weekStart, today)) {
     const { error: rErr } = await db
       .from('weeks_themes')
       .update({ gen_requested_at: now, gen_done_at: null })
