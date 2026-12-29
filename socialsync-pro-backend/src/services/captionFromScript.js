@@ -142,6 +142,25 @@ export function isRunning(journal) {
     && Date.now() - Date.parse(journal.updatedAt || 0) < RUN_STALE_MS;
 }
 
+// Lecture de la légende et du sujet enregistrés, pour décider de l'écriture
+async function readCurrent(db, ownerId, postId) {
+  const { data, error } = await db
+    .from('editorial_posts')
+    .select('caption, ai_subject, status')
+    .eq('id', postId)
+    .eq('owner_id', ownerId)
+    .maybeSingle();
+  if (error) throw new Error(`lecture de la légende : ${error.message}`);
+  return data;
+}
+
+// Vrai si la légende peut être remplacée : elle est vide, ou le sujet du jour a changé depuis sa rédaction
+export function canReplaceCaption(current, subject) {
+  const empty = !String(current?.caption || '').trim();
+  const subjectChanged = (current?.ai_subject ?? null) !== (subject ?? null);
+  return empty || subjectChanged;
+}
+
 // ---------- Appel à Claude ----------
 
 async function writeOnce({ apiKey, post, subject, script, brief, others, ctas, correction, deadline, journal }) {
@@ -247,7 +266,7 @@ export async function generateCaptionFromScript({ db, ownerId, apiKey, post, sub
   const brief = String(post.brief || '').trim();
   const source = scripted ? script : brief;
 
-  await say('info', `Démarrage : légende « ${post.format} » du ${post.post_date }.`, 'Démarrage', 5);
+  await say('info', `Démarrage : légende « ${post.format} » du ${post.post_date}.`, 'Démarrage', 5);
 
   if (scripted && !script) {
     await say('error', 'Aucun script : rédigez d’abord le script de cette publication. La légende en dépend.', 'Arrêt', 0);
@@ -258,6 +277,14 @@ export async function generateCaptionFromScript({ db, ownerId, apiKey, post, sub
     await say('error', 'Aucun contenu source (ni script, ni brief).', 'Arrêt', 0);
     await finish('echec');
     return { ok: false, reason: 'NO_SOURCE', journal };
+  }
+
+  // Vérification préalable : une légende remplie au sujet inchangé n'est pas réécrite (aucun appel à Claude)
+  const current = await readCurrent(db, ownerId, post.id);
+  if (current && !canReplaceCaption(current, subject)) {
+    await say('info', 'Légende déjà remplie et sujet inchangé : la légende existante est conservée.', 'Terminé', 100);
+    await finish('termine');
+    return { ok: false, reason: 'KEPT', journal };
   }
 
   const words = script ? script.split(/\s+/).filter(Boolean).length : 0;
@@ -373,8 +400,15 @@ export async function generateCaptionFromScript({ db, ownerId, apiKey, post, sub
     await say('info', 'Enregistrement de la légende.', 'Enregistrement', 90);
     const now = new Date().toISOString();
 
-    // Écriture conditionnelle : la légende n'est remplacée que si elle est vide, ou si le sujet
-    // du jour a changé depuis sa rédaction. Une légende remplie à la main est donc conservée.
+    // Écriture conditionnelle sur la valeur relue juste avant : la légende n'est remplacée que si
+    // la lecture montre qu'elle est vide ou que le sujet a changé. Aucune interpolation dans un filtre.
+    const latest = await readCurrent(db, ownerId, post.id);
+    if (latest && !canReplaceCaption(latest, subject)) {
+      await say('info', 'Légende remplie à la main pendant la rédaction : elle est conservée.', 'Terminé', 100);
+      await finish('termine');
+      return { ok: false, reason: 'KEPT', journal };
+    }
+
     const { data: saved, error } = await db
       .from('editorial_posts')
       .update({
@@ -391,7 +425,7 @@ export async function generateCaptionFromScript({ db, ownerId, apiKey, post, sub
       .eq('id', post.id)
       .eq('owner_id', ownerId)
       .neq('status', 'publie')
-      .or(`caption.eq.,caption.is.null,ai_subject.is.distinct.from.${subject ? JSON.stringify(subject) : 'null'}`)
+      .eq('caption', latest?.caption ?? '')
       .select('id');
     if (error) {
       await say('error', `Enregistrement impossible : ${error.message}`, 'Erreur', journal.percent);
@@ -400,7 +434,7 @@ export async function generateCaptionFromScript({ db, ownerId, apiKey, post, sub
     }
 
     if (!saved || saved.length === 0) {
-      await say('info', 'Légende déjà remplie et sujet inchangé : la légende existante est conservée.', 'Terminé', 100);
+      await say('info', 'Légende modifiée pendant la rédaction : la version présente est conservée.', 'Terminé', 100);
       await finish('termine');
       return { ok: false, reason: 'KEPT', journal };
     }
