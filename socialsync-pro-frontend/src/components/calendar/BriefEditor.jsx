@@ -2,8 +2,9 @@
 // Brief éditorial d'une publication. Lecture par défaut, « Modifier » pour changer.
 // À l'enregistrement, l'utilisateur choisit la nature de la modification :
 //  - « retouche » : le brief change, la légende, le script et les prompts sont conservés ;
-//  - « changement de fond » : la trajectoire du contenu change, légende, script et prompts sont réécrits.
+//  - « changement de fond » : la trajectoire du contenu change, le contenu est purgé puis réécrit.
 // Le choix est transmis au serveur sous la forme brief_mode.
+// onSaved reçoit (post, generation) : generation.reset indique si la purge a eu lieu.
 import React, { useEffect, useState } from 'react';
 import { api } from '../../services/api';
 
@@ -26,7 +27,7 @@ const MODE_OPTIONS = [
   {
     id: 'fond',
     label: 'Changement de fond',
-    help: 'Le sujet ou la trajectoire change. La légende, le script et les prompts sont réécrits à partir du nouveau brief. La validation est retirée.',
+    help: 'Le sujet ou la trajectoire change. Le contenu existant est effacé (légende, script, prompts, vidéo) puis réécrit à partir du nouveau brief. La validation est retirée.',
   },
 ];
 
@@ -70,10 +71,8 @@ export default function BriefEditor({ post, canEdit, notify, onSaved }) {
       const r = await api.calendar.updatePost(post.id, { brief: text, brief_mode: mode });
       const g = r.generation || {};
       let message = "Brief enregistré pour toute l'équipe.";
-      if (g.queued) {
-        message = mode === 'fond'
-          ? 'Brief enregistré. Légende, script et prompts seront réécrits à partir du nouveau brief.'
-          : 'Brief enregistré. Le contenu existant est conservé.';
+      if (g.reset) {
+        message = g.message || 'Brief enregistré. Le contenu a été effacé et sera réécrit à partir du nouveau brief.';
       } else if (g.skipped) {
         message = g.skipped;
       } else if (g.message) {
@@ -82,7 +81,7 @@ export default function BriefEditor({ post, canEdit, notify, onSaved }) {
       setEditing(false);
       setInfo(message);
       notify(message);
-      if (onSaved) onSaved(r.post);
+      if (onSaved) onSaved(r.post, g);
     } catch (e) {
       notify(e.message);
     } finally {
