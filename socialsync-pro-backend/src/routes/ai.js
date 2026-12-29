@@ -8,6 +8,7 @@ import { endOfWeek, isWeekStart } from '../services/calendarBlocks.js';
 import { runContentAutomation, runWeekStep } from '../services/contentPlanner.js';
 import { currentSubjectFor } from '../services/subjects.js';
 import { proposeWeekThemes } from '../services/themeProposals.js';
+import { genOpensOn, genClosesOn, isGenerationOpen, isBriefOpen, opensOnLabel, closesOnLabel } from '../services/generationWindow.js';
 import {
   generateCaptionFromScript,
   isRunning,
@@ -43,7 +44,8 @@ router.use((req, res, next) => {
 // Nettoie une saisie utilisateur avant de l'insérer dans un prompt
 const clean = (value, max) => String(value ?? '').replace(/[\r\n"]+/g, ' ').trim().slice(0, max);
 
-// Clé et calendrier de référence de l'espace actif, via les fonctions SQL (un membre ne lit pas owner_settings)
+// Clé et calendrier de référence de l'espace actif, via les fonctions SQL (un membre ne lit pas owner_settings).
+// Le calendrier est facultatif : son absence ne bloque aucune rédaction, il est simplement omis.
 async function loadSpaceAiConfig(req) {
   const { data: encrypted, error: kErr } = await req.db.rpc('get_space_ai_key', { p_owner: req.ownerId });
   if (kErr) throw new Error('Accès à la configuration IA refusé.');
@@ -73,6 +75,7 @@ function averageDuration(rows) {
 // Légende écrite à partir du script (ou du brief), contrôlée (sujet, anti-doublon, longueur).
 // Le suivi est enregistré dans gen_journal et lu par GET /posts/:id/journal.
 // Un échec métier renvoie 200 avec ok = false : le journal explique la cause.
+// Une légende déjà remplie au sujet inchangé est conservée : la réponse porte alors reason = 'KEPT'.
 router.post('/posts/:id/caption', requireRole(...WRITE_ROLES), async (req, res) => {
   if (!UUID_RE.test(req.params.id)) {
     return res.status(400).json({ success: false, error: 'Identifiant invalide.' });
@@ -157,6 +160,7 @@ router.post('/generate-prompt', (req, res) => {
 
 // POST /api/ai/propose-themes : trois propositions de thème pour une semaine, sans rien enregistrer.
 // Utilisé uniquement à la demande, depuis le bouton « Proposer des thèmes » du calendrier.
+// Le calendrier de référence est exigé ici : les propositions doivent respecter le ton de l'espace.
 router.post('/propose-themes', requireRole(...WRITE_ROLES), async (req, res) => {
   const weekStart = String(req.body?.weekStart || '');
   if (!isWeekStart(weekStart)) {
@@ -208,7 +212,7 @@ router.get('/status', requireRole(...WRITE_ROLES), async (req, res) => {
 
     const { data: theme, error: tErr } = await req.db
       .from('weeks_themes')
-      .select('title, gen_requested_at, gen_done_at')
+      .select('title, gen_requested_at, gen_done_at, strategy_requested_at, strategy_done_at')
       .eq('owner_id', req.ownerId)
       .eq('week_start', weekStart)
       .maybeSingle();
@@ -220,7 +224,7 @@ router.get('/status', requireRole(...WRITE_ROLES), async (req, res) => {
 
     const { data: weekRows, error: wErr } = await req.db
       .from('editorial_posts')
-      .select('id, post_date, format, status, caption, ai_generated_at, gen_error, gen_error_at, gen_duration_ms, updated_at')
+      .select('id, post_date, format, status, brief, caption, ai_generated_at, gen_error, gen_error_at, gen_duration_ms, updated_at')
       .eq('owner_id', req.ownerId)
       .eq('is_adhoc', false)
       .eq('platform', 'instagram')
@@ -259,6 +263,9 @@ router.get('/status', requireRole(...WRITE_ROLES), async (req, res) => {
       .filter(isReady)
       .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)))[0];
 
+    // Brief : écrit dès la saisie du thème. Compté à part, il ne dépend pas de la fenêtre.
+    const briefsWritten = rows.filter((r) => Boolean(String(r.brief || '').trim())).length;
+
     res.json({
       success: true,
       weekStart,
@@ -269,12 +276,22 @@ router.get('/status', requireRole(...WRITE_ROLES), async (req, res) => {
       inProgress,
       requestedAt: theme?.gen_requested_at ?? null,
       doneAt: theme?.gen_done_at ?? null,
+      strategyPending: Boolean(theme?.strategy_requested_at) && !theme?.strategy_done_at,
+      window: {
+        briefOpen: isBriefOpen(weekStart),
+        open: isGenerationOpen(weekStart),
+        opensOn: genOpensOn(weekStart),
+        opensOnLabel: opensOnLabel(weekStart),
+        closesOn: genClosesOn(weekStart),
+        closesOnLabel: closesOnLabel(weekStart),
+      },
       summary: {
         total,
         ready,
         remaining,
         failed: failedCount,
         percent: total > 0 ? Math.round((ready / total) * 1000) / 10 : 0,
+        briefs: briefsWritten,
       },
       timing: {
         averageMs: avgMs,
@@ -326,7 +343,8 @@ router.post('/check-key', requireRole(...WRITE_ROLES), async (req, res) => {
   }
 });
 
-// POST /api/ai/generate-week : une étape de rédaction pour la semaine commençant le lundi weekStart
+// POST /api/ai/generate-week : une étape de rédaction pour la semaine commençant le lundi weekStart.
+// Le calendrier de référence n'est pas requis : le modèle hebdomadaire et les call-to-action suffisent.
 router.post('/generate-week', requireRole(...WRITE_ROLES), async (req, res) => {
   const weekStart = String(req.body?.weekStart || '');
   if (!isWeekStart(weekStart)) {
@@ -336,9 +354,6 @@ router.post('/generate-week', requireRole(...WRITE_ROLES), async (req, res) => {
   try {
     const cfg = await loadSpaceAiConfig(req);
     if (cfg.error) return res.status(400).json({ success: false, error: cfg.error });
-    if (!cfg.reference) {
-      return res.status(400).json({ success: false, error: 'Importez le calendrier de référence avant de générer.' });
-    }
 
     const result = await runWeekStep({
       db: req.db,
@@ -358,14 +373,12 @@ router.post('/generate-week', requireRole(...WRITE_ROLES), async (req, res) => {
   }
 });
 
-// POST /api/ai/generate-now : cycle automatique manuel (budget réduit pour Vercel)
+// POST /api/ai/generate-now : cycle automatique manuel (budget réduit pour Vercel).
+// Le calendrier de référence est facultatif ici aussi.
 router.post('/generate-now', requireRole(...WRITE_ROLES), async (req, res) => {
   try {
     const cfg = await loadSpaceAiConfig(req);
     if (cfg.error) return res.status(400).json({ success: false, error: cfg.error });
-    if (!cfg.reference) {
-      return res.status(400).json({ success: false, error: 'Importez le calendrier de référence avant de générer.' });
-    }
 
     const result = await runContentAutomation({
       db: req.db,
