@@ -726,11 +726,16 @@ async function runUnitWithRetry(ctx, deadline) {
 
 // ---------- Sélection de la prochaine étape ----------
 
-// Étape à faire pour une ligne, ou null. Une ligne publiée, programmée ou saisie à la main n'est jamais touchée.
+// Étape à faire pour une ligne, ou null. Règle : un champ requis vide déclenche son étape ;
+// un champ rempli n'est jamais réécrit, même saisi à la main. Seules les lignes publiées, programmées
+// ou en cours sont hors périmètre. Un contenu rédigé pour un ancien sujet est refait depuis le brief.
 function stageOf(r, subject) {
-  if (r.status !== 'brouillon' || r.manual_edited_at) return null;
+  if (r.status !== 'brouillon') return null;
+
   const stale = r.ai_subject != null && r.ai_subject !== subject;
-  if (!hasText(r.brief) || stale) return 'brief';
+  if (stale) return 'brief';
+
+  if (!hasText(r.brief)) return 'brief';
   if (isShortVideo(r.format) && !hasText(r.script)) return 'brief';
   if (isLong(r.format) && !hasText(r.script)) return 'parts';
   if (!hasText(r.caption)) return 'caption';
