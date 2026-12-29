@@ -7,9 +7,10 @@
 // Aucun lien, aucun ancien call-to-action : le seul call-to-action repris est celui de la section
 // Call-to-action de l'espace, choisi par le modèle parmi la liste active.
 //
-// Un appel = une seule déclinaison. Une publication dure environ 10 à 20 s côté Claude ; un lot de plusieurs
-// publications dépassait le budget de l'étape. Un délai dépassé n'est pas réessayé dans la même enveloppe :
+// Un appel = une seule déclinaison. Un délai dépassé n'est pas réessayé dans la même enveloppe :
 // la publication reste à faire et sera reprise au passage suivant, avec son motif dans gen_error.
+// Purge franche : une déclinaison dont la source a été remise à neuf est effacée (légende vidée)
+// tant qu'elle n'a pas été modifiée à la main ; elle sera réécrite à partir de la nouvelle source.
 import Anthropic from '@anthropic-ai/sdk';
 import { activeFrom, endOfWeek } from './calendarBlocks.js';
 import {
@@ -19,7 +20,7 @@ import {
 } from '../config/platforms.js';
 import { isStale, isWritable, loadSubjectResolver } from './subjects.js';
 import { track } from './weekProgress.js';
-import { bodyOf, composeCaption } from './captionParts.js';
+import { bodyOf, composeCaption, ctaIsPresent } from './captionParts.js';
 
 const CLAUDE_MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-5-5';
 // Une publication par appel : c'est le seul dimensionnement qui tient dans un budget d'étape de 30 s.
@@ -143,25 +144,27 @@ const isPending = (m, sources, subjectOf) => {
     && isWritable(m, subjectOf(m.post_date));
 };
 
+// Une source remise à neuf (purgée : plus de légende, plus de date de rédaction) entraîne la purge
+// de ses déclinaisons non modifiées à la main.
+const sourceWasReset = (src) => Boolean(src) && !src.ai_generated_at && !String(src.caption || '').trim();
+
 // Une déclinaison déjà travaillée n'est jamais supprimée
 const isProtected = (m) =>
   Boolean(String(m.caption || '').trim()) || Boolean(m.reviewed_at) || Boolean(m.manual_edited_at) || m.status !== 'brouillon';
 
-async function pendingFor(db, ownerId, from, to) {
+// Nombre de déclinaisons à rédiger dans la semaine (jours non écoulés uniquement)
+export async function countPendingVariants(db, ownerId, weekStart) {
+  const from = activeFrom(weekStart);
+  const to = endOfWeek(weekStart);
   const mirrors = await loadMirrors(db, ownerId, from, to);
   const sources = await loadSources(db, ownerId, [...new Set(mirrors.map((m) => m.source_post_id))]);
   const subjectOf = await loadSubjectResolver(db, ownerId, from, to);
-  return { mirrors, sources, subjectOf, pending: mirrors.filter((m) => isPending(m, sources, subjectOf)) };
-}
-
-// Nombre de déclinaisons à rédiger dans la semaine (jours non écoulés uniquement)
-export async function countPendingVariants(db, ownerId, weekStart) {
-  const { pending } = await pendingFor(db, ownerId, activeFrom(weekStart), endOfWeek(weekStart));
-  return pending.length;
+  return mirrors.filter((m) => isPending(m, sources, subjectOf)).length;
 }
 
 // Aligne les déclinaisons non modifiées sur leur source : heure, vidéo, médias, script long.
-// Supprime les déclinaisons orphelines (source supprimée) si elles ne contiennent rien de travaillé.
+// Purge franche : une déclinaison non modifiée dont la source a été remise à neuf perd sa légende,
+// ses visuels et son statut de validation ; elle sera réécrite. Supprime les orphelines non travaillées.
 async function reconcile(db, ownerId, mirrors, sources) {
   const orphans = [];
 
@@ -187,10 +190,27 @@ async function reconcile(db, ownerId, mirrors, sources) {
       patch.script = src.script || '';
     }
 
+    // Purge franche de la déclinaison quand la source a été remise à neuf
+    if (sourceWasReset(src) && String(m.caption || '').trim()) {
+      Object.assign(patch, {
+        caption: '',
+        first_comment: '',
+        tags: [],
+        image_prompt: '',
+        thumbnail_prompt: '',
+        slides: [],
+        ai_generated_at: null,
+        reviewed_at: null,
+        gen_error: null,
+        gen_error_at: null,
+      });
+      if (!SCRIPT_FORMATS.includes(src.format)) patch.script = '';
+    }
+
     if (Object.keys(patch).length) {
       const { error } = await db
         .from('editorial_posts')
-        .update(patch)
+        .update({ ...patch, updated_at: new Date().toISOString() })
         .eq('id', m.id)
         .eq('owner_id', ownerId);
       if (error) console.error('variants : alignement impossible', m.id, error.message);
@@ -244,18 +264,13 @@ async function callVariant({ apiKey, reference, item, ctas, deadline, usage }) {
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     if (deadline - Date.now() < MIN_CALL_MS) break;
 
-    let response;
-    try {
-      response = await anthropic.messages.create({
-        model: CLAUDE_MODEL,
-        max_tokens: MAX_TOKENS,
-        system,
-        messages: [{ role: 'user', content: userContent }],
-      }, { timeout: callTimeout(deadline) });
-    } catch (err) {
-      // Délai ou erreur réseau : on rend la main, la publication sera reprise au passage suivant
-      throw err;
-    }
+    // Délai ou erreur réseau : remontés tels quels, la publication sera reprise au passage suivant
+    const response = await anthropic.messages.create({
+      model: CLAUDE_MODEL,
+      max_tokens: MAX_TOKENS,
+      system,
+      messages: [{ role: 'user', content: userContent }],
+    }, { timeout: callTimeout(deadline) });
     track(usage, response);
 
     if (response.stop_reason !== 'end_turn') {
@@ -276,9 +291,18 @@ async function callVariant({ apiKey, reference, item, ctas, deadline, usage }) {
 
 // Écrit une déclinaison réussie. Retourne { ok, written, error }.
 async function saveVariant({ db, ownerId, m, post, ctas, subjectOf, perPost, now }) {
+  const cta = pickCta(ctas, post.cta_id);
+  const body = String(post.caption || '').replace(LINK_RE, '').trim();
+
+  // Un CTA déjà écrit dans le corps par le modèle est refusé : le seul CTA est celui ajouté ici
+  if (ctaIsPresent(body, ctas)) {
+    const error = 'le corps contient déjà un call-to-action : reformulation refusée';
+    return { ok: false, error };
+  }
+
   const composed = composeCaption({
-    body: String(post.caption || '').replace(LINK_RE, '').trim(),
-    cta: pickCta(ctas, post.cta_id),
+    body,
+    cta,
     hashtags: post.hashtags,
     max: NETWORK_CAPTION_MAX[m.platform],
   });
@@ -309,13 +333,17 @@ async function saveVariant({ db, ownerId, m, post, ctas, subjectOf, perPost, now
       : '';
   }
 
-  const { error } = await db
+  // Écriture conditionnelle : la déclinaison n'est écrasée que si elle n'a pas été travaillée entre-temps
+  const { data, error } = await db
     .from('editorial_posts')
     .update(update)
     .eq('id', m.id)
     .eq('owner_id', ownerId)
-    .neq('status', 'publie');
+    .neq('status', 'publie')
+    .is('manual_edited_at', null)
+    .select('id');
   if (error) return { ok: false, error: `enregistrement impossible : ${error.message}` };
+  if (!data || data.length === 0) return { ok: false, error: 'déclinaison modifiée pendant la rédaction : conservée' };
 
   return {
     ok: true,
@@ -362,7 +390,7 @@ export async function runVariantStep({ db, ownerId, apiKey, reference, weekStart
     sujet: subjectOf(m.post_date),
     source: {
       brief: clip(src.brief, 2000),
-      // Le corps seul : le call-to-action, les hashtags et les liens de la source ne sont pas recopiés
+      // Le corps seul : aucun call-to-action (original ou reformulé), aucun hashtag, aucun lien de la source
       caption: clip(bodyOf(src.caption, ctas).replace(LINK_RE, '').trim(), 2200),
       first_comment: clip(String(src.first_comment || '').replace(LINK_RE, ''), 2200),
       image_prompt: clip(src.image_prompt, PROMPT_MAX),
