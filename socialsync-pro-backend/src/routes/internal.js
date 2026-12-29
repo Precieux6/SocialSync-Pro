@@ -10,7 +10,7 @@ import { publishFacebook } from '../services/publishers/facebook.js';
 import { publishYouTube } from '../services/publishers/youtube.js';
 import { publishTikTok } from '../services/publishers/tiktok.js';
 import { addDays, parisToday, startOfWeek } from '../services/calendarBlocks.js';
-import { GEN_OPENS_DAYS_BEFORE } from '../services/generationWindow.js';
+import { isBriefOpen } from '../services/generationWindow.js';
 import {
   runContentAutomation,
   runWeekStep,
@@ -509,7 +509,15 @@ async function publishDue(req, res) {
   }
 }
 
-// GET|POST /api/internal/content-job : rédaction automatique quotidienne
+// Calendrier de référence d'un espace, s'il existe. Facultatif : null si absent.
+function referenceOf(settings) {
+  return settings?.reference_calendar?.content
+    ? String(settings.reference_calendar.content).slice(0, 100000)
+    : null;
+}
+
+// GET|POST /api/internal/content-job : rédaction automatique quotidienne (texte complet hors scripts).
+// Le calendrier de référence est facultatif : le modèle hebdomadaire et les call-to-action suffisent.
 async function contentJob(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
 
@@ -526,7 +534,7 @@ async function contentJob(req, res) {
       .range(0, 4999);
     if (error) throw new Error(error.message);
 
-    const summary = { spaces: 0, generated: 0, skipped: 0, errors: 0, budgetReached: false };
+    const summary = { spaces: 0, generated: 0, errors: 0, budgetReached: false };
 
     for (const s of spaces || []) {
       if (Date.now() - t0 > CONTENT_BUDGET_MS) {
@@ -535,14 +543,6 @@ async function contentJob(req, res) {
       }
       summary.spaces += 1;
 
-      const reference = s.reference_calendar?.content
-        ? String(s.reference_calendar.content).slice(0, 100000)
-        : null;
-      if (!reference) {
-        summary.skipped += 1;
-        continue;
-      }
-
       try {
         const apiKey = decryptSecret(s.claude_key_encrypted);
         if (!apiKey) throw new Error('clé illisible');
@@ -550,7 +550,7 @@ async function contentJob(req, res) {
           db: admin,
           ownerId: s.owner_id,
           apiKey,
-          reference,
+          reference: referenceOf(s),
           today,
           budgetMs: CONTENT_BUDGET_MS - (Date.now() - t0),
           skipScripts: true,
@@ -569,7 +569,8 @@ async function contentJob(req, res) {
   }
 }
 
-// GET|POST /api/internal/scripts-job : scripts longs, partie par partie
+// GET|POST /api/internal/scripts-job : scripts longs, partie par partie.
+// Le calendrier de référence est facultatif.
 async function scriptsJob(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
 
@@ -586,7 +587,7 @@ async function scriptsJob(req, res) {
       .range(0, 4999);
     if (error) throw new Error(error.message);
 
-    const summary = { spaces: 0, generated: 0, skipped: 0, errors: 0, budgetReached: false };
+    const summary = { spaces: 0, generated: 0, errors: 0, budgetReached: false };
 
     for (const s of spaces || []) {
       if (Date.now() - t0 > SCRIPTS_BUDGET_MS) {
@@ -595,14 +596,6 @@ async function scriptsJob(req, res) {
       }
       summary.spaces += 1;
 
-      const reference = s.reference_calendar?.content
-        ? String(s.reference_calendar.content).slice(0, 100000)
-        : null;
-      if (!reference) {
-        summary.skipped += 1;
-        continue;
-      }
-
       try {
         const apiKey = decryptSecret(s.claude_key_encrypted);
         if (!apiKey) throw new Error('clé illisible');
@@ -610,7 +603,7 @@ async function scriptsJob(req, res) {
           db: admin,
           ownerId: s.owner_id,
           apiKey,
-          reference,
+          reference: referenceOf(s),
           today,
           budgetMs: SCRIPTS_BUDGET_MS - (Date.now() - t0),
           scriptsOnly: true,
@@ -629,7 +622,8 @@ async function scriptsJob(req, res) {
   }
 }
 
-// Ouvre automatiquement la rédaction des semaines dont la fenêtre est ouverte et qui n'ont jamais été demandées.
+// Ouvre automatiquement le brief des semaines qui n'ont pas encore été demandées et dont le thème est saisi.
+// Le brief est possible dès la saisie du thème, jusqu'à la fin de la semaine (isBriefOpen).
 // Une semaine dont les thématiques du jour sont en cours de proposition n'est pas ouverte.
 async function openDueWeeks(admin) {
   const today = parisToday();
@@ -640,11 +634,13 @@ async function openDueWeeks(admin) {
     .not('title', 'is', null)
     .neq('title', '')
     .gte('week_start', startOfWeek(today))
-    .lte('week_start', addDays(today, GEN_OPENS_DAYS_BEFORE))
+    .lte('week_start', addDays(today, 6))
     .limit(200);
   if (error) throw new Error(`ouverture des semaines : ${error.message}`);
 
-  const ready = (data || []).filter((r) => !(r.strategy_requested_at && !r.strategy_done_at));
+  const ready = (data || []).filter(
+    (r) => isBriefOpen(r.week_start, today) && !(r.strategy_requested_at && !r.strategy_done_at)
+  );
 
   const now = new Date().toISOString();
   for (const r of ready) {
@@ -661,7 +657,8 @@ async function openDueWeeks(admin) {
 
 // GET|POST /api/internal/week-jobs : poursuit la rédaction des demandes ouvertes (gen_requested_at).
 // Budget strict : aucune étape ne démarre si le temps restant ne la couvre pas.
-// Une semaine dont la progression n'avance plus (étape mise de côté, hors fenêtre) est passée à la suivante.
+// Hors fenêtre vendredi-dimanche, contentPlanner ne traite que le brief : la semaine n'est pas bloquée.
+// Le calendrier de référence est facultatif.
 async function weekJobs(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
 
@@ -700,14 +697,11 @@ async function weekJobs(req, res) {
           if (sErr) throw new Error(sErr.message);
           configs.set(job.owner_id, {
             apiKey: decryptSecret(s?.claude_key_encrypted),
-            reference: s?.reference_calendar?.content
-              ? String(s.reference_calendar.content).slice(0, 100000)
-              : null,
+            reference: referenceOf(s),
           });
         }
         const cfg = configs.get(job.owner_id);
         if (!cfg.apiKey) throw new Error('clé Claude absente ou illisible (ENCRYPTION_KEY ?)');
-        if (!cfg.reference) throw new Error('calendrier de référence absent');
 
         let done = false;
         while (!done && remaining() >= WEEK_MIN_STEP_MS) {
@@ -757,7 +751,7 @@ async function weekJobs(req, res) {
 }
 
 // GET|POST /api/internal/strategy-job : propose les thématiques du jour de la semaine dont le thème vient d'être saisi.
-// Ne dépend pas de la rédaction automatique : le thème suffit à déclencher l'agent.
+// Ne dépend pas de la rédaction : le thème suffit à déclencher l'agent. Le calendrier de référence est facultatif.
 async function strategyJob(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
 
@@ -780,10 +774,6 @@ async function strategyJob(req, res) {
       if (remaining <= 0) break;
       summary.spaces += 1;
 
-      const reference = s.reference_calendar?.content
-        ? String(s.reference_calendar.content).slice(0, 100000)
-        : null;
-
       try {
         const apiKey = decryptSecret(s.claude_key_encrypted);
         if (!apiKey) throw new Error('clé illisible');
@@ -792,7 +782,7 @@ async function strategyJob(req, res) {
           db: admin,
           ownerId: s.owner_id,
           apiKey,
-          reference,
+          reference: referenceOf(s),
           today,
           budgetMs: remaining,
         });
