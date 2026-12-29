@@ -5,6 +5,7 @@
 // Chaque étape est consignée dans editorial_posts.gen_journal et lisible en temps réel.
 // Les liens et les anciens call-to-action (calendrier de référence, modèles) ne sont jamais repris :
 // le seul call-to-action utilisé est celui de la section Call-to-action de l'espace.
+// Une légende déjà remplie n'est jamais écrasée, sauf si le sujet du jour a changé (ai_subject différent).
 import Anthropic from '@anthropic-ai/sdk';
 import { LONG_SCRIPT_PARTS } from '../config/formats.js';
 import { judgeCoherence } from './weekProgress.js';
@@ -193,7 +194,7 @@ async function writeOnce({ apiKey, post, subject, script, brief, others, ctas, c
 /**
  * Écrit, contrôle et enregistre la légende d'une publication à partir de son script.
  * Retourne { ok, caption?, reason?, journal }. Le journal est enregistré à chaque étape.
- * reason : NO_SCRIPT, NO_SOURCE, AUTH (clé refusée), AI (erreur transitoire), TIME, REJECTED, SAVE.
+ * reason : NO_SCRIPT, NO_SOURCE, AUTH (clé refusée), AI (erreur transitoire), TIME, REJECTED, SAVE, KEPT.
  */
 export async function generateCaptionFromScript({ db, ownerId, apiKey, post, subject, ctas, budgetMs = 50_000 }) {
   const deadline = Date.now() + budgetMs;
@@ -246,7 +247,7 @@ export async function generateCaptionFromScript({ db, ownerId, apiKey, post, sub
   const brief = String(post.brief || '').trim();
   const source = scripted ? script : brief;
 
-  await say('info', `Démarrage : légende « ${post.format} » du ${post.post_date}.`, 'Démarrage', 5);
+  await say('info', `Démarrage : légende « ${post.format} » du ${post.post_date }.`, 'Démarrage', 5);
 
   if (scripted && !script) {
     await say('error', 'Aucun script : rédigez d’abord le script de cette publication. La légende en dépend.', 'Arrêt', 0);
@@ -371,7 +372,10 @@ export async function generateCaptionFromScript({ db, ownerId, apiKey, post, sub
 
     await say('info', 'Enregistrement de la légende.', 'Enregistrement', 90);
     const now = new Date().toISOString();
-    const { error } = await db
+
+    // Écriture conditionnelle : la légende n'est remplacée que si elle est vide, ou si le sujet
+    // du jour a changé depuis sa rédaction. Une légende remplie à la main est donc conservée.
+    const { data: saved, error } = await db
       .from('editorial_posts')
       .update({
         caption: full,
@@ -386,11 +390,19 @@ export async function generateCaptionFromScript({ db, ownerId, apiKey, post, sub
       })
       .eq('id', post.id)
       .eq('owner_id', ownerId)
-      .neq('status', 'publie');
+      .neq('status', 'publie')
+      .or(`caption.eq.,caption.is.null,ai_subject.is.distinct.from.${subject ? JSON.stringify(subject) : 'null'}`)
+      .select('id');
     if (error) {
       await say('error', `Enregistrement impossible : ${error.message}`, 'Erreur', journal.percent);
       await finish('echec');
       return { ok: false, reason: 'SAVE', journal };
+    }
+
+    if (!saved || saved.length === 0) {
+      await say('info', 'Légende déjà remplie et sujet inchangé : la légende existante est conservée.', 'Terminé', 100);
+      await finish('termine');
+      return { ok: false, reason: 'KEPT', journal };
     }
 
     await say('info', 'Légende enregistrée et contrôlée. Relisez-la avant de valider.', 'Terminé', 100);
