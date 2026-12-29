@@ -12,24 +12,18 @@ jobs:
     timeout-minutes: 10
     environment: supabase-admin
     env:
-      SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
       SUPABASE_PROJECT_REF: ${{ secrets.SUPABASE_PROJECT_REF }}
       SUPABASE_DB_PASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
     steps:
       - name: Checkout du dépôt
         uses: actions/checkout@v4
 
-      - name: Diagnostic des secrets
-        run: |
-          echo "Longueur du jeton : ${#SUPABASE_ACCESS_TOKEN}"
-          echo "Longueur de la référence : ${#SUPABASE_PROJECT_REF}"
-          echo "Longueur du mot de passe : ${#SUPABASE_DB_PASSWORD}"
-
-      - name: Lier le projet Supabase
-        run: npx --yes supabase@latest link --project-ref "$SUPABASE_PROJECT_REF"
-
       - name: Générer le dump du schéma public
-        run: npx --yes supabase@latest db dump --schema public -f supabase/schema_full.sql
+        run: |
+          npx --yes supabase@2 db dump \
+            --db-url "postgresql://postgres:${SUPABASE_DB_PASSWORD}@db.${SUPABASE_PROJECT_REF}.supabase.co:5432/postgres" \
+            --schema public \
+            -f supabase/schema_full.sql
 
       - name: Committer le dump
         run: |
