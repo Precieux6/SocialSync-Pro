@@ -4,6 +4,12 @@
 //   2. « parts » : le script long, partie par partie (Vidéo long format, Séance YouTube, Live) ;
 //   3. « caption » : la légende (corps, call-to-action, hashtags), écrite à partir du script ;
 //   4. « visuals » : le prompt attendu pour le format (image pour une photo, miniature pour une vidéo).
+// Fenêtres :
+//   - le brief peut être écrit dès que le thème de la semaine est saisi (isBriefOpen) ;
+//   - le contenu complet (script long, légende, visuels) n'est rédigé que du vendredi au dimanche
+//     qui précèdent la semaine (isGenerationOpen, generationWindow.js).
+// Règle de remplissage : un champ rempli n'est jamais réécrit par ces étapes, même saisi à la main.
+// Seul un changement de sujet (ai_subject différent du sujet actuel) déclenche une réécriture.
 // Les déclinaisons passent après tous les contenus de la semaine, en une seule tentative par passage.
 // Un contenu bloqué ne bloque ni les suivants, ni les étapes des autres contenus.
 // Chaque brief, script, partie et visuel est jugé AVANT enregistrement. Un rejet relance la même étape avec le motif,
@@ -12,7 +18,6 @@
 // Après MAX_TIMEOUTS_PER_UNIT passages échoués, l'étape est mise de côté pour ce seul contenu.
 // Seule une clé refusée arrête la demande, ou une série de MAX_AI_ERRORS_IN_A_ROW erreurs sans succès.
 // Tout l'état est dans gen_progress : la demande continue côté serveur.
-// La rédaction n'est possible qu'à l'intérieur de la fenêtre d'ouverture de la semaine (generationWindow.js).
 // Les shorts (is_short) ne passent pas par ce circuit : ils sont rédigés à partir de leur extrait (make-shorts.mjs).
 // Modèle hebdomadaire : référence de forme uniquement. Liens et call-to-action anciens sont retirés.
 import Anthropic from '@anthropic-ai/sdk';
@@ -31,7 +36,7 @@ import { PRIMARY_NETWORK } from '../config/platforms.js';
 import { looksComplete } from './textGuards.js';
 import { countPendingVariants, runVariantStep } from './variants.js';
 import { isStale, loadSubjectResolver } from './subjects.js';
-import { genOpensOn, isGenerationOpen } from './generationWindow.js';
+import { genOpensOn, isBriefOpen, isGenerationOpen } from './generationWindow.js';
 import { generateCaptionFromScript } from './captionFromScript.js';
 import {
   MAX_CALLS_PER_REQUEST,
@@ -108,6 +113,8 @@ const STAGE_LABEL = {
   variants: 'déclinaisons',
 };
 const SEQUENCE = ['brief', 'parts', 'caption', 'visuals'];
+// Étapes du contenu complet : réservées à la fenêtre vendredi-dimanche
+const WINDOWED_STAGES = ['parts', 'caption', 'visuals', 'variants'];
 const REASON_LABEL = {
   NO_SCRIPT: 'script absent',
   NO_SOURCE: 'contenu source absent',
@@ -422,11 +429,13 @@ async function failUnit(ctx, post, stage, reason) {
 // ---------- Étapes ----------
 
 // Étape brief : brief, et script pour les formats « Vidéo courte ». Jugée avant écriture.
+// Ne vide jamais la légende ni les prompts : seul un changement de sujet les rend obsolètes.
 async function produceBrief(ctx) {
   const { post, subject } = ctx.job;
   const manual = Boolean(post.brief_manual_at) && hasText(post.brief);
   const scripted = isShortVideo(post.format);
   const key = unitKey(post.id, 'brief');
+  const subjectChanged = post.ai_subject != null && post.ai_subject !== subject;
 
   // Le brief précédent n'est jamais transmis : il pourrait reprendre un sujet périmé.
   const payload = {
@@ -472,20 +481,25 @@ async function produceBrief(ctx) {
       : 'brief hors sujet');
   }
 
-  // Légende et visuels sont effacés : ils seront réécrits à partir du nouveau brief et du nouveau script
-  await saveFields(ctx.db, ctx.ownerId, post.id, {
+  // Le brief et le script sont mis à jour. La légende et les visuels ne sont effacés que si le sujet a changé :
+  // sinon ils sont conservés et restent valides.
+  const patch = {
     brief,
     script,
     script_parts: [],
     ai_subject: subject,
-    caption: '',
-    image_prompt: '',
-    thumbnail_prompt: '',
-    ai_generated_at: null,
-    reviewed_at: null,
     gen_error: null,
     gen_error_at: null,
-  }, 'enregistrement du brief');
+  };
+  if (subjectChanged || !hasText(post.caption)) {
+    patch.caption = '';
+    patch.ai_generated_at = null;
+    patch.reviewed_at = null;
+  }
+  if (subjectChanged || !hasText(post.image_prompt)) patch.image_prompt = '';
+  if (subjectChanged || !hasText(post.thumbnail_prompt)) patch.thumbnail_prompt = '';
+
+  await saveFields(ctx.db, ctx.ownerId, post.id, patch, 'enregistrement du brief');
   resetUnit(ctx.state, post.id, 'brief');
   return { status: 'written' };
 }
@@ -560,20 +574,28 @@ async function producePart(ctx) {
     return failUnit(ctx, post, 'parts', 'script hors sujet ou ne tenant pas le brief');
   }
 
-  await saveFields(ctx.db, ctx.ownerId, post.id, {
+  // Le script complet remplace l'ancien : la légende et les visuels issus de l'ancien script sont
+  // réécrits seulement si leur contenu est vide ou si le script change réellement.
+  const scriptChanged = script !== clean(post.script, SCRIPT_MAX);
+  const patch = {
     script,
     script_parts: [],
-    caption: '',
-    image_prompt: '',
-    thumbnail_prompt: '',
     gen_error: null,
     gen_error_at: null,
-  }, 'enregistrement du script');
+  };
+  if (scriptChanged) {
+    if (!hasText(post.caption)) patch.caption = '';
+    if (!hasText(post.image_prompt)) patch.image_prompt = '';
+    if (!hasText(post.thumbnail_prompt)) patch.thumbnail_prompt = '';
+  }
+
+  await saveFields(ctx.db, ctx.ownerId, post.id, patch, 'enregistrement du script');
   resetUnit(ctx.state, post.id, 'parts');
   return { status: 'written' };
 }
 
 // Étape caption : légende écrite à partir du script, contrôlée et comparée (captionFromScript.js).
+// Une légende déjà remplie n'est jamais écrasée par cette étape : captionFromScript.js renvoie KEPT.
 async function produceCaption(ctx) {
   const { post, subject } = ctx.job;
   const result = await generateCaptionFromScript({
@@ -583,10 +605,17 @@ async function produceCaption(ctx) {
     post,
     subject,
     ctas: ctx.ctas,
+    references: ctx.references,
     budgetMs: Math.max(0, ctx.deadline - Date.now()),
   });
 
   if (result.ok) {
+    resetUnit(ctx.state, post.id, 'caption');
+    return { status: 'written' };
+  }
+
+  // Légende conservée (déjà remplie, sujet inchangé) : l'étape est terminée, rien n'est mis de côté
+  if (result.reason === 'KEPT') {
     resetUnit(ctx.state, post.id, 'caption');
     return { status: 'written' };
   }
@@ -621,11 +650,17 @@ export function visualsDone(r) {
     : hasText(r.image_prompt);
 }
 
-// Étape visuals : un seul prompt, celui attendu pour le format.
+// Étape visuals : un seul prompt, celui attendu pour le format. N'écrit que si le champ est vide.
 async function produceVisuals(ctx) {
   const { post, subject } = ctx.job;
   const key = unitKey(post.id, 'visuals');
   const kind = visualKindOf(post.format);
+
+  if (visualsDone(post) && !ctx.state.corrections[key]) {
+    resetUnit(ctx.state, post.id, 'visuals');
+    return { status: 'written' };
+  }
+
   const payload = {
     type: kind,
     format: post.format,
@@ -729,6 +764,7 @@ async function runUnitWithRetry(ctx, deadline) {
 // Étape à faire pour une ligne, ou null. Règle : un champ requis vide déclenche son étape ;
 // un champ rempli n'est jamais réécrit, même saisi à la main. Seules les lignes publiées, programmées
 // ou en cours sont hors périmètre. Un contenu rédigé pour un ancien sujet est refait depuis le brief.
+// Le brief est disponible dès que le thème est saisi ; le reste attend la fenêtre (voir nextJob).
 function stageOf(r, subject) {
   if (r.status !== 'brouillon') return null;
 
@@ -789,15 +825,17 @@ async function loadWeekItems(db, ownerId, weekStart) {
 
 // Prochaine étape : contenu par contenu, dans l'ordre chronologique. Le premier contenu qui a
 // une étape disponible passe. Ses étapes mises de côté sont ignorées, pas le contenu entier.
-// Les déclinaisons passent après tous les contenus de la semaine.
+// Hors fenêtre (weekStart), seul le brief est proposé. Les déclinaisons passent après les contenus.
 async function nextJob(db, ownerId, weekStart, state, allowed) {
   const { rows, subjectOf, occurrence } = await loadWeekItems(db, ownerId, weekStart);
   const allow = (stage) => !allowed || allowed.includes(stage);
+  const windowOpen = isGenerationOpen(weekStart);
 
   for (const r of rows) {
     const subject = subjectOf(r.post_date);
     const stage = stageOf(r, subject);
     if (!stage || !allow(stage)) continue;
+    if (!windowOpen && stage !== 'brief') continue;
     if (state.skipped[skipKey(r.id, stage)]) continue;
     return {
       stage,
@@ -808,16 +846,22 @@ async function nextJob(db, ownerId, weekStart, state, allowed) {
     };
   }
 
-  if (allow('variants') && !state.skipped.variants && (await countPendingVariants(db, ownerId, weekStart)) > 0) {
+  if (windowOpen && allow('variants') && !state.skipped.variants && (await countPendingVariants(db, ownerId, weekStart)) > 0) {
     return { stage: 'variants', weekStart };
   }
   return null;
 }
 
 // Nombre d'étapes à réaliser sur la semaine. Sert de base au pourcentage.
+// Hors fenêtre, seules les étapes de brief sont comptées.
 export async function countPlanned(db, ownerId, weekStart) {
   const { rows, subjectOf } = await loadWeekItems(db, ownerId, weekStart);
-  return rows.reduce((n, r) => n + unitsFor(r, subjectOf(r.post_date)), 0);
+  const windowOpen = isGenerationOpen(weekStart);
+  return rows.reduce((n, r) => {
+    const subject = subjectOf(r.post_date);
+    if (windowOpen) return n + unitsFor(r, subject);
+    return n + (stageOf(r, subject) === 'brief' ? 1 : 0);
+  }, 0);
 }
 
 // Contexte d'une étape : modèle de semaine (nettoyé), call-to-action de l'espace, exemples pertinents.
@@ -910,11 +954,14 @@ async function parkUnit(ctx, progress, job, message) {
 
 /**
  * Une étape de rédaction pour la semaine commençant le lundi weekStart.
+ * Le brief peut être produit dès que le thème est saisi (isBriefOpen). Le reste n'est produit que
+ * dans la fenêtre vendredi-dimanche. Le calendrier de référence est facultatif : son absence
+ * n'empêche plus la rédaction.
  * Retourne done (fin de la demande), halted (raison d'un arrêt), skipped (budget, hors fenêtre).
  */
 export async function runWeekStep({ db, ownerId, apiKey, reference, weekStart, budgetMs = STEP_BUDGET_MS }) {
-  if (!isGenerationOpen(weekStart)) {
-    return stepResult(weekStart, { done: false, skipped: 'hors_fenetre', opensOn: genOpensOn(weekStart) });
+  if (!isBriefOpen(weekStart)) {
+    return stepResult(weekStart, { done: true, skipped: 'semaine_ecoulee' });
   }
 
   await ensureRange(db, ownerId, activeFrom(weekStart), addDays(weekStart, 6));
@@ -925,7 +972,7 @@ export async function runWeekStep({ db, ownerId, apiKey, reference, weekStart, b
 
   if (!progress || progress.requestId !== requestId) {
     progress = emptyProgress(requestId, await countPlanned(db, ownerId, weekStart));
-    pushEvent(progress, 'info', `Rédaction démarrée : ${progress.planned} étape(s) à traiter. Brief, script, légende puis visuels, contenu par contenu.`);
+    pushEvent(progress, 'info', `Rédaction démarrée : ${progress.planned} étape(s) à traiter. Brief dès la saisie du thème ; contenu complet du vendredi au dimanche.`);
   }
   progress = withDefaults(progress);
 
@@ -1059,8 +1106,9 @@ export async function runContentAutomation({
   }
 
   const first = startOfWeek(today);
+  // Les semaines à traiter : toutes celles dont le brief est encore possible (pas écoulées)
   const weeks = Array.from({ length: AUTO_WEEKS }, (_, i) => addDays(first, 7 * i))
-    .filter((w) => isGenerationOpen(w, today));
+    .filter((w) => isBriefOpen(w, today));
 
   while (Date.now() < deadline - AUTO_MIN_MS && report.errors.length < 20) {
     let job = null;
