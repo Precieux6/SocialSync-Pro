@@ -363,6 +363,8 @@ export default function PostEditor({
   const [genLabel, setGenLabel] = useState(null);
   const [canExtendGen, setCanExtendGen] = useState(false);
   const [producedCount, setProducedCount] = useState(0);
+  // Dernier message de rédaction, affiché sous le bouton, quelle que soit l'issue
+  const [genNotice, setGenNotice] = useState(null);
   const pollRef = useRef(null);
 
   const [dayInfo, setDayInfo] = useState({ title: null, source: null, weekTheme: null });
@@ -724,19 +726,26 @@ export default function PostEditor({
     }
   };
 
-  const onBriefSaved = (saved) => {
+  // Mise à jour après enregistrement du brief. La légende et les prompts ne sont rechargés que si le serveur
+  // a purgé le contenu (changement de fond) : une simple retouche ne doit pas écraser ce qui est affiché.
+  const onBriefSaved = (saved, generation = null) => {
     if (!saved) return;
     onUpdated(saved);
+    const purged = Boolean(generation?.reset);
     setForm((f) => ({
       ...f,
       brief: saved.brief || '',
-      caption: saved.caption || '',
-      script: saved.script || '',
-      image_prompt: saved.image_prompt || '',
-      thumbnail_prompt: saved.thumbnail_prompt || '',
-      slides: saved.slides?.length ? saved.slides : [''],
-      tags: saved.tags || [],
-      first_comment: saved.first_comment || '',
+      ...(purged
+        ? {
+            caption: saved.caption || '',
+            script: saved.script || '',
+            image_prompt: saved.image_prompt || '',
+            thumbnail_prompt: saved.thumbnail_prompt || '',
+            slides: saved.slides?.length ? saved.slides : [''],
+            tags: saved.tags || [],
+            first_comment: saved.first_comment || '',
+          }
+        : {}),
     }));
   };
 
@@ -825,11 +834,15 @@ export default function PostEditor({
     return { produced, interrupted };
   };
 
+  // Thématique du jour : enregistrée, puis purge franche du jour (contenus de la journée, brief inclus).
+  // Le brief est écrit par le serveur dès la saisie du thème ; le contenu complet n'est lancé que
+  // dans la fenêtre vendredi-dimanche. Le bouton ne contourne jamais cette fenêtre.
   const regenerateDay = async () => {
     setGenerating(true);
     setBusy(true);
     setCanExtendGen(false);
     setProducedCount(0);
+    setGenNotice(null);
     try {
       const title = dayDraft.trim();
       const weekStart = mondayOf(post.post_date);
@@ -837,13 +850,19 @@ export default function PostEditor({
       setGenLabel('Enregistrement de la thématique...');
       let r = await api.calendar.saveDailyTheme(post.post_date, title, false);
 
+      // Contenus déjà validés : ils seront effacés et réécrits. Confirmation explicite requise.
       if (r.skippedValidated > 0) {
         const ok = window.confirm(
-          `${r.skippedValidated} publication(s) validée(s) ce jour-là seront aussi réécrites. Continuer ?`
+          `${r.skippedValidated} publication(s) validée(s) ce jour-là seront effacées et réécrites. Continuer ?`
         );
-        if (ok) r = await api.calendar.saveDailyTheme(post.post_date, title, true);
+        if (!ok) {
+          setGenNotice('Thématique non modifiée : aucun contenu n\u2019a été effacé.');
+          return;
+        }
+        r = await api.calendar.saveDailyTheme(post.post_date, title, true);
       }
 
+      // Fenêtre complète : la rédaction peut démarrer. Hors fenêtre : le serveur a seulement purgé et posé le brief.
       let opened = true;
       try {
         await api.calendar.requestWeek(weekStart);
@@ -865,17 +884,23 @@ export default function PostEditor({
       await reloadPost();
       if (onRefresh) await onRefresh();
 
+      const purged = r.reset || 0;
       if (!opened) {
-        notify('Thématique enregistrée. La rédaction de cette semaine s’ouvrira à sa date d’ouverture.');
+        setGenNotice(
+          `Thématique enregistrée. ${purged} contenu(s) effacé(s) et brief réécrit. ` +
+          `Le contenu complet sera rédigé du ${r.opensOnLabel || 'vendredi'} au dimanche précédant la semaine.`
+        );
       } else if (interrupted) {
-        notify(`Rédaction interrompue (${produced} élément(s) rédigé(s)). Cliquez sur « Prolonger » pour continuer.`);
+        setGenNotice(`Rédaction interrompue (${produced} élément(s) rédigé(s)). Cliquez sur « Prolonger » pour continuer.`);
       } else {
-        notify(produced
-          ? `Thématique enregistrée. ${produced} élément(s) rédigé(s).`
-          : 'Thématique enregistrée. Aucun contenu à réécrire (publications modifiées à la main ou déjà programmées).');
+        setGenNotice(produced
+          ? `Thématique enregistrée. ${purged} contenu(s) effacé(s), ${produced} élément(s) rédigé(s).`
+          : `Thématique enregistrée. ${purged} contenu(s) effacé(s). Rien d'autre à rédiger.`);
       }
+      notify(genNotice || 'Thématique enregistrée.');
     } catch (e) {
       setCanExtendGen(true);
+      setGenNotice(e.message);
       notify(e.message);
     } finally {
       setGenerating(false);
@@ -887,18 +912,20 @@ export default function PostEditor({
     const weekStart = mondayOf(post.post_date);
     setGenerating(true);
     setBusy(true);
+    setGenNotice(null);
     try {
       setGenLabel(`Prolongation en cours... (${producedCount} rédigé(s))`);
       const res = await runGenerationLoop(weekStart, producedCount);
       await reloadPost();
       if (onRefresh) await onRefresh();
-      notify(
-        res.interrupted
-          ? `Prolongation partielle (${res.produced} élément(s) rédigé(s)). Vous pouvez prolonger à nouveau.`
-          : `Prolongation terminée (${res.produced} élément(s) rédigé(s)).`
-      );
+      const msg = res.interrupted
+        ? `Prolongation partielle (${res.produced} élément(s) rédigé(s)). Vous pouvez prolonger à nouveau.`
+        : `Prolongation terminée (${res.produced} élément(s) rédigé(s)).`;
+      setGenNotice(msg);
+      notify(msg);
     } catch (e) {
       setCanExtendGen(true);
+      setGenNotice(e.message);
       notify(e.message);
     } finally {
       setGenerating(false);
@@ -1068,7 +1095,9 @@ export default function PostEditor({
         />
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
           <p className="text-[10px] text-stone-500">
-            Laissez vide pour reprendre le thème de la semaine. Les contenus modifiés à la main ne sont pas réécrits.
+            Modifier la thématique efface les contenus de ce jour (brief inclus), puis réécrit le brief.
+            Le contenu complet ne se rédige que du vendredi au dimanche précédant la semaine.
+            Une publication modifiée à la main est conservée.
           </p>
           {canEditDay && (
             <div className="flex items-center gap-2 flex-wrap">
@@ -1094,6 +1123,9 @@ export default function PostEditor({
             </div>
           )}
         </div>
+        {genNotice && !generating && (
+          <p className="text-[11px] font-bold text-stone-700">{genNotice}</p>
+        )}
       </section>
 
       {/* Progression de la régénération de la thématique */}
