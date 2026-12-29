@@ -17,6 +17,14 @@ jobs:
       - name: Checkout du dépôt
         uses: actions/checkout@v4
 
+      - name: Vérifier le secret
+        run: |
+          echo "Longueur de SUPABASE_POOLER_URL : ${#SUPABASE_POOLER_URL}"
+          if [ -z "$SUPABASE_POOLER_URL" ]; then
+            echo "Le secret SUPABASE_POOLER_URL est vide : vérifie son nom et l'environnement supabase-admin."
+            exit 1
+          fi
+
       - name: Générer le dump du schéma public
         run: |
           npx --yes supabase@2 db dump \
