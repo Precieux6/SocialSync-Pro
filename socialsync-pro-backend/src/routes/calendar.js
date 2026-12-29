@@ -313,7 +313,7 @@ const idleProgress = () => ({
   events: [],
 });
 
-// Bloc de fenêtre renvoyé au client : brief et contenu complet, avec leurs dates.
+// Bloc de fenêtre d'une semaine : brief et contenu complet, avec leurs dates.
 const windowInfo = (weekStart) => ({
   briefOpen: isBriefOpen(weekStart),
   open: isGenerationOpen(weekStart),
@@ -322,6 +322,21 @@ const windowInfo = (weekStart) => ({
   closesOn: genClosesOn(weekStart),
   closesOnLabel: closesOnLabel(weekStart),
 });
+
+// Fenêtres de toutes les semaines de la plage, indexées par lundi (utilisé par GET /posts).
+const windowsForRange = (from, to) => {
+  const out = {};
+  for (let ws = startOfWeek(from); ws <= to; ws = addDays(ws, 7)) {
+    out[ws] = windowInfo(ws);
+  }
+  return out;
+};
+
+const addDays = (iso, n) => {
+  const d = new Date(`${iso}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+};
 
 router.get('/themes', async (req, res) => {
   try {
@@ -672,6 +687,7 @@ router.get('/daily-themes/:date', async (req, res) => {
 
 // PUT /api/calendar/daily-themes/:date
 // Thématique saisie à la main : enregistrée, purge franche du seul jour concerné, puis brief relancé si possible.
+// La réponse renvoie la fenêtre de la semaine, et opensOnLabel à la racine pour l'affichage côté interface.
 router.put('/daily-themes/:date', THEME_EDITORS, async (req, res) => {
   const date = String(req.params.date || '');
   if (!isValidIsoDate(date)) return res.status(400).json({ success: false, error: 'Date invalide.' });
@@ -709,14 +725,18 @@ router.put('/daily-themes/:date', THEME_EDITORS, async (req, res) => {
     const weekStart = startOfWeek(date);
     const purge = await resetGeneratedPostsDetailed(req.db, req.ownerId, { from: date, to: date });
     const dispatch = await requestWeekRegeneration(req.db, req.ownerId, weekStart, req.user.id);
+    const win = windowInfo(weekStart);
 
     res.json({
       success: true,
       date,
       dailyTheme: title || null,
-      purged: purge.reset,
+      reset: purge.reset,
+      skippedValidated: purge.skippedValidated,
       weekStart,
-      window: windowInfo(weekStart),
+      window: win,
+      opensOnLabel: win.opensOnLabel,
+      closesOnLabel: win.closesOnLabel,
       dispatched: dispatch.dispatched,
       reason: dispatch.reason ?? null,
     });
@@ -760,6 +780,7 @@ router.get('/regeneration-preview', async (req, res) => {
   }
 });
 
+// GET /api/calendar/posts : publications, thèmes, fuseau, fenêtres par semaine (windows) et sujets périmés.
 router.get('/posts', async (req, res) => {
   const range = parseRange(req);
   if (range.error) return res.status(400).json({ success: false, error: range.error });
@@ -790,7 +811,15 @@ router.get('/posts', async (req, res) => {
       subject_stale: isStale(p, subjectOf(p.post_date)),
     }));
 
-    res.json({ success: true, from: range.from, to: range.to, themes, timezone, posts });
+    res.json({
+      success: true,
+      from: range.from,
+      to: range.to,
+      themes,
+      timezone,
+      windows: windowsForRange(range.from, range.to),
+      posts,
+    });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
   }
@@ -860,6 +889,10 @@ router.post('/posts', async (req, res) => {
   }
 });
 
+// PUT /api/calendar/posts/:id
+// Changement de brief : « retouche » ne purge rien ; « fond » purge la ligne et réécrit le brief.
+// La réponse renvoie generation.reset (true quand la purge a eu lieu) pour que l'interface
+// recharge légende et prompts uniquement dans ce cas.
 router.put('/posts/:id', async (req, res) => {
   if (!UUID_RE.test(req.params.id)) return res.status(400).json({ success: false, error: 'Identifiant invalide.' });
 
@@ -942,11 +975,11 @@ router.put('/posts/:id', async (req, res) => {
     let generation = null;
     if (briefChanged) {
       if (current.status === 'programme') {
-        generation = { skipped: 'Brief enregistré. Publication programmée : annulez la programmation pour réécrire le contenu.' };
+        generation = { reset: false, skipped: 'Brief enregistré. Publication programmée : annulez la programmation pour réécrire le contenu.' };
       } else if (current.is_adhoc || current.is_short) {
-        generation = { skipped: 'Brief enregistré. Publication hors plan ou short : rédigée à la main.' };
+        generation = { reset: false, skipped: 'Brief enregistré. Publication hors plan ou short : rédigée à la main.' };
       } else if (briefMode === 'retouche') {
-        generation = { skipped: 'Brief retouché. Légende, script et prompts conservés.' };
+        generation = { reset: false, skipped: 'Brief retouché. Légende, script et prompts conservés.' };
       } else {
         generation = { reset: true, weekStart: startOfWeek(current.post_date), mode: 'fond' };
       }
