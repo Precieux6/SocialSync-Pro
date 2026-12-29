@@ -34,7 +34,14 @@ import {
 } from '../services/weekProgress.js';
 import { countPlanned } from '../services/contentPlanner.js';
 import { startShortsJob } from '../services/shortsJobs.js';
-import { genOpensOn, isGenerationOpen, opensOnLabel } from '../services/generationWindow.js';
+import {
+  genOpensOn,
+  genClosesOn,
+  isBriefOpen,
+  isGenerationOpen,
+  opensOnLabel,
+  closesOnLabel,
+} from '../services/generationWindow.js';
 import { looksComplete } from '../services/textGuards.js';
 import { FORMATS } from '../config/formats.js';
 
@@ -57,7 +64,7 @@ const LONG_FORMAT = 'Vidéo long format';
 const TAIL_HASHTAGS_RE = /(?:\s*#[\p{L}\p{N}_]+)+\s*$/u;
 const CAPTION_INCOMPLETE_MSG =
   "La légende semble coupée en fin de texte. Terminez-la (ou retirez le fragment) avant d'enregistrer.";
-// Modes de modification du brief : retouche (contenu conservé) ou changement de fond (contenu réécrit)
+// Modes de modification du brief : retouche (contenu conservé) ou changement de fond (contenu purgé et réécrit)
 const BRIEF_MODES = ['retouche', 'fond'];
 
 const THEME_EDITORS = requireRole('Propriétaire', 'Éditeur', 'Community Manager');
@@ -222,7 +229,7 @@ async function dispatchJob(job) {
 const dispatchWeekJobs = () => dispatchJob('week-jobs');
 
 // Vrai si les thématiques du jour de cette semaine sont en cours de proposition.
-// Tant que c'est vrai, la rédaction ne démarre pas : elle utiliserait des sujets incomplets.
+// Tant que c'est vrai, le brief et le contenu ne démarrent pas : ils utiliseraient des sujets incomplets.
 async function strategyPending(db, ownerId, weekStart) {
   const { data, error } = await db
     .from('weeks_themes')
@@ -271,10 +278,12 @@ async function openWeekRequest(db, ownerId, weekStart, userId = ownerId) {
   return now;
 }
 
-// Demande la rédaction d'une semaine dont la fenêtre est ouverte, puis la lance.
+// Demande la rédaction d'une semaine, uniquement quand c'est permis.
+// Le brief (étape « brief ») est traité dès que le thème est saisi, dans la fenêtre de brief.
+// Le contenu complet (légende, script, visuels) n'est demandé que dans la fenêtre vendredi-dimanche.
 // Refusée tant que les thématiques du jour sont en cours de proposition.
 async function requestWeekRegeneration(db, ownerId, weekStart, userId = ownerId) {
-  if (!isGenerationOpen(weekStart)) return { dispatched: false, reason: 'fenêtre non ouverte' };
+  if (!isBriefOpen(weekStart)) return { dispatched: false, reason: 'semaine écoulée' };
   if (await strategyPending(db, ownerId, weekStart)) {
     return { dispatched: false, reason: 'thématiques en cours de proposition' };
   }
@@ -304,6 +313,16 @@ const idleProgress = () => ({
   events: [],
 });
 
+// Bloc de fenêtre renvoyé au client : brief et contenu complet, avec leurs dates.
+const windowInfo = (weekStart) => ({
+  briefOpen: isBriefOpen(weekStart),
+  open: isGenerationOpen(weekStart),
+  opensOn: genOpensOn(weekStart),
+  opensOnLabel: opensOnLabel(weekStart),
+  closesOn: genClosesOn(weekStart),
+  closesOnLabel: closesOnLabel(weekStart),
+});
+
 router.get('/themes', async (req, res) => {
   try {
     const { data, error } = await req.db
@@ -322,13 +341,12 @@ router.get('/themes', async (req, res) => {
 // PUT /api/calendar/themes/:weekStart
 // Le thème de la semaine :
 //  1. est enregistré ;
-//  2. arrête toute rédaction en cours de la semaine et efface les thématiques proposées par l'agent ;
-//  3. demande les thématiques du jour de cette seule semaine (strategy-job). La rédaction n'est PAS lancée ici :
-//     elle démarre quand l'agent a fini, et seulement dans la fenêtre d'ouverture de la semaine.
+//  2. purge franche du contenu IA de la semaine (lignes, déclinaisons, shorts, vidéos R2) ;
+//  3. demande les thématiques du jour de cette semaine (strategy-job) ;
+//  4. le brief est écrit ensuite par week-jobs. Le contenu complet attend la fenêtre vendredi-dimanche.
 router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
   const weekStart = String(req.params.weekStart || '');
   const title = String(req.body?.title || '').trim().slice(0, 200);
-  const includeValidated = req.body?.includeValidated === true;
 
   if (!isWeekStart(weekStart)) {
     return res.status(400).json({ success: false, error: 'Date de semaine invalide (un lundi au format AAAA-MM-JJ).' });
@@ -375,18 +393,18 @@ router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
       .single();
     if (error) return res.status(500).json({ success: false, error: error.message });
 
-    let reset = { reset: 0, skippedValidated: 0 };
+    let purge = { reset: 0, skippedValidated: 0 };
     let clearedDailyThemes = 0;
     if (weekOpen) {
       clearedDailyThemes = await clearAgentDailyThemes(req.db, req.ownerId, from, to);
-      reset = await resetGeneratedPostsDetailed(req.db, req.ownerId, { from, to, includeValidated });
+      purge = await resetGeneratedPostsDetailed(req.db, req.ownerId, { from, to });
     }
 
     let dispatch = { dispatched: false, reason: 'semaine écoulée' };
     if (weekOpen) dispatch = await dispatchJob('strategy-job');
 
     const message = weekOpen
-      ? 'Thème enregistré. Les thématiques du jour sont en cours de proposition. La rédaction démarrera une fois celles-ci proposées, dans la fenêtre d’ouverture de la semaine.'
+      ? 'Thème enregistré. Le contenu existant de la semaine a été supprimé. Les thématiques du jour sont en cours de proposition : le brief sera écrit ensuite, et le contenu complet du vendredi au dimanche.'
       : 'Thème enregistré. Cette semaine est écoulée : aucune thématique n’a été proposée.';
 
     res.json({
@@ -399,13 +417,11 @@ router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
           dispatched: dispatch.dispatched,
           reason: dispatch.reason ?? null,
         },
-        reset: reset.reset,
-        skippedValidated: reset.skippedValidated,
+        purged: purge.reset,
         clearedDailyThemes,
         from: weekOpen ? from : null,
         to: weekOpen ? to : null,
-        opensOn: genOpensOn(weekStart),
-        opensOnLabel: opensOnLabel(weekStart),
+        window: windowInfo(weekStart),
         started: weekStarted(weekStart),
         weekStart,
         message,
@@ -417,20 +433,20 @@ router.put('/themes/:weekStart', THEME_EDITORS, async (req, res) => {
 });
 
 // POST /api/calendar/themes/:weekStart/request : ouvre la demande de rédaction (bouton « Rédiger »).
-// Refusée tant que les thématiques du jour de la semaine ne sont pas proposées.
+// Le brief est accepté dans la fenêtre de brief. Le contenu complet n'est accepté que vendredi-dimanche.
 router.post('/themes/:weekStart/request', THEME_EDITORS, async (req, res) => {
   const weekStart = String(req.params.weekStart || '');
   if (!isWeekStart(weekStart)) {
     return res.status(400).json({ success: false, error: 'Date de semaine invalide.' });
   }
-  if (activeFrom(weekStart) > endOfWeek(weekStart)) {
+  if (!isBriefOpen(weekStart)) {
     return res.status(409).json({ success: false, error: 'Cette semaine est écoulée : rien à rédiger.' });
   }
   if (!isGenerationOpen(weekStart)) {
     return res.status(409).json({
       success: false,
       code: 'GENERATION_NOT_OPEN',
-      error: `La rédaction de cette semaine s'ouvre ${opensOnLabel(weekStart)}.`,
+      error: `Le contenu complet de cette semaine se rédige du ${opensOnLabel(weekStart)} au ${closesOnLabel(weekStart)}. Le brief, lui, est déjà écrit dès la saisie du thème.`,
     });
   }
 
@@ -471,11 +487,7 @@ router.get('/themes/:weekStart/progress', async (req, res) => {
 
   try {
     const row = await loadWeekRow(req.db, req.ownerId, weekStart);
-    const generation = {
-      open: isGenerationOpen(weekStart),
-      opensOn: genOpensOn(weekStart),
-      opensOnLabel: opensOnLabel(weekStart),
-    };
+    const generation = windowInfo(weekStart);
 
     if (!row?.gen_requested_at) {
       return res.json({
@@ -504,7 +516,7 @@ router.get('/themes/:weekStart/progress', async (req, res) => {
       requestedAt: row.gen_requested_at,
       doneAt: row.gen_done_at,
       canStop: running,
-      canResume: resumable && generation.open && activeFrom(weekStart) <= endOfWeek(weekStart),
+      canResume: resumable && generation.briefOpen,
       generation,
       progress: {
         ...current,
@@ -563,15 +575,8 @@ router.post('/themes/:weekStart/resume', THEME_EDITORS, async (req, res) => {
   if (!isWeekStart(weekStart)) {
     return res.status(400).json({ success: false, error: 'Date de semaine invalide.' });
   }
-  if (activeFrom(weekStart) > endOfWeek(weekStart)) {
+  if (!isBriefOpen(weekStart)) {
     return res.status(409).json({ success: false, error: 'Cette semaine est écoulée : rien à reprendre.' });
-  }
-  if (!isGenerationOpen(weekStart)) {
-    return res.status(409).json({
-      success: false,
-      code: 'GENERATION_NOT_OPEN',
-      error: `La rédaction de cette semaine s'ouvre ${opensOnLabel(weekStart)}.`,
-    });
   }
 
   try {
@@ -666,7 +671,7 @@ router.get('/daily-themes/:date', async (req, res) => {
 });
 
 // PUT /api/calendar/daily-themes/:date
-// Thématique saisie à la main : enregistrée, remise à neuf du seul jour concerné, puis rédaction relancée si possible.
+// Thématique saisie à la main : enregistrée, purge franche du seul jour concerné, puis brief relancé si possible.
 router.put('/daily-themes/:date', THEME_EDITORS, async (req, res) => {
   const date = String(req.params.date || '');
   if (!isValidIsoDate(date)) return res.status(400).json({ success: false, error: 'Date invalide.' });
@@ -678,7 +683,6 @@ router.put('/daily-themes/:date', THEME_EDITORS, async (req, res) => {
   }
 
   const title = String(req.body?.title || '').trim().slice(0, 200);
-  const includeValidated = req.body?.includeValidated === true;
 
   try {
     if (title) {
@@ -703,23 +707,18 @@ router.put('/daily-themes/:date', THEME_EDITORS, async (req, res) => {
     }
 
     const weekStart = startOfWeek(date);
-    const reset = await resetGeneratedPostsDetailed(req.db, req.ownerId, {
-      from: date,
-      to: date,
-      includeValidated,
-    });
+    const purge = await resetGeneratedPostsDetailed(req.db, req.ownerId, { from: date, to: date });
     const dispatch = await requestWeekRegeneration(req.db, req.ownerId, weekStart, req.user.id);
 
     res.json({
       success: true,
       date,
       dailyTheme: title || null,
-      reset: reset.reset,
-      skippedValidated: reset.skippedValidated,
+      purged: purge.reset,
       weekStart,
-      genOpen: isGenerationOpen(weekStart),
-      opensOn: genOpensOn(weekStart),
+      window: windowInfo(weekStart),
       dispatched: dispatch.dispatched,
+      reason: dispatch.reason ?? null,
     });
   } catch (err) {
     res.status(500).json({ success: false, error: err.message });
@@ -748,7 +747,7 @@ router.get('/regeneration-preview', async (req, res) => {
     return res.status(400).json({ success: false, error: 'weekStart ou date requis.' });
   }
 
-  const empty = { total: 0, validated: 0, scheduled: 0, published: 0, manualEdited: 0, shortsProtected: 0 };
+  const empty = { total: 0, withVideo: 0, scheduled: 0, published: 0, manualEdited: 0, shortsProtected: 0 };
   if (from > to || from < today) {
     return res.json({ success: true, from: null, to: null, counts: empty });
   }
@@ -867,7 +866,7 @@ router.put('/posts/:id', async (req, res) => {
   const b = req.body || {};
   const patch = {};
 
-  // Mode du brief : « retouche » garde le contenu, « fond » le réécrit. Par défaut : retouche (aucune perte).
+  // Mode du brief : « retouche » garde le contenu, « fond » le purge et le réécrit. Par défaut : retouche.
   const briefMode = BRIEF_MODES.includes(b.brief_mode) ? b.brief_mode : 'retouche';
 
   if (b.brief !== undefined) patch.brief = String(b.brief).trim().slice(0, 5000);
@@ -939,8 +938,7 @@ router.put('/posts/:id', async (req, res) => {
 
     if (briefChanged && patch.brief) patch.brief_manual_at = now;
 
-    // Réécriture du contenu : uniquement pour un « changement de fond », et seulement si le contenu
-    // n'a pas été modifié à la main et n'est pas programmé. Une retouche ne réécrit jamais rien.
+    // Réécriture du contenu : uniquement pour un « changement de fond ». Une retouche ne purge jamais rien.
     let generation = null;
     if (briefChanged) {
       if (current.status === 'programme') {
@@ -949,16 +947,14 @@ router.put('/posts/:id', async (req, res) => {
         generation = { skipped: 'Brief enregistré. Publication hors plan ou short : rédigée à la main.' };
       } else if (briefMode === 'retouche') {
         generation = { skipped: 'Brief retouché. Légende, script et prompts conservés.' };
-      } else if (current.manual_edited_at || contentTouched) {
-        generation = { skipped: "Brief enregistré. Contenu modifié à la main : il n'a pas été réécrit." };
       } else {
         generation = { reset: true, weekStart: startOfWeek(current.post_date), mode: 'fond' };
       }
     }
 
     if (generation?.reset) {
-      // Changement de fond : les champs rédigés par l'IA sont effacés, puis réécrits.
-      // La validation est retirée : le nouveau contenu doit être relu.
+      // Changement de fond : la ligne est purgée (contenu IA, déclinaisons, vidéo), puis réécrite.
+      // La validation disparaît avec le contenu. Les autres champs saisis (brief, vidéo) suivent le même sort.
       for (const k of AI_KEYS) delete patch[k];
       patch.reviewed_at = null;
     } else if (contentTouched) {
@@ -983,20 +979,21 @@ router.put('/posts/:id', async (req, res) => {
     if (generation?.reset) {
       await resetGeneratedPost(req.db, req.ownerId, req.params.id);
       post = (await loadPost(req, req.params.id)) || data;
-      if (isGenerationOpen(generation.weekStart)) {
+      if (isBriefOpen(generation.weekStart)) {
         const dispatch = await requestWeekRegeneration(req.db, req.ownerId, generation.weekStart, req.user.id);
         generation = { ...generation, queued: dispatch.dispatched !== false, dispatched: dispatch.dispatched };
         if (dispatch.reason === 'thématiques en cours de proposition') {
           generation.message = 'Brief enregistré. La réécriture reprendra quand les thématiques du jour seront proposées.';
+        } else if (isGenerationOpen(generation.weekStart)) {
+          generation.message = 'Brief enregistré. Le contenu sera réécrit à partir du nouveau brief.';
         } else {
-          generation.message = 'Brief enregistré. Légende, script et prompts seront réécrits à partir du nouveau brief.';
+          generation.message = `Brief enregistré. Le brief est écrit maintenant ; le contenu complet se rédige du ${opensOnLabel(generation.weekStart)} au ${closesOnLabel(generation.weekStart)}.`;
         }
       } else {
         generation = {
           ...generation,
           queued: false,
-          opensOn: genOpensOn(generation.weekStart),
-          message: `Contenu réinitialisé. La rédaction de cette semaine s'ouvre ${opensOnLabel(generation.weekStart)}.`,
+          message: 'Contenu purgé. Cette semaine est écoulée : rien n’est réécrit.',
         };
       }
     }
