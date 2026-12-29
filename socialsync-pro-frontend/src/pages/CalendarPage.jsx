@@ -44,6 +44,20 @@ const badgeOf = (post) => {
   };
 };
 
+// Fenêtre d'une semaine, telle que renvoyée par le serveur dans le statut ou la réponse de rédaction.
+// briefOpen : le brief peut être écrit. open : le contenu complet peut être rédigé (vendredi à dimanche).
+const windowLabelOf = (win) => {
+  if (!win) return null;
+  if (win.open) return { text: 'Rédaction complète ouverte', style: 'text-emerald-700' };
+  if (win.briefOpen) {
+    return {
+      text: `Brief possible · rédaction complète à partir du ${shortDate(win.opensOn)}`,
+      style: 'text-stone-600',
+    };
+  }
+  return { text: 'Semaine écoulée', style: 'text-stone-400' };
+};
+
 const shiftMonthAnchor = (iso, delta) => {
   const d = new Date(`${iso}T00:00:00Z`);
   return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + delta, 1)).toISOString().slice(0, 10);
@@ -100,7 +114,8 @@ function ThemeProposalsPanel({ state, busy, onPick, onClose }) {
       </div>
 
       <p className="text-[10px] text-stone-500">
-        Le thème choisi remplace le thème actuel de la semaine. Les thématiques du jour sont ensuite proposées pour cette semaine.
+        Le thème choisi remplace le thème actuel de la semaine. Les contenus déjà rédigés pour l'ancien thème sont effacés
+        et seront réécrits. Le brief des jours de la semaine est ensuite proposé.
       </p>
     </div>
   );
@@ -171,6 +186,8 @@ export default function CalendarPage({ notify }) {
 
   const [posts, setPosts] = useState([]);
   const [themes, setThemes] = useState({});
+  // Fenêtres par semaine : { [weekStart]: { briefOpen, open, opensOn, closesOn } }, renvoyées par le serveur
+  const [windows, setWindows] = useState({});
   const [timezone, setTimezone] = useState('Europe/Paris');
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState(null);
@@ -203,6 +220,7 @@ export default function CalendarPage({ notify }) {
       const r = await api.calendar.posts(from, to);
       setPosts(r.posts || []);
       setThemes(r.themes || {});
+      setWindows(r.windows || {});
       setTimezone(r.timezone || 'Europe/Paris');
     } catch (e) {
       setLoadError(e.message);
@@ -253,8 +271,9 @@ export default function CalendarPage({ notify }) {
     ? `Du ${dayMonth(from)} au ${dayMonth(to)} ${to.slice(0, 4)}`
     : `${MONTH_NAMES[Number(anchor.slice(5, 7)) - 1]} ${anchor.slice(0, 4)}`;
 
-  // Rédaction d'une semaine : ouvre d'abord la demande côté serveur (sinon ni progression ni reprise),
-  // puis enchaîne les étapes. Arrêt à la première erreur, à la fin, ou si la rédaction ne peut pas avancer.
+  // Rédaction complète d'une semaine. Ne se lance que dans la fenêtre vendredi-dimanche.
+  // Le brief, lui, est écrit automatiquement dès la saisie du thème : ce bouton ne le déclenche pas.
+  // Arrêt à la première erreur, à la fin, ou si la rédaction ne peut pas avancer.
   const generateWeek = useCallback(async (weekStart) => {
     setBusyWeek(weekStart);
     setProgress({ weekStart, date: null, label: null, produced: 0 });
@@ -299,9 +318,9 @@ export default function CalendarPage({ notify }) {
       }
 
       if (!opened) {
-        notify(`La rédaction de la semaine du ${shortDate(weekStart)} s'ouvrira à sa date d'ouverture.`);
+        notify(`La rédaction complète de la semaine du ${shortDate(weekStart)} s'ouvre le vendredi précédent. Le brief, lui, est déjà écrit.`);
       } else if (skipped === 'hors_fenetre') {
-        notify(`La rédaction de la semaine du ${shortDate(weekStart)} n'est pas encore ouverte.`);
+        notify(`La rédaction complète de la semaine du ${shortDate(weekStart)} n'est pas encore ouverte.`);
       } else if (skipped === 'budget') {
         notify('Temps imparti atteint. Relancez « Rédiger » pour poursuivre.');
       } else if (failed > 0) {
@@ -321,7 +340,8 @@ export default function CalendarPage({ notify }) {
   }, [load, notify]);
 
   // Enregistrement du thème. Un titre passé en argument (proposition choisie) remplace la saisie.
-  // Le serveur propose ensuite les thématiques du jour de cette semaine ; la rédaction démarre après.
+  // Le serveur efface les contenus de l'ancien thème, propose les thématiques du jour puis écrit le brief.
+  // Le contenu complet n'est pas lancé ici : il attend la fenêtre vendredi-dimanche.
   const saveTheme = async (weekStart, forcedTitle = null) => {
     const title = String(forcedTitle ?? draftTitle).trim();
     if (!title) return;
@@ -332,12 +352,7 @@ export default function CalendarPage({ notify }) {
       await load();
 
       const g = r?.generation || {};
-      if (g.queued) {
-        notify(`Thème enregistré. Génération de la semaine du ${shortDate(weekStart)} en cours...`);
-        await generateWeek(weekStart);
-      } else {
-        notify(g.message || `Thème de la semaine du ${shortDate(weekStart)} enregistré.`);
-      }
+      notify(g.message || `Thème de la semaine du ${shortDate(weekStart)} enregistré.`);
     } catch (e) {
       notify(e.message);
     }
@@ -436,6 +451,7 @@ export default function CalendarPage({ notify }) {
           {weeks.map((week) => {
             const title = themes[week.weekStart];
             const busy = busyWeek === week.weekStart;
+            const win = windowLabelOf(windows[week.weekStart]);
             return (
               <div key={week.weekStart} className="space-y-2 border-b border-[#E2D5C3] pb-4 last:border-b-0">
                 <div className="flex flex-wrap items-center justify-between gap-3">
@@ -464,6 +480,7 @@ export default function CalendarPage({ notify }) {
                       <h3 className={`font-serif font-bold text-base uppercase tracking-wide truncate ${title ? 'text-stone-900' : 'text-stone-400 italic normal-case'}`}>
                         {title || NO_THEME}
                       </h3>
+                      {win && <p className={`text-[10px] font-bold ${win.style}`}>{win.text}</p>}
                     </div>
                   )}
 
@@ -495,7 +512,7 @@ export default function CalendarPage({ notify }) {
                       <button
                         onClick={() => generateWeek(week.weekStart)}
                         disabled={busyWeek !== null}
-                        title="Rédige les publications vides de cette semaine (brief, script, légende, visuels)"
+                        title="Rédige le contenu complet des publications vides (légende, script, visuels). Disponible du vendredi au dimanche précédant la semaine."
                         className="bg-stone-900 text-amber-200 hover:bg-stone-800 text-xs font-bold px-3 py-1.5 rounded-full disabled:opacity-50"
                       >
                         {busy ? 'En cours...' : 'Rédiger 🤖'}
@@ -573,6 +590,9 @@ export default function CalendarPage({ notify }) {
                               <span className={`inline-block mt-0.5 text-[9px] font-bold px-1.5 py-0.5 rounded-full border ${badge.style}`}>
                                 {badge.label}
                               </span>
+                              {post.subject_stale && (
+                                <span className="block text-[9px] font-bold text-amber-700 mt-0.5">Sujet modifié</span>
+                              )}
                               {post.scheduled_at && post.status === 'programme' && (
                                 <span className="block text-[9px] text-stone-500 mt-0.5">
                                   {new Date(post.scheduled_at).toLocaleString('fr-FR', {
