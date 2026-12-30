@@ -6,6 +6,8 @@
 // Les liens et les anciens call-to-action ne sont jamais repris : le seul call-to-action utilisé est
 // celui de la section Call-to-action de l'espace, reformulé pour coller au post sans en changer le sens.
 // Une légende déjà remplie n'est jamais écrasée, sauf si le sujet du jour a changé (ai_subject différent).
+// Verrou par champ : une légende listée dans manual_fields (saisie à la main) n'est jamais réécrite,
+// même si le sujet a changé.
 // Le modèle hebdomadaire du créneau (references) fixe la forme de la légende : ton, structure, longueur.
 // Il ne fournit jamais le contenu.
 import Anthropic from '@anthropic-ai/sdk';
@@ -162,11 +164,11 @@ export function isRunning(journal) {
     && Date.now() - Date.parse(journal.updatedAt || 0) < RUN_STALE_MS;
 }
 
-// Lecture de la légende et du sujet enregistrés, pour décider de l'écriture
+// Lecture de la légende, du sujet, du statut et des champs verrouillés, pour décider de l'écriture
 async function readCurrent(db, ownerId, postId) {
   const { data, error } = await db
     .from('editorial_posts')
-    .select('caption, ai_subject, status')
+    .select('caption, ai_subject, status, manual_fields')
     .eq('id', postId)
     .eq('owner_id', ownerId)
     .maybeSingle();
@@ -174,8 +176,15 @@ async function readCurrent(db, ownerId, postId) {
   return data;
 }
 
-// Vrai si la légende peut être remplacée : elle est vide, ou le sujet du jour a changé depuis sa rédaction
+// Vrai si la légende est verrouillée par la saisie à la main : elle ne doit jamais être réécrite.
+export function isCaptionLocked(current) {
+  return Array.isArray(current?.manual_fields) && current.manual_fields.includes('caption');
+}
+
+// Vrai si la légende peut être remplacée : elle est vide, ou le sujet du jour a changé depuis sa rédaction.
+// Une légende verrouillée (manual_fields) ne peut jamais être remplacée, quel que soit le sujet.
 export function canReplaceCaption(current, subject) {
+  if (isCaptionLocked(current)) return false;
   const empty = !String(current?.caption || '').trim();
   const subjectChanged = (current?.ai_subject ?? null) !== (subject ?? null);
   return empty || subjectChanged;
@@ -237,6 +246,7 @@ async function writeOnce({ apiKey, post, subject, script, brief, others, ctas, r
  * references : modèle hebdomadaire du créneau (caption_example, note), déjà nettoyé. Facultatif.
  * Retourne { ok, caption?, reason?, journal }. Le journal est enregistré à chaque étape.
  * reason : NO_SCRIPT, NO_SOURCE, AUTH (clé refusée), AI (erreur transitoire), TIME, REJECTED, SAVE, KEPT.
+ * KEPT couvre aussi une légende verrouillée (manual_fields) : elle n'est jamais réécrite.
  */
 export async function generateCaptionFromScript({
   db, ownerId, apiKey, post, subject, ctas, references = null, budgetMs = 50_000,
@@ -291,7 +301,7 @@ export async function generateCaptionFromScript({
   const brief = String(post.brief || '').trim();
   const source = scripted ? script : brief;
 
-  await say('info', `Démarrage : légende « ${post.format} » du ${post.post_date }.`, 'Démarrage', 5);
+  await say('info', `Démarrage : légende « ${post.format} » du ${post.post_date}.`, 'Démarrage', 5);
 
   if (scripted && !script) {
     await say('error', 'Aucun script : rédigez d’abord le script de cette publication. La légende en dépend.', 'Arrêt', 0);
@@ -304,10 +314,18 @@ export async function generateCaptionFromScript({
     return { ok: false, reason: 'NO_SOURCE', journal };
   }
 
-  // Vérification préalable : une légende remplie au sujet inchangé n'est pas réécrite (aucun appel à Claude)
+  // Vérification préalable : une légende verrouillée, ou remplie au sujet inchangé, n'est pas réécrite
   const current = await readCurrent(db, ownerId, post.id);
   if (current && !canReplaceCaption(current, subject)) {
-    await say('info', 'Légende déjà remplie et sujet inchangé : la légende existante est conservée.', 'Terminé', 100);
+    const locked = isCaptionLocked(current);
+    await say(
+      'info',
+      locked
+        ? 'Légende saisie à la main (verrouillée) : elle est conservée.'
+        : 'Légende déjà remplie et sujet inchangé : la légende existante est conservée.',
+      'Terminé',
+      100,
+    );
     await finish('termine');
     return { ok: false, reason: 'KEPT', journal };
   }
@@ -434,10 +452,10 @@ export async function generateCaptionFromScript({
     const now = new Date().toISOString();
 
     // Écriture conditionnelle sur la valeur relue juste avant : la légende n'est remplacée que si
-    // la lecture montre qu'elle est vide ou que le sujet a changé. Aucune interpolation dans un filtre.
+    // la lecture montre qu'elle est vide ou que le sujet a changé, et qu'elle n'est pas verrouillée.
     const latest = await readCurrent(db, ownerId, post.id);
     if (latest && !canReplaceCaption(latest, subject)) {
-      await say('info', 'Légende remplie à la main pendant la rédaction : elle est conservée.', 'Terminé', 100);
+      await say('info', 'Légende saisie à la main pendant la rédaction : elle est conservée.', 'Terminé', 100);
       await finish('termine');
       return { ok: false, reason: 'KEPT', journal };
     }
