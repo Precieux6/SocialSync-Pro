@@ -86,17 +86,26 @@ app.options('*', cors(corsOptions));
 app.use(express.json({ limit: '200kb' }));
 app.use(express.urlencoded({ extended: true }));
 
-// Limite globale par adresse IP (une page charge une vingtaine de requêtes).
-// Les routes internes ne sont pas comptées : elles sont protégées par CRON_SECRET.
+// Limite globale par adresse IP. Dimensionnée pour le polling des panneaux de progression
+// (environ 30 requêtes par minute pendant une rédaction) avec une marge pour l'usage normal.
+// Les routes internes (CRON_SECRET) et les lectures de suivi (GET, authentifiées, sans appel IA)
+// ne sont pas comptées : elles ne peuvent pas être utilisées pour consommer du budget IA.
 const globalLimiter = createLimiter({
   name: 'global',
-  limit: 300,
+  limit: 1200,
   windowMs: 15 * 60 * 1000,
   message: 'Trop de requêtes. Réessayez dans quelques minutes.',
 });
 const SKIP_GLOBAL_PREFIXES = ['/api/internal'];
+const SKIP_GLOBAL_READS = [
+  /^\/api\/ai\/status(\?|$)/,
+  /^\/api\/ai\/posts\/[^/]+\/journal(\?|$)/,
+  /^\/api\/calendar\/themes\/[^/]+\/progress(\?|$)/,
+  /^\/api\/calendar\/posts\/[^/]+\/status(\?|$)/,
+];
 app.use('/api/', (req, res, next) => {
   if (SKIP_GLOBAL_PREFIXES.some((p) => req.originalUrl.startsWith(p))) return next();
+  if (req.method === 'GET' && SKIP_GLOBAL_READS.some((re) => re.test(req.originalUrl))) return next();
   return globalLimiter(req, res, next);
 });
 
