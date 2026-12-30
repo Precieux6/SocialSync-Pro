@@ -75,6 +75,15 @@ const CONTENT_EDITORS = ['Propriétaire', 'Éditeur', 'Community Manager'];
 const AI_KEYS = ['caption', 'image_prompt', 'thumbnail_prompt', 'first_comment', 'tags', 'script', 'slides'];
 const HUMAN_KEYS = [...AI_KEYS, 'media_urls', 'video_url'];
 
+// Clés d'éditorial suivies par le verrou par champ (manual_fields). Les noms correspondent aux colonnes.
+const LOCKABLE_KEYS = ['caption', 'script', 'image_prompt', 'thumbnail_prompt', 'first_comment', 'tags', 'slides', 'media_urls', 'video_url'];
+
+const addDays = (iso, n) => {
+  const d = new Date(`${iso}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+};
+
 // Légende saisie à la main : vrai si elle est coupée en fin de texte.
 const captionIncomplete = (caption) => {
   const text = String(caption ?? '').trim();
@@ -301,6 +310,17 @@ const emptyish = (v) => v === null || v === undefined || v === '' || (Array.isAr
 const sameContent = (a, b) =>
   JSON.stringify(emptyish(a) ? null : a) === JSON.stringify(emptyish(b) ? null : b);
 
+// Champs réellement modifiés à la main : présents dans la requête, avec une valeur différente de l'existante.
+// Ne retient que les clés verrouillables. Sert à alimenter manual_fields.
+const changedManualFields = (patch, current) =>
+  LOCKABLE_KEYS.filter((k) => k in patch && !sameContent(patch[k], current[k]));
+
+// Fusion sans doublon des champs verrouillés existants et des nouveaux.
+const mergeManualFields = (existing, added) => {
+  const base = Array.isArray(existing) ? existing : [];
+  return [...new Set([...base, ...added])];
+};
+
 const weekStarted = (weekStart) => weekStart <= parisToday();
 
 const idleProgress = () => ({
@@ -330,12 +350,6 @@ const windowsForRange = (from, to) => {
     out[ws] = windowInfo(ws);
   }
   return out;
-};
-
-const addDays = (iso, n) => {
-  const d = new Date(`${iso}T00:00:00Z`);
-  d.setUTCDate(d.getUTCDate() + n);
-  return d.toISOString().slice(0, 10);
 };
 
 router.get('/themes', async (req, res) => {
@@ -891,6 +905,7 @@ router.post('/posts', async (req, res) => {
 
 // PUT /api/calendar/posts/:id
 // Changement de brief : « retouche » ne purge rien ; « fond » purge la ligne et réécrit le brief.
+// Toute saisie directe d'un champ éditorial l'ajoute à manual_fields (verrou par champ).
 // La réponse renvoie generation.reset (true quand la purge a eu lieu) pour que l'interface
 // recharge légende et prompts uniquement dans ce cas.
 router.put('/posts/:id', async (req, res) => {
@@ -987,11 +1002,15 @@ router.put('/posts/:id', async (req, res) => {
 
     if (generation?.reset) {
       // Changement de fond : la ligne est purgée (contenu IA, déclinaisons, vidéo), puis réécrite.
-      // La validation disparaît avec le contenu. Les autres champs saisis (brief, vidéo) suivent le même sort.
+      // La validation et le verrou par champ disparaissent avec le contenu.
       for (const k of AI_KEYS) delete patch[k];
       patch.reviewed_at = null;
+      patch.manual_fields = [];
     } else if (contentTouched) {
+      // Saisie directe : marquage de la publication et verrou par champ, sans doublon.
+      const touched = changedManualFields(patch, current);
       patch.manual_edited_at = now;
+      patch.manual_fields = mergeManualFields(current.manual_fields, touched);
       if (current.ai_generated_at) patch.reviewed_at = null;
     }
     patch.updated_at = now;
