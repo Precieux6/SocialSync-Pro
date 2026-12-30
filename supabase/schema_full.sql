@@ -545,17 +545,27 @@ begin
     raise exception 'Le nouveau propriétaire doit être membre actif de l''espace';
   end if;
 
+  -- Fusion : supprime aussi les lignes « soi-même » de A et B, recréées ci-dessous
   report := public._merge_space(p_space, p_new_owner);
 
+  -- Nouveau propriétaire : propriétaire de son propre espace
   insert into public.memberships (user_id, owner_id, role, status)
   values (p_new_owner, p_new_owner, 'Propriétaire', 'active')
   on conflict (user_id, owner_id)
     do update set role = 'Propriétaire', status = 'active';
 
+  -- Ancien propriétaire : membre de l'espace du nouveau propriétaire
   insert into public.memberships (user_id, owner_id, role, status)
   values (me, p_new_owner, p_old_role, 'active')
   on conflict (user_id, owner_id)
     do update set role = excluded.role, status = 'active';
+
+  -- Ancien propriétaire : ligne « removed » sur son propre identifiant, pour ne plus obtenir
+  -- le rôle implicite de propriétaire sur cet espace (désormais fusionné)
+  insert into public.memberships (user_id, owner_id, role, status)
+  values (me, me, 'Propriétaire', 'removed')
+  on conflict (user_id, owner_id)
+    do update set role = 'Propriétaire', status = 'removed';
 
   return report || jsonb_build_object(
     'nouveau_proprietaire', p_new_owner,
@@ -751,6 +761,7 @@ CREATE TABLE IF NOT EXISTS "public"."editorial_posts" (
     "brief_manual_at" timestamp with time zone,
     "gen_journal" "jsonb" DEFAULT '{}'::"jsonb" NOT NULL,
     "brief_edited_at" timestamp with time zone,
+    "manual_fields" "text"[] DEFAULT '{}'::"text"[] NOT NULL,
     CONSTRAINT "editorial_posts_day_index_check" CHECK ((("day_index" >= 0) AND ("day_index" <= 6))),
     CONSTRAINT "editorial_posts_format_check" CHECK (("format" = ANY (ARRAY['Photo'::"text", 'Carrousel'::"text", 'Story'::"text", 'Question'::"text", 'Vidéo courte'::"text", 'Vidéo long format'::"text", 'Séance YouTube'::"text", 'Live'::"text"]))),
     CONSTRAINT "editorial_posts_platform_check" CHECK (("platform" = ANY (ARRAY['instagram'::"text", 'facebook'::"text", 'youtube'::"text", 'tiktok'::"text"]))),
@@ -760,6 +771,10 @@ CREATE TABLE IF NOT EXISTS "public"."editorial_posts" (
 
 
 ALTER TABLE "public"."editorial_posts" OWNER TO "postgres";
+
+
+COMMENT ON COLUMN "public"."editorial_posts"."manual_fields" IS 'Champs corrigés à la main (ex. caption, script). Un champ listé n''est jamais réécrit par l''IA.';
+
 
 
 CREATE TABLE IF NOT EXISTS "public"."editorial_posts_backup_20261205" (
@@ -913,9 +928,9 @@ CREATE TABLE IF NOT EXISTS "public"."memberships" (
     "role" "text" NOT NULL,
     "status" "text" DEFAULT 'active'::"text" NOT NULL,
     "created_at" timestamp with time zone DEFAULT "now"() NOT NULL,
-    CONSTRAINT "memberships_check" CHECK (("user_id" <> "owner_id")),
-    CONSTRAINT "memberships_role_check" CHECK (("role" = ANY (ARRAY['Community Manager'::"text", 'Éditeur'::"text", 'Relecteur / Client'::"text"]))),
-    CONSTRAINT "memberships_status_check" CHECK (("status" = ANY (ARRAY['active'::"text", 'removed'::"text"])))
+    CONSTRAINT "memberships_check" CHECK ((("user_id" <> "owner_id") OR ("role" = 'Propriétaire'::"text") OR ("status" = 'removed'::"text"))),
+    CONSTRAINT "memberships_role_check" CHECK (("role" = ANY (ARRAY['Propriétaire'::"text", 'Community Manager'::"text", 'Éditeur'::"text", 'Relecteur / Client'::"text"]))),
+    CONSTRAINT "memberships_status_check" CHECK (("status" = ANY (ARRAY['active'::"text", 'suspended'::"text", 'removed'::"text"])))
 );
 
 
@@ -928,7 +943,7 @@ CREATE TABLE IF NOT EXISTS "public"."owner_settings" (
     "reference_calendar" "jsonb",
     "updated_at" timestamp with time zone DEFAULT "now"() NOT NULL,
     "social_accounts_encrypted" "text",
-    "auto_generate" boolean DEFAULT true NOT NULL,
+    "auto_generate" boolean DEFAULT false NOT NULL,
     "shorts_plan" "jsonb",
     CONSTRAINT "owner_settings_shorts_plan_check" CHECK ((("shorts_plan" IS NULL) OR (("jsonb_typeof"("shorts_plan") = 'object'::"text") AND ("jsonb_typeof"(("shorts_plan" -> 'slots'::"text")) = 'array'::"text") AND ("jsonb_array_length"(("shorts_plan" -> 'slots'::"text")) <= 10))))
 );
@@ -1391,7 +1406,7 @@ ALTER TABLE ONLY "public"."editorial_posts"
 
 
 ALTER TABLE ONLY "public"."editorial_posts"
-    ADD CONSTRAINT "editorial_posts_source_fk" FOREIGN KEY ("source_post_id") REFERENCES "public"."editorial_posts"("id") ON DELETE SET NULL;
+    ADD CONSTRAINT "editorial_posts_source_fk" FOREIGN KEY ("source_post_id") REFERENCES "public"."editorial_posts"("id") ON DELETE CASCADE;
 
 
 
