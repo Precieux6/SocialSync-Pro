@@ -22,6 +22,28 @@ const formatDuration = (ms) => {
   return `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, '0')}`;
 };
 
+// Bandeau des thématiques du jour : visible même si la semaine ne contient encore aucune publication.
+// Trois états : proposition en cours, proposition terminée (brief à suivre), rien (aucun thème saisi).
+function ThemesBanner({ theme, strategyPending }) {
+  if (strategyPending) {
+    return (
+      <div className="flex items-center gap-2 rounded-xl border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-bold text-amber-800">
+        <span className="inline-block h-2 w-2 animate-pulse rounded-full bg-amber-500" aria-hidden="true" />
+        <span>Thématiques du jour en cours de proposition…</span>
+      </div>
+    );
+  }
+  if (theme) {
+    return (
+      <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-[11px] font-bold text-emerald-800">
+        Thématiques proposées. Le brief de chaque jour sera écrit ensuite.
+      </div>
+    );
+  }
+  return null;
+}
+
+// Durée de la rédaction, lisible
 // Panneau de statut d'une semaine.
 // Réduit par défaut (barre + compte + erreurs), « Détails » ouvre le jour par jour, la clé et le calendrier.
 // Pendant une rédaction (busy : manuelle ; inProgress : file serveur), affiche le contenu en cours,
@@ -55,7 +77,7 @@ export default function AiStatusPanel({ weekStart, notify, autoGenerate = null, 
     wasBusy.current = busy;
   }, [busy, load]);
 
-  const live = busy || Boolean(status?.inProgress);
+  const live = busy || Boolean(status?.inProgress) || Boolean(status?.strategyPending);
   useEffect(() => {
     if (!live) return undefined;
     const timer = setInterval(load, POLL_MS);
@@ -88,12 +110,14 @@ export default function AiStatusPanel({ weekStart, notify, autoGenerate = null, 
 
   if (!status) return <p className="text-[11px] text-stone-500">Chargement du statut IA...</p>;
 
-  const { summary, days, failedPosts, key, reference, timing, lastDone } = status;
+  const { summary, days, failedPosts, key, reference, timing, lastDone, theme, strategyPending } = status;
   const percent = pct(summary.ready, summary.total);
   const barColor = summary.failed > 0 ? 'bg-red-600' : 'bg-stone-900';
 
-  // Aucune publication à rédiger dans cette semaine : rien à afficher
-  if (summary.total === 0) return null;
+  // Aucune publication : seul le bandeau des thématiques reste visible, s'il y a quelque chose à dire
+  if (summary.total === 0) {
+    return <ThemesBanner theme={theme} strategyPending={strategyPending} />;
+  }
 
   const progressText = mode === 'count'
     ? `${summary.ready} / ${summary.total}`
@@ -101,6 +125,8 @@ export default function AiStatusPanel({ weekStart, notify, autoGenerate = null, 
 
   return (
     <div className="bg-[#FAF7F2] border border-[#E2D5C3] rounded-2xl p-3 space-y-2">
+      <ThemesBanner theme={theme} strategyPending={strategyPending} />
+
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-stone-700">
           <span className="text-[10px] font-bold uppercase tracking-wider text-gold-700">
