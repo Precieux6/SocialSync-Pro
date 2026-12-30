@@ -2,9 +2,10 @@
 // Purge du contenu généré par l'IA lorsqu'un thème ou une thématique change.
 // Règle : un changement de thème ou de thématique supprime franchement les lignes concernées
 // (brief, prompt image, prompt miniature, légende, script), ainsi que leurs déclinaisons (source_post_id)
-// et les shorts issus d'une vidéo longue. Les fichiers vidéo R2 associés sont supprimés une fois plus aucune
-// ligne ne les référence. La rédaction recrée ensuite le contenu à partir du nouveau thème.
-// Verrou par champ : un champ listé dans manual_fields (saisi à la main) n'est jamais effacé par la purge.
+// et les shorts issus d'une vidéo longue. Les déclinaisons n'ont aucun verrou : elles sont purgées
+// entièrement avec leur source, pour tous les réseaux.
+// Verrou par champ : seules les publications sources portent un champ listé dans manual_fields
+// (saisi à la main). Ce champ n'est jamais effacé par la purge.
 // Ne touche jamais : publications publiées, hors plan (is_adhoc), saisies à la main (manual_edited_at),
 // ni les lignes programmées ou en cours (status <> 'brouillon'), qui doivent être annulées avant.
 // Le brief saisi à la main (brief_manual_at) n'est jamais effacé : il reste la référence de la nouvelle rédaction.
@@ -16,7 +17,7 @@ const CHUNK = 200;
 const SELECT =
   'id, owner_id, post_date, platform, status, format, is_adhoc, is_short, manual_edited_at, manual_fields, brief_manual_at, source_post_id, video_url, ai_subject';
 
-// Champs purgeables d'une ligne : tout le contenu rédigé par l'IA, sauf ceux verrouillés par manual_fields.
+// Champs purgeables d'une publication source : tout le contenu rédigé par l'IA, sauf ceux verrouillés par manual_fields.
 const PURGE_FIELDS = {
   caption: '',
   first_comment: '',
@@ -69,7 +70,7 @@ async function mirrorsOf(db, ownerId, sourceIds) {
   for (let i = 0; i < sourceIds.length; i += CHUNK) {
     const { data, error } = await db
       .from('editorial_posts')
-      .select('id, status, video_url, manual_edited_at, manual_fields, is_short, source_post_id')
+      .select('id, status, video_url, manual_edited_at, is_short, source_post_id')
       .eq('owner_id', ownerId)
       .eq('is_short', false)
       .in('source_post_id', sourceIds.slice(i, i + CHUNK));
@@ -82,7 +83,7 @@ async function mirrorsOf(db, ownerId, sourceIds) {
 // Vrai si une ligne ne peut pas être supprimée par la purge (publiée, programmée, en cours, hors plan).
 const isLocked = (r) => r.status !== 'brouillon' || r.is_adhoc;
 
-// Vrai si la ligne porte au moins un champ verrouillé par la saisie à la main.
+// Vrai si la publication source porte au moins un champ verrouillé par la saisie à la main.
 const hasLockedFields = (r) => Array.isArray(r.manual_fields) && r.manual_fields.length > 0;
 
 // Supprime les lignes par tranches. Retourne le nombre de lignes supprimées.
@@ -103,7 +104,7 @@ async function deleteRows(db, ownerId, ids) {
   return deleted;
 }
 
-// Remet à vide les champs non verrouillés d'une ligne (purge par champ).
+// Remet à vide les champs non verrouillés d'une source (purge par champ).
 // Les champs listés dans manual_fields sont conservés tels quels.
 async function clearUnlockedFields(db, ownerId, rows) {
   let cleared = 0;
@@ -168,7 +169,7 @@ async function purgeVideos(db, ownerId, videoUrls) {
 
 /**
  * Purge franche des contenus IA de la plage (ou d'une publication).
- * Ordre : déclinaisons et shorts d'abord, puis les lignes sources (par champ si verrouillé), puis les vidéos R2.
+ * Ordre : déclinaisons et shorts d'abord (sans verrou), puis les sources (par champ si verrouillé), puis les vidéos R2.
  * Retourne { deleted, cleared, mirrors, shorts, videos, errors, skippedBlocked }.
  */
 export async function purgeGeneratedContent(db, ownerId, { from, to, postId = null } = {}) {
@@ -198,11 +199,10 @@ export async function purgeGeneratedContent(db, ownerId, { from, to, postId = nu
   const wholeRows = purgeable.filter((r) => !hasLockedFields(r));
   const partialRows = purgeable.filter((r) => hasLockedFields(r));
 
-  // Déclinaisons et shorts brouillons des sources purgeables, sans saisie humaine
+  // Déclinaisons et shorts brouillons des sources purgeables. Aucun verrou ni saisie humaine ne les protège,
+  // sauf manual_edited_at (déjà exclu par la requête de candidats et filtré ici).
   const dependentIds = [
-    ...mirrors
-      .filter((m) => m.status === 'brouillon' && !m.manual_edited_at && !hasLockedFields(m))
-      .map((m) => m.id),
+    ...mirrors.filter((m) => m.status === 'brouillon' && !m.manual_edited_at).map((m) => m.id),
     ...shorts.filter((s) => s.status === 'brouillon').map((s) => s.id),
   ];
   const dependentDeleted = await deleteRows(db, ownerId, dependentIds);
@@ -212,7 +212,7 @@ export async function purgeGeneratedContent(db, ownerId, { from, to, postId = nu
   // Vidéos : celles des sources et des déclinaisons et shorts supprimés
   const videoUrls = [
     ...wholeRows.map((r) => r.video_url),
-    ...mirrors.filter((m) => !m.manual_edited_at && !hasLockedFields(m)).map((m) => m.video_url),
+    ...mirrors.filter((m) => !m.manual_edited_at).map((m) => m.video_url),
     ...shorts.map((s) => s.video_url),
   ];
   const videos = await purgeVideos(db, ownerId, videoUrls);
@@ -275,7 +275,7 @@ export async function clearAgentDailyThemes(db, ownerId, from, to) {
   return data?.length ?? 0;
 }
 
-// Aperçu avant confirmation : ce qui serait supprimé, ce qui est protégé, et les champs verrouillés.
+// Aperçu avant confirmation : ce qui serait supprimé, ce qui est protégé, et les sources à champs verrouillés.
 export async function previewReset(db, ownerId, { from, to }) {
   const { data, error } = await db
     .from('editorial_posts')
