@@ -9,9 +9,9 @@
 //
 // Un appel = une seule déclinaison. Un délai dépassé n'est pas réessayé dans la même enveloppe :
 // la publication reste à faire et sera reprise au passage suivant, avec son motif dans gen_error.
+// Aucun verrou sur les déclinaisons : elles suivent entièrement leur source, pour tous les réseaux.
 // Purge franche : une déclinaison dont la source a été remise à neuf est effacée (légende vidée)
-// tant qu'elle n'a pas été modifiée à la main ; elle sera réécrite à partir de la nouvelle source.
-// Verrou par champ : un champ listé dans manual_fields n'est jamais effacé ni réécrit ici.
+// tant qu'elle n'a pas été modifiée à la main (manual_edited_at) ; elle est réécrite à partir de la nouvelle source.
 import Anthropic from '@anthropic-ai/sdk';
 import { activeFrom, endOfWeek } from './calendarBlocks.js';
 import {
@@ -49,7 +49,7 @@ const SCRIPT_FORMATS = ['Vidéo long format', 'Séance YouTube', 'Live'];
 const SOURCE_COLUMNS =
   'id, post_date, format, publish_time, brief, caption, first_comment, tags, image_prompt, thumbnail_prompt, script, slides, media_urls, video_url, status, ai_generated_at, ai_subject';
 const MIRROR_COLUMNS =
-  'id, post_date, format, platform, publish_time, brief, caption, first_comment, tags, image_prompt, thumbnail_prompt, script, slides, media_urls, video_url, status, source_post_id, ai_generated_at, ai_subject, reviewed_at, manual_edited_at, manual_fields, gen_error, is_adhoc, is_short';
+  'id, post_date, format, platform, publish_time, brief, caption, first_comment, tags, image_prompt, thumbnail_prompt, script, slides, media_urls, video_url, status, source_post_id, ai_generated_at, ai_subject, reviewed_at, manual_edited_at, gen_error, is_adhoc, is_short';
 
 const VARIANT_SYSTEM = `
 Vous adaptez une publication déjà rédigée pour un autre réseau social. Le sujet, le message et les faits restent ceux de la publication source. Seuls le langage, la longueur, la structure et le format changent selon le réseau.
@@ -73,10 +73,6 @@ Renvoyez exactement une entrée, pour l'id reçu.
 `;
 
 const clip = (v, max) => Array.from(String(v ?? '').trim()).slice(0, max).join('');
-
-// Verrou par champ : vrai si le champ est saisi à la main sur la déclinaison.
-const isLocked = (m, field) =>
-  Array.isArray(m?.manual_fields) && m.manual_fields.includes(field);
 
 function parseJson(text) {
   const cleaned = String(text).replace(/```json|```/g, '').trim();
@@ -138,21 +134,20 @@ async function loadSources(db, ownerId, ids) {
 }
 
 // Une déclinaison est à rédiger si sa source est rédigée pour le sujet actuel,
-// et si la déclinaison elle-même est à écrire pour ce sujet. Une légende verrouillée ne réclame rien.
+// et si la déclinaison elle-même est à écrire pour ce sujet.
 const isPending = (m, sources, subjectOf) => {
   const src = sources.get(m.source_post_id);
   return Boolean(src)
     && Boolean(src.ai_generated_at)
     && !isStale(src, subjectOf(src.post_date))
-    && isWritable(m, subjectOf(m.post_date))
-    && !isLocked(m, 'caption');
+    && isWritable(m, subjectOf(m.post_date));
 };
 
 // Une source remise à neuf (purgée : plus de légende, plus de date de rédaction) entraîne la purge
 // de ses déclinaisons non modifiées à la main.
 const sourceWasReset = (src) => Boolean(src) && !src.ai_generated_at && !String(src.caption || '').trim();
 
-// Une déclinaison déjà travaillée n'est jamais supprimée
+// Une déclinaison déjà travaillée à la main n'est jamais supprimée
 const isProtected = (m) =>
   Boolean(String(m.caption || '').trim()) || Boolean(m.reviewed_at) || Boolean(m.manual_edited_at) || m.status !== 'brouillon';
 
@@ -166,9 +161,9 @@ export async function countPendingVariants(db, ownerId, weekStart) {
   return mirrors.filter((m) => isPending(m, sources, subjectOf)).length;
 }
 
-// Aligne les déclinaisons non modifiées sur leur source : heure, vidéo, médias, script long.
-// Purge franche : une déclinaison non modifiée dont la source a été remise à neuf perd sa légende,
-// ses visuels et son statut de validation, sauf les champs verrouillés. Supprime les orphelines non travaillées.
+// Aligne les déclinaisons non modifiées à la main sur leur source : heure, vidéo, médias, script long.
+// Purge franche : une déclinaison non modifiée à la main dont la source a été remise à neuf perd sa légende,
+// ses visuels et son statut de validation, et sera réécrite. Supprime les orphelines non travaillées.
 async function reconcile(db, ownerId, mirrors, sources) {
   const orphans = [];
 
@@ -184,22 +179,19 @@ async function reconcile(db, ownerId, mirrors, sources) {
     const wantedTime = shiftTime(src.publish_time, NETWORK_TIME_SHIFT_MIN[m.platform]);
     if (String(m.publish_time || '').slice(0, 5) !== wantedTime) patch.publish_time = wantedTime;
     if (!m.video_url && src.video_url) patch.video_url = src.video_url;
-    if (!(m.media_urls?.length) && src.media_urls?.length && !isLocked(m, 'media_urls')) {
-      patch.media_urls = src.media_urls;
-    }
-    // Script long : copie de la source, sauf s'il est validé ou verrouillé
+    if (!(m.media_urls?.length) && src.media_urls?.length) patch.media_urls = src.media_urls;
+    // Script long : copie de la source, tant que la déclinaison n'est pas validée
     if (
       SCRIPT_FORMATS.includes(src.format)
       && !m.reviewed_at
-      && !isLocked(m, 'script')
       && String(m.script || '') !== String(src.script || '')
     ) {
       patch.script = src.script || '';
     }
 
-    // Purge franche de la déclinaison quand la source a été remise à neuf. Les champs verrouillés sont épargnés.
+    // Purge franche de la déclinaison quand la source a été remise à neuf
     if (sourceWasReset(src) && String(m.caption || '').trim()) {
-      const purge = {
+      Object.assign(patch, {
         caption: '',
         first_comment: '',
         tags: [],
@@ -210,11 +202,8 @@ async function reconcile(db, ownerId, mirrors, sources) {
         reviewed_at: null,
         gen_error: null,
         gen_error_at: null,
-      };
-      for (const [key, empty] of Object.entries(purge)) {
-        if (!isLocked(m, key)) patch[key] = empty;
-      }
-      if (!SCRIPT_FORMATS.includes(src.format) && !isLocked(m, 'script')) patch.script = '';
+      });
+      if (!SCRIPT_FORMATS.includes(src.format)) patch.script = '';
     }
 
     if (Object.keys(patch).length) {
@@ -300,7 +289,7 @@ async function callVariant({ apiKey, reference, item, ctas, deadline, usage }) {
 }
 
 // Écrit une déclinaison réussie. Retourne { ok, written, error }.
-// Un champ verrouillé n'est jamais écrit : il garde sa valeur saisie à la main.
+// La déclinaison est entièrement réécrite à partir de la source ; seul manual_edited_at la protège.
 async function saveVariant({ db, ownerId, m, post, ctas, subjectOf, perPost, now }) {
   const cta = pickCta(ctas, post.cta_id);
   const body = String(post.caption || '').replace(LINK_RE, '').trim();
@@ -320,7 +309,7 @@ async function saveVariant({ db, ownerId, m, post, ctas, subjectOf, perPost, now
   if (composed.error) return { ok: false, error: composed.error };
 
   const subject = subjectOf(m.post_date);
-  const generated = {
+  const update = {
     brief: clip(post.brief, 2000) || m.brief || '',
     caption: composed.caption,
     first_comment: clip(String(post.first_comment || '').replace(LINK_RE, ''), 2200),
@@ -330,19 +319,6 @@ async function saveVariant({ db, ownerId, m, post, ctas, subjectOf, perPost, now
     thumbnail_prompt: clip(post.thumbnail_prompt, PROMPT_MAX),
     slides: (Array.isArray(post.slides) ? post.slides : [])
       .map((s) => clip(String(s).replace(LINK_RE, ''), SLIDE_MAX)).filter(Boolean).slice(0, SLIDES_MAX),
-  };
-  if (!SCRIPT_FORMATS.includes(m.format)) {
-    generated.script = VIDEO_FORMATS.includes(m.format)
-      ? clip(String(post.script || '').replace(LINK_RE, ''), SCRIPT_MAX)
-      : '';
-  }
-
-  // Champs verrouillés retirés : ils ne sont jamais écrasés
-  const update = {};
-  for (const [key, value] of Object.entries(generated)) {
-    if (!isLocked(m, key)) update[key] = value;
-  }
-  Object.assign(update, {
     ai_generated_at: now,
     ai_subject: subject,
     reviewed_at: null,
@@ -350,9 +326,14 @@ async function saveVariant({ db, ownerId, m, post, ctas, subjectOf, perPost, now
     gen_error: null,
     gen_error_at: null,
     gen_duration_ms: perPost,
-  });
+  };
+  if (!SCRIPT_FORMATS.includes(m.format)) {
+    update.script = VIDEO_FORMATS.includes(m.format)
+      ? clip(String(post.script || '').replace(LINK_RE, ''), SCRIPT_MAX)
+      : '';
+  }
 
-  // Écriture conditionnelle : la déclinaison n'est écrasée que si elle n'a pas été travaillée entre-temps
+  // Écriture conditionnelle : la déclinaison n'est écrasée que si elle n'a pas été travaillée à la main entre-temps
   const { data, error } = await db
     .from('editorial_posts')
     .update(update)
@@ -362,7 +343,7 @@ async function saveVariant({ db, ownerId, m, post, ctas, subjectOf, perPost, now
     .is('manual_edited_at', null)
     .select('id');
   if (error) return { ok: false, error: `enregistrement impossible : ${error.message}` };
-  if (!data || data.length === 0) return { ok: false, error: 'déclinaison modifiée pendant la rédaction : conservée' };
+  if (!data || data.length === 0) return { ok: false, error: 'déclinaison modifiée à la main pendant la rédaction : conservée' };
 
   return {
     ok: true,
