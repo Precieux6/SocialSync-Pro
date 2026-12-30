@@ -1,0 +1,54 @@
+name: publish-video
+
+on:
+  workflow_dispatch:
+    inputs:
+      post_id:
+        description: 'Identifiant de la publication vidéo à publier'
+        required: true
+        type: string
+
+# Une seule publication à la fois pour un même identifiant
+concurrency:
+  group: publish-video-${{ inputs.post_id }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout du dépôt
+        uses: actions/checkout@v4
+
+      - name: Configurer Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Installer les dépendances du backend
+        working-directory: socialsync-pro-backend
+        run: |
+          if [ ! -f package-lock.json ]; then
+            echo "package-lock.json absent du dépôt."
+            exit 1
+          fi
+          npm ci --no-audit --no-fund
+
+      - name: Publier la vidéo
+        working-directory: socialsync-pro-backend
+        env:
+          POST_ID: ${{ inputs.post_id }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          ENCRYPTION_KEY: ${{ secrets.ENCRYPTION_KEY }}
+          SUPABASE_VIDEO_BUCKET: ${{ vars.SUPABASE_VIDEO_BUCKET }}
+          R2_ENDPOINT: ${{ secrets.CF_R2_ENDPOINT }}
+          R2_BUCKET: ${{ secrets.R2_BUCKET }}
+          R2_ACCESS_KEY_ID: ${{ secrets.CF_R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.CF_R2_SECRET_ACCESS_KEY }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          META_GRAPH_VERSION: ${{ vars.META_GRAPH_VERSION }}
+          IG_VIDEO_WAIT_MS: ${{ vars.IG_VIDEO_WAIT_MS }}
+        run: node scripts/publish-video.mjs
