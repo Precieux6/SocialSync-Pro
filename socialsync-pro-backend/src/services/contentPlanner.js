@@ -8,8 +8,10 @@
 //   - le brief peut être écrit dès que le thème de la semaine est saisi (isBriefOpen) ;
 //   - le contenu complet (script long, légende, visuels) n'est rédigé que du vendredi au dimanche
 //     qui précèdent la semaine (isGenerationOpen, generationWindow.js).
+// Verrou par champ : un champ listé dans manual_fields (saisi à la main) n'est jamais réécrit par ces étapes,
+// même quand le sujet change. Il n'est jamais non plus réclamé comme manquant : il est considéré comme fait.
 // Règle de remplissage : un champ rempli n'est jamais réécrit par ces étapes, même saisi à la main.
-// Seul un changement de sujet (ai_subject différent du sujet actuel) déclenche une réécriture.
+// Seul un changement de sujet (ai_subject différent du sujet actuel) déclenche une réécriture des champs non verrouillés.
 // Les déclinaisons passent après tous les contenus de la semaine, en une seule tentative par passage.
 // Un contenu bloqué ne bloque ni les suivants, ni les étapes des autres contenus.
 // Chaque brief, script, partie et visuel est jugé AVANT enregistrement. Un rejet relance la même étape avec le motif,
@@ -123,7 +125,7 @@ const REASON_LABEL = {
 };
 const DAYS = ['lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi', 'dimanche'];
 const ITEM_COLUMNS =
-  'id, owner_id, post_date, format, platform, publish_time, brief, brief_manual_at, caption, script, script_parts, image_prompt, thumbnail_prompt, ai_subject, ai_generated_at, reviewed_at, manual_edited_at, status, is_adhoc, is_short, gen_error';
+  'id, owner_id, post_date, format, platform, publish_time, brief, brief_manual_at, caption, script, script_parts, image_prompt, thumbnail_prompt, ai_subject, ai_generated_at, reviewed_at, manual_edited_at, manual_fields, status, is_adhoc, is_short, gen_error';
 
 // Liens : jamais repris, ils renvoient souvent à d'anciens contenus
 const LINK_RE = /https?:\/\/\S+|www\.\S+/gi;
@@ -138,6 +140,10 @@ const cleanText = (v) => (typeof v === 'string' ? v.trim() : '');
 const hasText = (v) => cleanText(v).length > 0;
 const clean = (v, max) => Array.from(cleanText(v)).slice(0, max).join('');
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Verrou par champ : vrai si le champ a été saisi à la main et ne doit plus être réécrit.
+const isLocked = (post, field) =>
+  Array.isArray(post?.manual_fields) && post.manual_fields.includes(field);
 
 // Coupe un texte à une limite, à un espace ou un saut de ligne, jamais au milieu d'un mot.
 function clip(v, max) {
@@ -429,13 +435,21 @@ async function failUnit(ctx, post, stage, reason) {
 // ---------- Étapes ----------
 
 // Étape brief : brief, et script pour les formats « Vidéo courte ». Jugée avant écriture.
-// Ne vide jamais la légende ni les prompts : seul un changement de sujet les rend obsolètes.
+// Ne vide jamais la légende ni les prompts verrouillés ; seul un changement de sujet vide les champs non verrouillés.
 async function produceBrief(ctx) {
   const { post, subject } = ctx.job;
   const manual = Boolean(post.brief_manual_at) && hasText(post.brief);
   const scripted = isShortVideo(post.format);
   const key = unitKey(post.id, 'brief');
   const subjectChanged = post.ai_subject != null && post.ai_subject !== subject;
+  const briefLocked = isLocked(post, 'brief');
+  const scriptLocked = isLocked(post, 'script');
+
+  // Brief verrouillé et script verrouillé (ou format sans script) : rien à écrire à cette étape.
+  if (briefLocked && (!scripted || scriptLocked)) {
+    resetUnit(ctx.state, post.id, 'brief');
+    return { status: 'written' };
+  }
 
   // Le brief précédent n'est jamais transmis : il pourrait reprendre un sujet périmé.
   const payload = {
@@ -443,8 +457,8 @@ async function produceBrief(ctx) {
     date: post.post_date,
     format: post.format,
     sujet: subjectText(subject),
-    script_mode: scripted ? 'complet' : 'aucun',
-    ...(manual ? { brief_saisi: clip(post.brief, 2000) } : {}),
+    script_mode: scripted && !scriptLocked ? 'complet' : 'aucun',
+    ...(manual || briefLocked ? { brief_saisi: clip(post.brief, 2000) } : {}),
     references: ctx.references,
     ...(ctx.state.corrections[key] ? { correction: ctx.state.corrections[key] } : {}),
   };
@@ -461,17 +475,18 @@ async function produceBrief(ctx) {
   });
   if (!r.ok) return failUnit(ctx, post, 'brief', r.reason);
 
-  const brief = manual ? clip(post.brief, 5000) : clip(r.data.brief, 5000);
-  const script = scripted ? clip(r.data.script, SCRIPT_MAX) : '';
+  const keepBrief = manual || briefLocked;
+  const brief = keepBrief ? clip(post.brief, 5000) : clip(r.data.brief, 5000);
+  const script = scripted && !scriptLocked ? clip(r.data.script, SCRIPT_MAX) : clip(post.script, SCRIPT_MAX);
 
   if (!hasText(brief)) return failUnit(ctx, post, 'brief', 'brief vide');
-  if (!manual && !looksComplete(brief)) return failUnit(ctx, post, 'brief', 'brief coupé en fin de texte');
-  if (scripted && !hasText(script)) return failUnit(ctx, post, 'brief', 'script vide');
-  if (scripted && !looksComplete(script)) return failUnit(ctx, post, 'brief', 'script coupé en fin de texte');
+  if (!keepBrief && !looksComplete(brief)) return failUnit(ctx, post, 'brief', 'brief coupé en fin de texte');
+  if (scripted && !scriptLocked && !hasText(script)) return failUnit(ctx, post, 'brief', 'script vide');
+  if (scripted && !scriptLocked && !looksComplete(script)) return failUnit(ctx, post, 'brief', 'script coupé en fin de texte');
 
   const items = [];
-  if (!manual) items.push({ id: `${post.id}:brief`, sujet: subjectText(subject), texte: brief });
-  if (scripted) items.push({ id: `${post.id}:script`, sujet: subjectText(subject), texte: script, reference: brief });
+  if (!keepBrief) items.push({ id: `${post.id}:brief`, sujet: subjectText(subject), texte: brief });
+  if (scripted && !scriptLocked) items.push({ id: `${post.id}:script`, sujet: subjectText(subject), texte: script, reference: brief });
 
   const verdicts = await judgeAll(ctx, items);
   const bad = items.find((i) => verdicts.get(i.id) !== true);
@@ -481,23 +496,25 @@ async function produceBrief(ctx) {
       : 'brief hors sujet');
   }
 
-  // Le brief et le script sont mis à jour. La légende et les visuels ne sont effacés que si le sujet a changé :
-  // sinon ils sont conservés et restent valides.
+  // Mise à jour des champs non verrouillés. Légende et visuels ne sont vidés que si le sujet a changé
+  // ou s'ils sont vides, et jamais s'ils sont verrouillés.
   const patch = {
-    brief,
-    script,
-    script_parts: [],
-    ai_subject: subject,
     gen_error: null,
     gen_error_at: null,
+    ai_subject: subject,
   };
-  if (subjectChanged || !hasText(post.caption)) {
+  if (!briefLocked) patch.brief = brief;
+  if (!scriptLocked) {
+    patch.script = script;
+    patch.script_parts = [];
+  }
+  if (!isLocked(post, 'caption') && (subjectChanged || !hasText(post.caption))) {
     patch.caption = '';
     patch.ai_generated_at = null;
     patch.reviewed_at = null;
   }
-  if (subjectChanged || !hasText(post.image_prompt)) patch.image_prompt = '';
-  if (subjectChanged || !hasText(post.thumbnail_prompt)) patch.thumbnail_prompt = '';
+  if (!isLocked(post, 'image_prompt') && (subjectChanged || !hasText(post.image_prompt))) patch.image_prompt = '';
+  if (!isLocked(post, 'thumbnail_prompt') && (subjectChanged || !hasText(post.thumbnail_prompt))) patch.thumbnail_prompt = '';
 
   await saveFields(ctx.db, ctx.ownerId, post.id, patch, 'enregistrement du brief');
   resetUnit(ctx.state, post.id, 'brief');
@@ -505,8 +522,14 @@ async function produceBrief(ctx) {
 }
 
 // Étape parts : script long, une partie par appel. Le script complet est jugé avant écriture.
+// Un script verrouillé n'est jamais réécrit : l'étape est alors considérée comme faite.
 async function producePart(ctx) {
   const { post, subject } = ctx.job;
+  if (isLocked(post, 'script')) {
+    resetUnit(ctx.state, post.id, 'parts');
+    return { status: 'written' };
+  }
+
   const parts = LONG_SCRIPT_PARTS[post.format];
   const texts = Array.isArray(post.script_parts) ? [...post.script_parts] : [];
   const key = unitKey(post.id, 'parts');
@@ -574,8 +597,8 @@ async function producePart(ctx) {
     return failUnit(ctx, post, 'parts', 'script hors sujet ou ne tenant pas le brief');
   }
 
-  // Le script complet remplace l'ancien : la légende et les visuels issus de l'ancien script sont
-  // réécrits seulement si leur contenu est vide ou si le script change réellement.
+  // Le script complet remplace l'ancien : légende et visuels ne sont réécrits que s'ils sont vides
+  // ou si le script change réellement, et jamais s'ils sont verrouillés.
   const scriptChanged = script !== clean(post.script, SCRIPT_MAX);
   const patch = {
     script,
@@ -584,9 +607,9 @@ async function producePart(ctx) {
     gen_error_at: null,
   };
   if (scriptChanged) {
-    if (!hasText(post.caption)) patch.caption = '';
-    if (!hasText(post.image_prompt)) patch.image_prompt = '';
-    if (!hasText(post.thumbnail_prompt)) patch.thumbnail_prompt = '';
+    if (!isLocked(post, 'caption') && !hasText(post.caption)) patch.caption = '';
+    if (!isLocked(post, 'image_prompt') && !hasText(post.image_prompt)) patch.image_prompt = '';
+    if (!isLocked(post, 'thumbnail_prompt') && !hasText(post.thumbnail_prompt)) patch.thumbnail_prompt = '';
   }
 
   await saveFields(ctx.db, ctx.ownerId, post.id, patch, 'enregistrement du script');
@@ -596,8 +619,14 @@ async function producePart(ctx) {
 
 // Étape caption : légende écrite à partir du script, contrôlée et comparée (captionFromScript.js).
 // Une légende déjà remplie n'est jamais écrasée par cette étape : captionFromScript.js renvoie KEPT.
+// Une légende verrouillée (manual_fields) est considérée comme faite et n'est pas réécrite.
 async function produceCaption(ctx) {
   const { post, subject } = ctx.job;
+  if (isLocked(post, 'caption')) {
+    resetUnit(ctx.state, post.id, 'caption');
+    return { status: 'written' };
+  }
+
   const result = await generateCaptionFromScript({
     db: ctx.db,
     ownerId: ctx.ownerId,
@@ -650,13 +679,15 @@ export function visualsDone(r) {
     : hasText(r.image_prompt);
 }
 
-// Étape visuals : un seul prompt, celui attendu pour le format. N'écrit que si le champ est vide.
+// Étape visuals : un seul prompt, celui attendu pour le format. N'écrit que si le champ est vide,
+// et jamais si le champ est verrouillé.
 async function produceVisuals(ctx) {
   const { post, subject } = ctx.job;
   const key = unitKey(post.id, 'visuals');
   const kind = visualKindOf(post.format);
+  const field = kind === 'miniature' ? 'thumbnail_prompt' : 'image_prompt';
 
-  if (visualsDone(post) && !ctx.state.corrections[key]) {
+  if ((visualsDone(post) || isLocked(post, field)) && !ctx.state.corrections[key]) {
     resetUnit(ctx.state, post.id, 'visuals');
     return { status: 'written' };
   }
@@ -762,20 +793,22 @@ async function runUnitWithRetry(ctx, deadline) {
 // ---------- Sélection de la prochaine étape ----------
 
 // Étape à faire pour une ligne, ou null. Règle : un champ requis vide déclenche son étape ;
-// un champ rempli n'est jamais réécrit, même saisi à la main. Seules les lignes publiées, programmées
-// ou en cours sont hors périmètre. Un contenu rédigé pour un ancien sujet est refait depuis le brief.
-// Le brief est disponible dès que le thème est saisi ; le reste attend la fenêtre (voir nextJob).
+// un champ rempli n'est jamais réécrit, même saisi à la main. Un champ verrouillé (manual_fields) est
+// considéré comme fait, même vide : il ne déclenche jamais d'étape. Seules les lignes publiées,
+// programmées ou en cours sont hors périmètre. Un contenu rédigé pour un ancien sujet est refait depuis le brief.
 function stageOf(r, subject) {
   if (r.status !== 'brouillon') return null;
 
   const stale = r.ai_subject != null && r.ai_subject !== subject;
-  if (stale) return 'brief';
+  if (stale && !isLocked(r, 'brief')) return 'brief';
 
-  if (!hasText(r.brief)) return 'brief';
-  if (isShortVideo(r.format) && !hasText(r.script)) return 'brief';
-  if (isLong(r.format) && !hasText(r.script)) return 'parts';
-  if (!hasText(r.caption)) return 'caption';
-  if (!visualsDone(r)) return 'visuals';
+  if (!isLocked(r, 'brief') && !hasText(r.brief)) return 'brief';
+  if (isShortVideo(r.format) && !isLocked(r, 'script') && !hasText(r.script)) return 'brief';
+  if (isLong(r.format) && !isLocked(r, 'script') && !hasText(r.script)) return 'parts';
+  if (!isLocked(r, 'caption') && !hasText(r.caption)) return 'caption';
+  if (!isLocked(r, visualKindOf(r.format) === 'miniature' ? 'thumbnail_prompt' : 'image_prompt') && !visualsDone(r)) {
+    return 'visuals';
+  }
   return null;
 }
 
