@@ -7,8 +7,6 @@ import { getSupabaseAdmin } from '../utils/supabaseAdmin.js';
 import { decryptSecret } from '../utils/crypto.js';
 import { publishInstagram } from '../services/publishers/instagram.js';
 import { publishFacebook } from '../services/publishers/facebook.js';
-import { publishYouTube } from '../services/publishers/youtube.js';
-import { publishTikTok } from '../services/publishers/tiktok.js';
 import { addDays, parisToday, startOfWeek } from '../services/calendarBlocks.js';
 import { isBriefOpen } from '../services/generationWindow.js';
 import {
@@ -57,6 +55,10 @@ const VIDEO_BUCKET = process.env.SUPABASE_VIDEO_BUCKET || 'videos';
 const SIGNED_PUBLISH_URL_TTL_SEC = 1800; // 30 minutes pour le téléchargement par le réseau social
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+// Formats filmés : publiés par le workflow publish-video.yml (hors de Vercel, sans limite de 60 s)
+const VIDEO_FORMATS = ['Vidéo courte', 'Vidéo long format', 'Séance YouTube', 'Live'];
+const GH_API = 'https://api.github.com';
+
 // Purge du cache des sources : lots bornés pour rester dans le temps d'une fonction
 const MEDIA_PURGE_BATCH = 100;
 // Réconciliation : objets sources de plus de 12 jours (rétention 10 jours + marge) sans référence
@@ -65,11 +67,10 @@ const JANITOR_PAGE_SIZE = 1000;
 const JANITOR_MAX_PAGES = 20;
 const JANITOR_BUDGET_MS = 45_000;
 
+// Seuls les formats image sont publiés dans Vercel. Les vidéos passent par publish-video.yml.
 const PUBLISHERS = {
   instagram: publishInstagram,
   facebook: publishFacebook,
-  youtube: publishYouTube,
-  tiktok: publishTikTok,
 };
 
 // Comparaison en temps constant pour éviter les attaques par timing
@@ -188,6 +189,36 @@ async function publishToNetwork(post, creds) {
   const platformCreds = creds[post.platform];
   if (!platformCreds) throw new Error(`Compte ${post.platform} non configuré pour cet espace.`);
   return publisher(post, platformCreds);
+}
+
+// Déclenche le workflow publish-video.yml pour une publication vidéo.
+// Lève une erreur si GitHub refuse : l'appelant remet alors la publication en « programme ».
+async function dispatchVideoPublish(postId) {
+  const repo = process.env.GITHUB_REPO;
+  const token = process.env.GITHUB_DISPATCH_TOKEN;
+  if (!repo || !token) {
+    throw new Error('GitHub non configuré (GITHUB_REPO ou GITHUB_DISPATCH_TOKEN absent)');
+  }
+
+  const res = await fetch(`${GH_API}/repos/${repo}/actions/workflows/publish-video.yml/dispatches`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      Accept: 'application/vnd.github+json',
+      'X-GitHub-Api-Version': '2022-11-28',
+      'Content-Type': 'application/json',
+      'User-Agent': 'socialsync-pro',
+    },
+    body: JSON.stringify({
+      ref: process.env.GITHUB_SHORTS_REF || 'main',
+      inputs: { post_id: postId },
+    }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => '');
+    throw new Error(`GitHub a refusé le déclenchement (HTTP ${res.status}) ${detail.slice(0, 200)}`);
+  }
 }
 
 // Enregistre le succès ; réessaie car le post est déjà sur le réseau
@@ -390,6 +421,8 @@ function blockingReason(post) {
 // GET|POST /api/internal/publish-due
 // Paramètre optionnel post_id : ne traite que cette publication.
 // Une publication dont le sujet a changé depuis sa rédaction n'est jamais publiée : elle repasse en brouillon.
+// Les vidéos ne sont pas publiées ici : elles passent en « en_cours » et sont confiées au workflow publish-video.yml,
+// qui n'a pas la limite de 60 s de Vercel.
 async function publishDue(req, res) {
   if (!isAuthorized(req)) return res.status(401).json({ success: false, error: 'Non autorisé.' });
 
@@ -419,7 +452,15 @@ async function publishDue(req, res) {
     if (dErr) throw new Error(dErr.message);
 
     const credsByOwner = new Map();
-    const results = { claimed: 0, published: 0, failed: 0, skipped: 0, unconfirmed: 0, blocked: 0 };
+    const results = {
+      claimed: 0,
+      published: 0,
+      dispatched: 0,
+      failed: 0,
+      skipped: 0,
+      unconfirmed: 0,
+      blocked: 0,
+    };
 
     for (const post of due || []) {
       // Contrôle avant tout verrou : sujet périmé, contenu non validé, légende vide ou coupée ne partent jamais
@@ -458,6 +499,27 @@ async function publishDue(req, res) {
         continue;
       }
       results.claimed += 1;
+
+      // Vidéo : confiée au workflow. Si GitHub refuse, la publication repasse en « programme » pour le passage suivant.
+      if (VIDEO_FORMATS.includes(post.format)) {
+        try {
+          if (!post.video_url) throw new Error('aucune vidéo associée');
+          await dispatchVideoPublish(post.id);
+          results.dispatched += 1;
+        } catch (err) {
+          const { error: rErr } = await admin
+            .from('editorial_posts')
+            .update({
+              status: 'programme',
+              last_error: `Déclenchement de la publication vidéo impossible : ${String(err.message).slice(0, 400)}`,
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', post.id);
+          if (rErr) console.error('publish-due : remise en programme impossible', post.id, rErr.message);
+          results.failed += 1;
+        }
+        continue;
+      }
 
       try {
         if (!credsByOwner.has(post.owner_id)) {
