@@ -29,6 +29,8 @@ const MIN_ATTEMPT_MS = 25_000;
 const MIN_CALL_MS = 20_000;
 const CTA_MAX_COUNT = 20;
 const CTA_MIN_SHARE = 0.5;
+// Plafond de sortie de l'appel de rédaction : la légende, le JSON et les hashtags doivent tenir entièrement
+const WRITE_MAX_TOKENS = 2500;
 export const RUN_STALE_MS = 120_000;
 
 // Liens : jamais repris dans une légende
@@ -197,7 +199,7 @@ async function writeOnce({ apiKey, post, subject, script, brief, others, ctas, r
   journal.calls = (journal.calls || 0) + 1;
   const response = await anthropic.messages.create({
     model: CLAUDE_MODEL,
-    max_tokens: 1500,
+    max_tokens: WRITE_MAX_TOKENS,
     system: SYSTEM,
     messages: [{
       role: 'user',
