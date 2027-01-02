@@ -1,6 +1,8 @@
 // socialsync-pro-backend/src/services/reminders.js
 // Rappels de tournage. L'heure et le jour sont calculés dans le fuseau du propriétaire.
 // Les shorts sont exclus : ils sont produits à partir de la vidéo longue, sans tournage.
+// Un rappel ne part que pour une vidéo réellement en préparation : programmée, ou rédigée
+// (brief ou légende renseigné). Une publication vide n'entraîne aucun envoi.
 import { resend } from '../config/resend.js';
 import { VIDEO_FORMATS } from '../config/formats.js';
 
@@ -10,6 +12,8 @@ const DAYS_BEFORE = 3;
 const LEAD_HOURS = 3;
 const DEFAULT_PUBLISH_TIME = '18:00';
 const DEFAULT_TZ = 'Europe/Paris';
+// Statuts pour lesquels un tournage peut encore être attendu
+const REMINDABLE_STATUSES = ['programme', 'brouillon'];
 
 const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => HTML_ESCAPES[c]);
@@ -63,6 +67,10 @@ const toMinutes = (t) => {
 const emailConfigured = () =>
   Boolean(process.env.RESEND_API_KEY) && process.env.RESEND_API_KEY !== 'votre_cle_resend';
 
+// Une publication a du contenu si son brief ou sa légende n'est pas vide
+const hasContent = (p) =>
+  Boolean(String(p.brief || '').trim()) || Boolean(String(p.caption || '').trim());
+
 // Le client administrateur ignore la RLS : chaque publication doit appartenir à l'espace visé
 function assertSameOwner(posts, ownerId) {
   const foreign = (posts || []).filter((p) => p.owner_id !== ownerId);
@@ -98,11 +106,12 @@ export async function sendVideoReminders({ admin, ownerId }) {
 
   const { data: posts, error } = await admin
     .from('editorial_posts')
-    .select('id, owner_id, post_date, format, brief, publish_time, reminders_sent, last_reminder_on')
+    .select('id, owner_id, post_date, format, brief, caption, publish_time, status, reminders_sent, last_reminder_on')
     .eq('owner_id', ownerId)
     .eq('is_short', false)
+    .eq('is_adhoc', false)
     .in('format', VIDEO_FORMATS)
-    .neq('status', 'publie')
+    .in('status', REMINDABLE_STATUSES)
     .is('video_url', null)
     .gte('post_date', today)
     .lte('post_date', addDays(today, DAYS_BEFORE))
@@ -111,7 +120,10 @@ export async function sendVideoReminders({ admin, ownerId }) {
 
   assertSameOwner(posts, ownerId);
 
-  const due = (posts || []).filter((p) => {
+  // Règle de contenu : une publication vide ne déclenche jamais de rappel
+  const candidates = (posts || []).filter(hasContent);
+
+  const due = candidates.filter((p) => {
     if (p.last_reminder_on === today) return false;
     const n = daysBetween(p.post_date, today);
     if (n === 0) return nowMin >= toMinutes(p.publish_time) - LEAD_HOURS * 60;
