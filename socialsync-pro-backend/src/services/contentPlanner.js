@@ -74,6 +74,11 @@ const NO_IMMEDIATE_RETRY_STAGES = ['variants'];
 const MAX_TIMEOUTS_PER_UNIT = 3;
 // Nombre d'erreurs de l'IA consécutives sans aucun succès avant d'arrêter la demande
 const MAX_AI_ERRORS_IN_A_ROW = 20;
+// Plafonds de sortie par étape. Le visuel et la partie de script peuvent dépasser 2000 jetons :
+// un plafond trop bas tronque la réponse et fait échouer l'étape.
+const VISUALS_MAX_TOKENS = 3000;
+const BRIEF_MAX_TOKENS = 6000;
+const PART_MAX_TOKENS = 6000;
 const TRANSIENT_STATUS = new Set([408, 409, 429, 500, 502, 503, 504, 529]);
 const TRANSIENT_RE = /overloaded|timeout|timed out|ECONNRESET|ETIMEDOUT|socket hang up|fetch failed|rate limit|temporarily/i;
 const AUTH_STATUS = new Set([401, 403]);
@@ -469,7 +474,7 @@ async function produceBrief(ctx) {
     examples: ctx.examples,
     system: BRIEF_SYSTEM,
     payload,
-    maxTokens: 6000,
+    maxTokens: BRIEF_MAX_TOKENS,
     deadline: ctx.deadline,
     usage: ctx.usage,
   });
@@ -562,7 +567,7 @@ async function producePart(ctx) {
 
   const response = await client(ctx.apiKey).messages.create({
     model: CLAUDE_MODEL,
-    max_tokens: 6000,
+    max_tokens: PART_MAX_TOKENS,
     system,
     messages: [{ role: 'user', content: user }],
   }, requestOptions(ctx.deadline));
@@ -709,7 +714,7 @@ async function produceVisuals(ctx) {
     examples: ctx.examples,
     system: VISUALS_SYSTEM,
     payload,
-    maxTokens: 2000,
+    maxTokens: VISUALS_MAX_TOKENS,
     deadline: ctx.deadline,
     usage: ctx.usage,
   });
