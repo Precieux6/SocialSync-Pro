@@ -125,9 +125,15 @@ app.use(['/api/team/invite', '/api/team/invitations'], createLimiter({
   message: "Trop d'invitations envoyées. Réessayez plus tard.",
 }));
 
-// Ne dépend d'aucun module métier : sert au diagnostic
+// Ne dépend d'aucun module métier : sert au diagnostic.
+// commit : identifiant du commit déployé (fourni par Vercel). Permet de vérifier que la
+// dernière version du code tourne réellement. Absent hors Vercel.
 app.get('/api/health', (req, res) => {
-  res.json({ status: 'OK', timestamp: new Date().toISOString() });
+  res.json({
+    status: 'OK',
+    commit: process.env.VERCEL_GIT_COMMIT_SHA || null,
+    timestamp: new Date().toISOString(),
+  });
 });
 
 // Routes publiques, sans authentification utilisateur
